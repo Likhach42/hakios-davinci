@@ -665,6 +665,7 @@ static TUNABLE(uint32_t, gGPUKeep, "gpu_keep", 1);      /* boot-arg gpu_keep=0 (
 #define GPU_SPARE_SECONDS       300
 #define GPU_SPARE_RUN           256
 #define GPU_SPARE_PRIORITY      20
+/* gpu_spare=0: do not keep a pool of pre-allocated spare GPU buffers (default 1: pool on). */
 static TUNABLE(uint32_t, gGPUSpare, "gpu_spare", 1);
 struct gpu_spare_size {
 	uint64_t                        size, last;

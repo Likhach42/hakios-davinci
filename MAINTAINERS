@@ -280,6 +280,13 @@ T:	workbench/loc_xtra_test.c
 T:	workbench/qmi/run.sh
 K:	mpss=; modem=; gnss
 
+NFC
+F:	drivers/board/nfc.c
+F:	include/board/nfc.h
+F:	components/nfc/
+D:	Documentation/drivers.md
+K:	nfc-nxp; nfc=
+
 ORIENTATION AND SENSORS
 F:	drivers/board/imu.c
 F:	drivers/board/orientation_core.h
@@ -442,6 +449,7 @@ D:	Documentation/release.ru.md
 
 TOUCH SCREENS
 F:	drivers/board/goodix.c
+F:	drivers/board/goodix_i2c.c
 F:	drivers/board/fts.c
 F:	drivers/board/fts_protocol.h
 F:	drivers/board/ft5x06.c
