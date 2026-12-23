@@ -1194,6 +1194,54 @@ qc_apsd_qc_classification(void)
 	CHECK(!battery_qc_result_is_qc(0x01, 0x00), "UNKNOWN is not QC");
 }
 
+static void
+qc_passive_decision_transitions(void)
+{
+	int icl = 0, fccc = 0;
+	uint8_t fsw = 0;
+	bool nine_v = true;
+
+	/* stale DONE bit right after a rerun: APSD done=1 but result still 0x00 -> never raise limits */
+	battery_qc_passive_decision(true, true, 0x01, 0x00, 0x02, 20, true, 0, &icl, &fccc, &fsw, &nine_v);
+	CHECK(!nine_v && icl == 1500 && fccc == 1950 && fsw == 15, "stale DONE with res=0 stays 5 V (%d mA ICL, %d mA FCCC)", icl, fccc);
+
+	/* APSD still running (DONE=0), 9 V bit even set from before -> never raise limits */
+	battery_qc_passive_decision(true, true, 0x00, 0x28, 0x02, 20, true, 0, &icl, &fccc, &fsw, &nine_v);
+	CHECK(!nine_v && icl == 1500 && fccc == 1950 && fsw == 15, "APSD in progress stays 5 V (%d/%d)", icl, fccc);
+
+	/* QC adapter classified, but VBUS not yet on 9 V -> keep 5 V limits and 5 V FSW */
+	battery_qc_passive_decision(true, true, 0x03, 0x28, 0x01, 20, true, 0, &icl, &fccc, &fsw, &nine_v);
+	CHECK(!nine_v && icl == 1500 && fccc == 1950 && fsw == 15, "QC on 5 V VBUS stays 5 V limits (%d/%d, fsw %u)", icl, fccc, fsw);
+
+	/* QC + QC_9V confirmed -> 9 V profile and 9 V FSW */
+	battery_qc_passive_decision(true, true, 0x03, 0x28, 0x02, 20, true, 0, &icl, &fccc, &fsw, &nine_v);
+	CHECK(nine_v && icl == 2000 && fccc == 3200 && fsw == 8, "confirmed 9 V raises profile (%d/%d, fsw %u)", icl, fccc, fsw);
+	battery_qc_passive_decision(true, true, 0x03, 0x48, 0x02, 98, true, 0, &icl, &fccc, &fsw, &nine_v);
+	CHECK(nine_v && icl == 2000 && fccc == 1600 && fsw == 8, "HVDCP3 on 9 V at 98%% -> FCCC 1600 (%d)", fccc);
+
+	/* 9 V bit drops on the next poll -> immediate return to 5 V limits and 5 V FSW */
+	battery_qc_passive_decision(true, true, 0x03, 0x28, 0x01, 20, true, 0, &icl, &fccc, &fsw, &nine_v);
+	CHECK(!nine_v && icl == 1500 && fccc == 1950 && fsw == 15, "lost 9 V bit falls back at once (%d/%d)", icl, fccc);
+
+	/* back on 9 V, then USB power path drops -> immediate 5 V limits */
+	battery_qc_passive_decision(true, true, 0x03, 0x28, 0x02, 20, true, 0, &icl, &fccc, &fsw, &nine_v);
+	CHECK(nine_v && icl == 2000, "back on 9 V");
+	battery_qc_passive_decision(false, true, 0x03, 0x28, 0x02, 20, true, 0, &icl, &fccc, &fsw, &nine_v);
+	CHECK(!nine_v && icl == 1500 && fccc == 1950, "USB offline drops raised limits");
+
+	/* status register read failed -> safe limits, never raised on unread registers */
+	battery_qc_passive_decision(true, false, 0x03, 0x28, 0x02, 20, true, 0, &icl, &fccc, &fsw, &nine_v);
+	CHECK(!nine_v && icl == 1500 && fccc == 1950, "SPMI read failure keeps 5 V limits");
+
+	/* temperature read failed on 9 V -> soft thermal limit, not full current */
+	battery_qc_passive_decision(true, true, 0x03, 0x28, 0x02, 20, false, 0, &icl, &fccc, &fsw, &nine_v);
+	CHECK(nine_v && icl <= 1500 && fccc <= 1600, "unknown temperature throttles current (%d/%d)", icl, fccc);
+
+	/* non-QC sources with DONE and clean result codes stay 5 V */
+	battery_qc_passive_decision(true, true, 0x01, 0x08, 0x00, 20, true, 0, &icl, &fccc, &fsw, &nine_v);
+	CHECK(!nine_v && icl == 1500 && fccc == 1950 && fsw == 15, "DCP 5 V stays 5 V");
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1214,7 +1262,7 @@ main(int argc, char **argv)
 		{ "time_not_said", time_not_said }, { "time_without_a_charge", time_without_a_charge },
 		{ "time_asked_for_none", time_asked_for_none },
 		{ "qc_never_high_off_9v", qc_never_high_off_9v }, { "qc_profile_on_9v_tiers", qc_profile_on_9v_tiers },
-		{ "qc_apsd_qc_classification", qc_apsd_qc_classification },
+		{ "qc_apsd_qc_classification", qc_apsd_qc_classification }, { "qc_passive_decision_transitions", qc_passive_decision_transitions },
 	};
 
 	if (argc < 2) {

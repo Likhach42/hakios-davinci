@@ -209,7 +209,7 @@ beside the code, so the file named in each heading has the full explanation.
 | `battery_shown` | battery_shown=N (a test): iOS is shown N percent whatever the cell says, the rest (voltage, current, the charger, the temperature) as it is -- for iOS's own low-battery alert at 19, an alert to look at on purpose (the Metal plug-in's binning once left one out of most frames while a finger moved on i… |
 | `battery_time` | battery_time=0: nothing is averaged and nothing of it is said to Darwin, whose power source is then as it was before this (no TimeRemaining, AvgTimeToEmpty or AvgTimeToFull at all). |
 | `charger_init` | charger_init=0: leave the PM6150's charger as the bootloader made it (default 1: apply SMB5's init). |
-| `charger_qc` | charger_qc=0: stay on 5 V without QC/HVDCP negotiation (default 1: negotiate 9 V with a QC adapter, with thermal/SOC-limited current). |
+| `charger_qc` | charger_qc=0: leave current limits and switcher frequency as charger_init set them (default 1: follow confirmed QC 9 V with a thermal/SOC-limited profile). |
 
 ### `bsd/dev/board/bench.c`
 

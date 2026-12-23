@@ -635,9 +635,151 @@ bcb_boot_fastboot(void)
 	return 1;
 }
 
+/*
+ * Direct SPMI arbiter access for writing PON soft spare (0x88f, periph 0x08 reg 0x8f) without UEFI's
+ * SPMI protocol: with a kernel running, UEFI's SPMI driver races the kernel's own SPMI traffic and can
+ * block forever. Each step here is bounded by a 3 ms timeout, and the spare write is verified by read-back.
+ * Arbiter register layout as in drivers/board/spmi.h (version 5 block layout on SM7150 davinci).
+ */
+static uint32_t
+pon_arb_rd(uintptr_t a)
+{
+	return *(volatile uint32_t *)a;
+}
+
+static void
+pon_arb_wr(uintptr_t a, uint32_t v)
+{
+	*(volatile uint32_t *)a = v;
+	__asm__ volatile ("dsb sy" ::: "memory");
+}
+
+static int
+pon_arb_wait_status(uintptr_t st_reg)
+{
+	uint64_t freq = READ_SYSREG(CNTFRQ_EL0), t0 = READ_SYSREG(CNTVCT_EL0), lim = (freq * 3) / 1000;
+	uint32_t st = 0;
+
+	for (;;) {
+		st = pon_arb_rd(st_reg);
+		if (st & 1) {
+			return (st & 0xe) ? 0 : 1;
+		}
+		if (READ_SYSREG(CNTVCT_EL0) - t0 > lim) {
+			return 0;
+		}
+	}
+}
+
+static int
+pon_spmi_find_chan(uintptr_t *obs_out, uintptr_t *wr_out)
+{
+	const uintptr_t core = 0x0c440000UL, cnfg = 0x0c40a000UL, obs = 0x0e600000UL, chn = 0x0c600000UL;
+	uint32_t ver = pon_arb_rd(core), nch, found = 0xffffffffu;
+
+	if (ver < 0x50000000u || ver >= 0x70000000u || ver == 0xffffffffu) {
+		return -1;
+	}
+	nch = pon_arb_rd(core + 0x4) & 0x7ffu;
+	if (nch == 0 || nch > 512) {
+		return -1;
+	}
+	for (uint32_t n = 0; n < nch; n++) {
+		uint32_t map = pon_arb_rd(core + 0x900 + 4 * n);
+
+		if (map == 0 || ((map >> 8) & 0xfffu) != 0x08u) {
+			continue;
+		}
+		if ((pon_arb_rd(cnfg + 0x700 + 4 * n) & 7) == 0) {
+			found = n;
+		} else if (found == 0xffffffffu) {
+			found = n;
+		}
+	}
+	if (found == 0xffffffffu) {
+		return -1;
+	}
+	*obs_out = obs + (uintptr_t)found * 0x80UL;
+	*wr_out = chn + (uintptr_t)found * 0x10000UL;
+	return 0;
+}
+
+static int
+pon_spmi_read_byte(uintptr_t obs, uint8_t reg, uint8_t *val)
+{
+	pon_arb_wr(obs + 0x00, (1u << 27) | ((uint32_t)reg << 4));
+	if (!pon_arb_wait_status(obs + 0x08)) {
+		return 0;
+	}
+	*val = (uint8_t)pon_arb_rd(obs + 0x18);
+	return 1;
+}
+
+static int
+pon_spmi_write_byte(uintptr_t wr, uint8_t reg, uint8_t val)
+{
+	pon_arb_wr(wr + 0x10, val);
+	pon_arb_wr(wr + 0x00, ((uint32_t)reg << 4));
+	return pon_arb_wait_status(wr + 0x08);
+}
+
+static int
+reboot_pon_spare_set(uint32_t mode)
+{
+	uintptr_t obs, wr;
+	uint8_t val = (uint8_t)((mode & 0xffu) << 1), cur = 0, back = 0;
+
+	if (pon_spmi_find_chan(&obs, &wr) != 0) {
+		return -1;
+	}
+	for (int attempt = 0; attempt < 30; attempt++) {
+		if (!pon_spmi_read_byte(obs, 0x8f, &cur)) {
+			delay_us(2000);
+			continue;
+		}
+		uint8_t want = (uint8_t)((cur & ~0xfeu) | (val & 0xfeu));
+
+		if (!pon_spmi_write_byte(wr, 0x8f, want)) {
+			delay_us(2000);
+			continue;
+		}
+		if (pon_spmi_read_byte(obs, 0x8f, &back) && ((back & 0xfeu) == (val & 0xfeu))) {
+			return 0;
+		}
+		delay_us(2000);
+	}
+	return -2;
+}
+
 static void
 reboot_with_reason(uint32_t mode)
 {
+	if (running_live != NULL) {
+		/* A kernel is live on another core: UEFI SetSpareReg (SPMI) and flush_log (UFS BlockIo) can hang
+		 * on resources the kernel owns. Write ABL's IMEM restart magic ourselves and reset the phone
+		 * through the firmware's PSCI SYSTEM_RESET, exactly as the kernel's own psci_system_reset() does. */
+		if (PLAT != NULL && PLAT->restart_reason != 0) {
+			uint32_t magic = mode == 2 ? 0x77665500u : mode == 1 ? 0x77665502u : 0x77665501u;
+			volatile uint32_t *p = (volatile uint32_t *)(uintptr_t)PLAT->restart_reason;
+
+			*p = magic;
+			__asm__ volatile ("dsb ish" ::: "memory");
+			clean_dcache((uint64_t)(uintptr_t)p, (uint64_t)(uintptr_t)p + sizeof(*p));
+			__asm__ volatile ("dsb ish" ::: "memory");
+		}
+		int sp = reboot_pon_spare_set(mode);
+		print("reboot: live kernel: IMEM restart reason mode=%x, direct SPMI PON soft spare status=%d; PSCI SYSTEM_RESET\n",
+		    (uint64_t)mode, (uint64_t)(int64_t)sp);
+		delay_us(100000);       /* let the host read the OKAY already sent */
+		for (unsigned tries = 0; ; tries++) {
+			(void)psci_call(0x84000009u /* PSCI_SYSTEM_RESET */, 0, 0, 0);
+			if (tries % 20 == 19) {
+				(void)scm_raw(0x42000902ULL /* DEASSERT_PS_HOLD */, 1, 0);
+			}
+			delay_us(50000);
+		}
+	}
+
 	efi_status st = set_reboot_reason(mode);
 
 	print("reboot: set reason %x status %x\n", mode, st);
@@ -652,7 +794,12 @@ reboot_with_reason(uint32_t mode)
 		}
 	}
 	ST->rt->reset_system(0 /* EfiResetCold */, 0, 0, NULL);
-	for (;;) {
+	for (unsigned tries = 0; ; tries++) {
+		(void)psci_call(0x84000009u /* PSCI_SYSTEM_RESET */, 0, 0, 0);
+		if (tries > 20) {
+			__asm__ volatile ("wfi");
+		}
+		delay_us(50000);
 	}
 }
 
