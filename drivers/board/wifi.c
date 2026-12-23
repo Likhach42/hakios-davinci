@@ -366,6 +366,7 @@ hakios_wifi_option(const char *name)
 /* One access is one plain load or store (see board/adreno.c: the hypervisor carries some of them out). */
 #define HAKIOS_MMIO_EXACT
 #include "mmio.h"
+#include "rpmh.h"
 
 /* A stretch of registers; mapped when a step first needs it. */
 struct block {
@@ -3154,6 +3155,11 @@ step_exchange(void)
 bool
 hakios_wifi_radio_window(uint64_t *physical, uint64_t *size)
 {
+	if (hakios_board_has(HAKIOS_HAS_WIFI_WCN3990) && !hakios_board_has(HAKIOS_HAS_WIFI_WCN6750)) {
+		*physical = 0x18800000ull;       /* dt: wifi@18800000, reg "membase", 8 MB (SNOC) */
+		*size = 0x800000ull;
+		return true;
+	}
 	if (!hakios_board_has(HAKIOS_HAS_WIFI_WCN6750)) {
 		return false;
 	}
@@ -3778,7 +3784,10 @@ hakios_wifi_dsp_is_up(void)
 const uint8_t *
 hakios_wifi_driver_file(const char *name, uint64_t *size)
 {
-	const char *const files[][2] = { { "board.bin", hakios_board()->wifi.board_data }, { "regdb.bin", hakios_board()->wifi.regdb } };
+	const char *const files[][2] = {
+		{ "board.bin", hakios_board()->wifi.board_data }, { "regdb.bin", hakios_board()->wifi.regdb },
+		{ "firmware-5.bin", "firmware-5.bin" }, { "board-2.bin", "board-2.bin" },
+	};
 	const char *last = strrchr(name, '/');
 
 	last = last == NULL ? name : last + 1;
@@ -4028,6 +4037,164 @@ join_given(uint64_t began)
  * wifi=1: the whole of it on a thread of its own, so that the system starts meanwhile (the
  * firmware's calibration alone takes seven seconds). The steps that only look are left out.
  */
+/* ---- WCN3990-family Wi-Fi on SNOC (davinci's WCN3998), via Linux's ath10k on kernel/lx ------- */
+
+static volatile uint32_t wcn3990_goal;         /* wifi_step=N: stop after this phase; 0: all of it */
+
+static bool
+wcn3990_rpmh_write(const uint32_t *address, const uint32_t *data, unsigned count)
+{
+	const char *problem;
+
+	lck_mtx_lock(&hakios_rsc_lock);
+	problem = hakios_rpmh_send_rsc(rsc.base, hakios_board()->rpmh.tcs_offset, address, data, count);
+	lck_mtx_unlock(&hakios_rsc_lock);
+	if (problem != NULL) {
+		hakios_wifi_tell("wifi: RPMh write: %s\n", problem);
+		return false;
+	}
+	return true;
+}
+
+static bool
+wcn3990_power_on(void)
+{
+	static const struct { const char *name; uint16_t mv; } rails[] = {
+		{ "ldoa9", 752 },       /* vdd-cx-mx: PM6150 L9, 752 mV (vendor icnss_vreg_info) */
+		{ "ldoa10", 1800 },     /* WCN3998 PMU vddio: PM6150 L10A 1.8 V */
+		{ "ldoc1", 1800 },      /* WCN3998 PMU vddxo: PM6150L L1C 1.8 V */
+		{ "ldoc2", 1304 },      /* WCN3998 PMU vddrf: PM6150L L2C 1.304 V */
+		{ "ldoc10", 3300 },     /* WCN3998 PMU vddch0: PM6150L L10C 3.3 V */
+		{ "ldoc11", 3300 },     /* WCN3998 PMU vddch1: PM6150L L11C 3.3 V */
+	};
+
+	if (!cmd_db_there()) {
+		hakios_wifi_tell("wifi: the command database is not there: no power for the WCN3998\n");
+		return false;
+	}
+	need(&rsc);
+	for (unsigned i = 0; i < sizeof(rails) / sizeof(rails[0]); i++) {
+		const struct cmd_db_entry *entry = rpmh_resource(rails[i].name, 0);
+		uint32_t address[3], data[3];
+
+		if (entry == NULL || entry->address == 0 || ((entry->address >> 16) & 15) != 4) {
+			hakios_wifi_tell("wifi: RPMh has no VRM resource \"%s\" (%s)\n", rails[i].name,
+			    entry == NULL ? "not found" : "wrong type");
+			return false;
+		}
+		address[0] = entry->address;
+		address[1] = entry->address + 4;
+		address[2] = entry->address + 8;
+		data[0] = rails[i].mv;
+		data[1] = 1;
+		data[2] = 7;
+		hakios_wifi_tell("wifi: power: %s %u mV on\n", rails[i].name, rails[i].mv);
+		if (!wcn3990_rpmh_write(address, data, 3)) {
+			return false;
+		}
+	}
+	sleep_ms(20);
+	return true;
+}
+
+static bool
+wcn3990_wait_modem(void)
+{
+	for (unsigned ms = 0; ms < 30000; ms += 10) {
+		const struct hakios_qrtr_ops *transport = hakios_mpss_qrtr();
+
+		if (transport != NULL) {
+			hakios_qmi_set_transport(transport);
+			hakios_wifi_tell("wifi: the modem's QRTR is up (%u ms): WLFW QMI will go over it\n", ms);
+			return true;
+		}
+		if (ending) {
+			return false;
+		}
+		sleep_ms(10);
+	}
+	hakios_wifi_tell("wifi: THE MODEM'S QRTR IS NOT UP after 30 s: the WCN3998's WLFW cannot be reached (start modem=1)\n");
+	return false;
+}
+
+static void
+wcn3990_thread(__unused void *parameter, __unused wait_result_t result)
+{
+	uint64_t began = now_us();
+	uint32_t goal = wcn3990_goal;
+	bool ok = false;
+	int error = ENXIO;
+
+	whole_runs = true;
+	hakios_wifi_tell("wifi: WCN3998 on SNOC: step 1 power\n");
+	if (!wcn3990_power_on()) {
+		goto out;
+	}
+	if (goal == 1) {
+		ok = true;
+		goto out;
+	}
+	hakios_wifi_tell("wifi: WCN3998 on SNOC: step 2 wait for the modem's QRTR\n");
+	if (!wcn3990_wait_modem()) {
+		goto out;
+	}
+	if (goal == 2) {
+		ok = true;
+		goto out;
+	}
+	hakios_wifi_tell("wifi: WCN3998 on SNOC: step 3 prepare the radio's memory/SMMU and start ath10k\n");
+	if (hakios_lx_prepare() != 0) {
+		hakios_wifi_tell("wifi: NO MEMORY FOR THE RADIO in one piece: it is not brought up\n");
+		radio_space_off();
+		goto out;
+	}
+	error = hakios_lx_start();
+	radio_space_faults();
+	if (error != 0) {
+		hakios_wifi_tell("wifi: ath10k's start returns %d\n", error);
+		goto out;
+	}
+	ok = true;
+	if (goal == 3) {
+		goto out;
+	}
+	hakios_wifi_tell("wifi: THE WCN3998 RADIO IS UP, %llu.%llu s after the kernel began on it\n", (now_us() - began) / 1000000,
+	    (now_us() - began) / 100000 % 10);
+	join_given(began);
+out:
+	if (!ok) {
+		hakios_wifi_tell("wifi: THE WCN3998 DID NOT COME UP (%s)\n", ending ? "the run ends" : "see above");
+	}
+	whole_runs = false;
+	thread_terminate(current_thread());
+}
+
+static void
+hakios_wifi_wcn3990_init(uint32_t last_step)
+{
+	const struct hakios_board *board = hakios_board();
+	thread_t thread;
+
+	if (board->rpmh.cmd_db == 0 || board->rpmh.cmd_db_size == 0 || board->rpmh.rsc == 0 ||
+	    board->smmu.apps == 0 || board->pins.tlmm == 0) {
+		hakios_wifi_tell("wifi: disabled: the SoC file does not say where RPMh or the SMMU are (rpmh { }, smmu { })\n");
+		return;
+	}
+	apps_smmu.phys = board->smmu.apps;
+	rsc.phys = board->rpmh.rsc;
+	whole = true;
+	quiet = !(PE_parse_boot_argn("wifi_loud", (uint32_t[1]){ 0 }, sizeof(uint32_t)));
+	wcn3990_goal = last_step;
+	whole_runs = true;
+	if (kernel_thread_start(wcn3990_thread, NULL, &thread) != KERN_SUCCESS) {
+		whole_runs = false;
+		hakios_wifi_tell("wifi: no thread for the WCN3998: it is not brought up\n");
+		return;
+	}
+	thread_set_thread_name(thread, "wifi-wcn3990");
+	thread_deallocate(thread);
+}
+
 static void
 whole_thread(__unused void *parameter, __unused wait_result_t result)
 {
@@ -4093,6 +4260,10 @@ hakios_wifi_init(void)
 	}
 	if (last_step == 0 && on != 1) {
 		printf("wifi: wifi=%u is not understood: wifi=1 turns the radio on, wifi_step=N goes the first N steps of that\n", on);
+		return;
+	}
+	if (hakios_board_has(HAKIOS_HAS_WIFI_WCN3990) && !hakios_board_has(HAKIOS_HAS_WIFI_WCN6750)) {
+		hakios_wifi_wcn3990_init(last_step);
 		return;
 	}
 	if (!hakios_board_has(HAKIOS_HAS_WIFI_WCN6750)) {

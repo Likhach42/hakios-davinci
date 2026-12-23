@@ -175,6 +175,7 @@ int hakios_lx_start(void) { return ENXIO; }
 void hakios_lx_stop(void) { }
 struct hakios_qrtr_ops;
 void hakios_qmi_set_transport(const struct hakios_qrtr_ops *ops __unused) { }
+const struct hakios_qrtr_ops *hakios_mpss_qrtr(void) { return NULL; }
 struct hakios_sta_join;
 struct hakios_sta_state;
 int hakios_sta_ask_join_standing(const struct hakios_sta_join *what __unused) { return ENXIO; }

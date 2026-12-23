@@ -124,6 +124,7 @@ int      hakios_sta_ask_join_standing(const struct hakios_sta_join *what);
  * it was lost, or as the radio came on), which Darwin knows nothing of.
  */
 bool     hakios_sta_join_by_darwin(void);
+bool     hakios_sta_join_wanted(void);                                 /* a join or leave is waiting: a scan gives way */
 int      hakios_sta_ask_leave(void);
 bool     hakios_sta_busy(void);                                        /* something asked for is not over yet */
 bool     hakios_sta_powered(void);

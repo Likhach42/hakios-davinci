@@ -161,7 +161,7 @@ struct apple80211_scan_result {
 	uint8_t elements[1024];
 };
 
-/* ASSOCIATE (20): 592 bytes; of what follows the key (the RSN element wifid built, flags) nothing is used */
+/* ASSOCIATE (20) as Darwin 16.5 has it: 592 bytes; of what follows the key nothing is used */
 struct apple80211_assoc {
 	uint32_t version;
 	uint16_t mode, auth_lower, auth_upper, unused_0;
@@ -172,6 +172,22 @@ struct apple80211_assoc {
 	uint16_t key_flags, key_index;
 	uint8_t key[64];
 	uint8_t rest[0x250 - 0x88];
+};
+
+/*
+ * ASSOCIATE (20) as Darwin 26/27 sends it: 656 bytes.  What is up to the key is the same request with mode,
+ * auth_lower and auth_upper 32-bit fields instead of the three 16-bit fields and the spare word: every
+ * field after them is four bytes further on (the name at 0x14, the key at 0x4c).  The tail is not used.
+ */
+struct apple80211_assoc_27 {
+	uint32_t version;
+	uint32_t mode, auth_lower, auth_upper;
+	uint32_t ssid_length;
+	uint8_t ssid[32];
+	uint8_t bssid[6], unused_1[2];
+	uint32_t key_version, key_length, key_cipher;
+	uint16_t key_flags, key_index;
+	uint8_t key[64];
 };
 
 #define CIPHER_PMK              6
@@ -227,6 +243,9 @@ struct apple80211_link_changed {
 
 _Static_assert(sizeof(struct apple80211_assoc) == 592 && offsetof(struct apple80211_assoc, key) == 0x48,
     "the association request as Darwin 16.5 has it");
+_Static_assert(sizeof(struct apple80211_assoc_27) == 0x8c && offsetof(struct apple80211_assoc_27, ssid) == 0x14 &&
+    offsetof(struct apple80211_assoc_27, key_length) == 0x40 && offsetof(struct apple80211_assoc_27, key_cipher) == 0x44 &&
+    offsetof(struct apple80211_assoc_27, key) == 0x4c, "the association request as Darwin 26/27 has it");
 _Static_assert(sizeof(struct apple80211_link_changed) == 32 && offsetof(struct apple80211_link_changed, reason) == 0x14,
     "the link event as Darwin 16.5 reads it");
 _Static_assert(sizeof(struct apple80211_channels) == 4824, "the channel list as Darwin 16.5 has it");
@@ -680,52 +699,76 @@ out:
 static int
 set_join(const struct apple80211req *request, char *said, size_t said_size)
 {
-	struct apple80211_assoc *asked;
+	struct apple80211_assoc old;
+	struct apple80211_assoc_27 now;
 	struct hakios_sta_join *what;
+	uint32_t version, mode, auth_lower, auth_upper, ssid_length, key_length, key_cipher;
+	const uint8_t *ssid, *bssid, *key;
+	size_t prefix;
+	bool newer;
 	int error = 0, refused;
 
-	if (request->req_len < offsetof(struct apple80211_assoc, rest)) {
+	/*
+	 * Darwin 26/27 sends 656 bytes with the 32-bit association fields; Darwin 16.5 sent 592 with the 16-bit ones.
+	 * Anything at least as long as the newer request is read as the newer layout, the older request as the old one.
+	 */
+	newer = request->req_len >= 0x290;
+	prefix = newer ? sizeof(now) : offsetof(struct apple80211_assoc, rest);
+	if (request->req_len < prefix) {
 		return EINVAL;
 	}
-	asked = kalloc_data(sizeof(*asked), Z_WAITOK | Z_ZERO);
+	bzero(&old, sizeof(old));
+	bzero(&now, sizeof(now));
 	what = kalloc_data(sizeof(*what), Z_WAITOK | Z_ZERO);
-	if (asked == NULL || what == NULL || (error = copyin(request->req_data, asked, offsetof(struct apple80211_assoc, rest))) != 0) {
-		error = asked == NULL || what == NULL ? ENOMEM : error;
+	if (what == NULL || (error = copyin(request->req_data, newer ? (void *)&now : (void *)&old, prefix)) != 0) {
+		error = what == NULL ? ENOMEM : error;
+		goto out;
+	}
+	if (newer) {
+		version = now.version; mode = now.mode; auth_lower = now.auth_lower; auth_upper = now.auth_upper;
+		ssid_length = now.ssid_length; ssid = now.ssid; bssid = now.bssid; key_length = now.key_length;
+		key_cipher = now.key_cipher; key = now.key;
+	} else {
+		version = old.version; mode = old.mode; auth_lower = old.auth_lower; auth_upper = old.auth_upper;
+		ssid_length = old.ssid_length; ssid = old.ssid; bssid = old.bssid; key_length = old.key_length;
+		key_cipher = old.key_cipher; key = old.key;
+	}
+	if ((refused = auth_refused(auth_upper)) >= 0) {
+		hakios_say("apple80211: A JOIN OF %s IS REFUSED (authentication %#x): %s; the station joins WPA2 networks with a "
+		    "passphrase\n", auth_unbuilt[refused].name, auth_upper, auth_unbuilt[refused].why);
+		error = EINVAL;
 		goto out;
 	}
 	/* (lengths and kinds only: the name, the access point and the key stay out of the log) */
-	snprintf(said, said_size, " (a join: a name of %u bytes, %s access point, authentication %#x/%#x, a key of %u bytes of kind %u)",
-	    asked->ssid_length, asked->bssid[0] | asked->bssid[1] | asked->bssid[2] | asked->bssid[3] | asked->bssid[4] |
-	    asked->bssid[5] ? "a given" : "any", asked->auth_lower, asked->auth_upper, asked->key_length, asked->key_cipher);
+	snprintf(said, said_size, " (a join: version %u, a name of %u bytes, %s access point, authentication %#x/%#x, a key of %u "
+	    "bytes of kind %u)", version, ssid_length, bssid[0] | bssid[1] | bssid[2] | bssid[3] | bssid[4] | bssid[5] ?
+	    "a given" : "any", auth_lower, auth_upper, key_length, key_cipher);
 	/*
 	 * Refused here, with the reason said, rather than handed to the station as WPA2 with a passphrase: it would scan, find
 	 * the network cannot be joined that way and give back only "failed", after leaving the network joined before.
 	 */
-	if ((refused = auth_refused(asked->auth_upper)) >= 0) {
-		hakios_say("apple80211: A JOIN OF %s IS REFUSED (authentication %#x): %s; the station joins WPA2 networks with a "
-		    "passphrase\n", auth_unbuilt[refused].name, asked->auth_upper, auth_unbuilt[refused].why);
+	hakios_say("apple80211: join asked (%s layout, %u bytes): mode %#x auth %#x/%#x, name %u bytes, key %u bytes kind %u\n",
+	    newer ? "Darwin 26/27" : "Darwin 16.5", (unsigned)request->req_len, mode, auth_lower, auth_upper, ssid_length,
+	    key_length, key_cipher);
+	if (ssid_length == 0 || ssid_length > sizeof(what->ssid)) {
 		error = EINVAL;
 		goto out;
 	}
-	if (asked->ssid_length == 0 || asked->ssid_length > sizeof(what->ssid)) {
-		error = EINVAL;
-		goto out;
-	}
-	what->ssid_length = (uint8_t)asked->ssid_length;
-	memcpy(what->ssid, asked->ssid, asked->ssid_length);
-	memcpy(what->bssid, asked->bssid, sizeof(what->bssid));
-	if (asked->key_length == 0) {
+	what->ssid_length = (uint8_t)ssid_length;
+	memcpy(what->ssid, ssid, ssid_length);
+	memcpy(what->bssid, bssid, sizeof(what->bssid));
+	if (key_length == 0) {
 		what->security = HAKIOS_STA_OPEN;
-	} else if (asked->key_cipher == CIPHER_PASSPHRASE && asked->key_length >= 8 && asked->key_length <= 63) {
+	} else if (key_cipher == CIPHER_PASSPHRASE && key_length >= 8 && key_length <= 63) {
 		what->security = HAKIOS_STA_WPA2_PSK;
-		what->passphrase_length = (uint8_t)asked->key_length;
-		memcpy(what->passphrase, asked->key, asked->key_length);
-	} else if (asked->key_cipher == CIPHER_PMK && asked->key_length == sizeof(what->pmk)) {
+		what->passphrase_length = (uint8_t)key_length;
+		memcpy(what->passphrase, key, key_length);
+	} else if (key_cipher == CIPHER_PMK && key_length == sizeof(what->pmk)) {
 		what->security = HAKIOS_STA_WPA2_PSK;
-		memcpy(what->pmk, asked->key, sizeof(what->pmk));
+		memcpy(what->pmk, key, sizeof(what->pmk));
 	} else {
 		hakios_say("apple80211: A JOIN WITH A KEY OF KIND %u (%u bytes) IS REFUSED: the station takes a passphrase of 8 to 63 "
-		    "bytes (kind 10) or its key of 32 (kind 6), nothing else (WEP is not done)\n", asked->key_cipher, asked->key_length);
+		    "bytes (kind 10) or its key of 32 (kind 6), nothing else (WEP is not done)\n", key_cipher, key_length);
 		error = EINVAL;
 		goto out;
 	}
@@ -734,10 +777,8 @@ set_join(const struct apple80211req *request, char *said, size_t said_size)
 	lck_mtx_unlock(&apple80211_lock);
 	error = hakios_sta_ask_join(what);
 out:
-	if (asked != NULL) {
-		memset_s(asked, sizeof(*asked), 0, sizeof(*asked));
-		kfree_data(asked, sizeof(*asked));
-	}
+	memset_s(&old, sizeof(old), 0, sizeof(old));
+	memset_s(&now, sizeof(now), 0, sizeof(now));
 	if (what != NULL) {
 		memset_s(what, sizeof(*what), 0, sizeof(*what));
 		kfree_data(what, sizeof(*what));
@@ -857,7 +898,8 @@ hakios_apple80211_event(enum hakios_sta_event event, int status)
 	if (said < 200) {
 		said++;
 		printf("apple80211: the station says: %s, %d\n", event == HAKIOS_STA_POWER ? "power" : event == HAKIOS_STA_SCAN_DONE ?
-		    "a scan is over" : event == HAKIOS_STA_JOIN_DONE ? "a join is over" : "the link", status);
+		    "a scan is over" : event == HAKIOS_STA_JOIN_DONE ? "a join is over" : event == HAKIOS_STA_QUALITY ?
+		    "the quality changed" : "the link", status);
 	}
 	switch (event) {
 	case HAKIOS_STA_POWER:
@@ -878,10 +920,36 @@ hakios_apple80211_event(enum hakios_sta_event event, int status)
 		if (!hakios_sta_join_by_darwin()) {
 			break;
 		}
-		lck_mtx_lock(&apple80211_lock);
-		join_result = status == 0 ? 1 : status == EAUTH ? 21 : status == ETIMEDOUT ? 9 : 2;
-		lck_mtx_unlock(&apple80211_lock);
-		post(EVENT_ASSOC_DONE, NULL, 0);
+		{
+			/*
+			 * Darwin 26/27's IO80211 reads this event's payload as its association record: 10 entries of 0x34
+			 * bytes, then the result at 0x214 and a word at 0x218 telling whether that result is used (else
+			 * it asks ASSOCIATE_RESULT). With no payload the framework read the 0xaa fill of its receive
+			 * buffer as a failed result -- "Failed to join" although the network was joined. Entry 0 is
+			 * the access point joined (its address and strength); the rest is empty.
+			 */
+			uint8_t event[0x220];
+			struct hakios_sta_state *state;
+			uint32_t result, has_result = 1;
+
+			lck_mtx_lock(&apple80211_lock);
+			join_result = status == 0 ? 1 : status == EAUTH ? 21 : status == ETIMEDOUT ? 9 : 2;
+			result = join_result;
+			lck_mtx_unlock(&apple80211_lock);
+			bzero(event, sizeof(event));
+			if (result == 1 && (state = kalloc_data(sizeof(*state), Z_WAITOK)) != NULL) {
+				int32_t rssi;
+
+				hakios_sta_state(state);
+				memcpy(event, state->bss.bssid, 6);
+				rssi = state->bss.rssi;
+				memcpy(event + 0x2c, &rssi, sizeof(rssi));
+				kfree_data(state, sizeof(*state));
+			}
+			memcpy(event + 0x214, &result, sizeof(result));
+			memcpy(event + 0x218, &has_result, sizeof(has_result));
+			post(EVENT_ASSOC_DONE, event, sizeof(event));
+		}
 		break;
 	case HAKIOS_STA_LINK: {
 		struct apple80211_link_changed link = { .down = status != 1, .involuntary = status != 1 && status != 0,

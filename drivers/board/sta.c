@@ -481,6 +481,17 @@ hakios_sta_join_by_darwin(void)
 	return join_by_darwin;
 }
 
+bool
+hakios_sta_join_wanted(void)
+{
+	bool wanted;
+
+	lck_mtx_lock(&sta_lock);
+	wanted = asked_join || asked_leave;
+	lck_mtx_unlock(&sta_lock);
+	return wanted;
+}
+
 int
 hakios_sta_ask_leave(void)
 {
