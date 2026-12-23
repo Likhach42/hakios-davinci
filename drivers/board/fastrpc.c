@@ -14,7 +14,7 @@
  * "fastrpcglink-apps-dsp", which the DSP opens: a call is a 40-byte message {process, thread, context, handle,
  * scalars, the address and size of its arguments}; the context's low bits say the domain (2: sensors); the answer is
  * 16 bytes {context, value}. The arguments lie in memory of ours that the DSP reads and writes through the SMMU
- * (stream 0x1803: dt qcom,msm_fastrpc_compute_cb10 iommus, Linux's compute-cb@3), at an address whose bits 32 up are
+ * (stream 0x1b23: dt qcom,msm_fastrpc_compute_cb10 iommus, Linux's compute-cb@3), at an address whose bits 32 up are
  * that stream's low bits: a table of each argument's place and length, then the arguments, 128-aligned.
  *
  * What we say, in order (hexagonrpcd's rpcd.c and listener.c):
@@ -46,6 +46,9 @@
 #include <sys/board/motion.h>
 #include <vm/vm_kern.h>
 #include <vm/vm_kern_xnu.h>
+
+#define HAKIOS_MMIO_EXACT
+#include "mmio.h"
 
 extern kern_return_t thread_terminate(thread_t thread);
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
@@ -109,7 +112,7 @@ get(struct block *b, uint32_t offset)
 	if (!need(b)) {
 		return 0;
 	}
-	return *(volatile uint32_t *)(b->base + offset);
+	return rd(b->base + offset);
 }
 
 static void
@@ -118,7 +121,7 @@ put(struct block *b, uint32_t offset, uint32_t value)
 	if (!need(b)) {
 		return;
 	}
-	*(volatile uint32_t *)(b->base + offset) = value;
+	wr(b->base + offset, value);
 	__asm__ volatile ("dsb sy");
 }
 
@@ -152,7 +155,7 @@ put(struct block *b, uint32_t offset, uint32_t value)
 #define SMMU_FSR_ALL            0xc00001fe
 #define PTE                     (3ull | 1ull << 6 | 2ull << 8 | 1ull << 10 | 1ull << 11)       /* as board/sound.c's */
 
-#define FRPC_STREAM             0x1803
+#define FRPC_STREAM             0x1b23  /* dt: qcom,msm_fastrpc_compute_cb10 (adsprpc-smd) iommus = <&apps_smmu 0x1b23 0x0>, Linux compute-cb@3 */
 #define FRPC_STREAM_BITS        (3ull << 32)    /* the stream's low bits (0x1803 & 0xf), where the DSP takes them from */
 #define FRPC_ADDRESSES          0x40000000ull   /* where our memory is in the stream's space */
 #define POOL_PAGES              1024            /* 4 MB: the calls' arguments, and what the DSP asks for */
@@ -183,6 +186,8 @@ space_find(void)
 		tell("fastrpc: the SMMU's layout is not a megabyte: its contexts are not looked for\n");
 		return false;
 	}
+	tell("fastrpc: the SMMU: scr0 %#x idr0 %#x idr1 %#x: %u match registers, %u contexts, page %#x, pages %u\n", scr0, idr0, idr1,
+	    matches, contexts, space.page, space.pages);
 	space.match = ~0u;
 	for (uint32_t n = 0; n < matches && SMMU_SMR(n) < 0xc00; n++) {
 		uint32_t smr = get(&apps_smmu, SMMU_SMR(n)), s2cr = get(&apps_smmu, SMMU_S2CR(n));
@@ -214,6 +219,8 @@ space_find(void)
 		tell("fastrpc: context %u is switched on although no stream goes through it: left alone\n", space.context);
 		return false;
 	}
+	tell("fastrpc: the SMMU's choice: match register %u (old smr %#x s2cr %#x), context %u at %#x (old sctlr %#x)\n", space.match,
+	    space.old_smr, space.old_s2cr, space.context, apps_smmu_context.phys, space.old_sctlr);
 	space.found = true;
 	return true;
 }
@@ -272,8 +279,10 @@ space_on(void)
 	put(&apps_smmu, smr, 1u << 31 | FRPC_STREAM);
 	if (get(&apps_smmu, smr) != (1u << 31 | FRPC_STREAM) || (get(&apps_smmu, s2cr) & 0x300ff) != space.context ||
 	    !(get(&apps_smmu_context, SMMU_CB_SCTLR) & 1)) {
-		tell("fastrpc: THE SMMU DID NOT TAKE WHAT WAS WRITTEN: stream %#x is not going through context %u\n", FRPC_STREAM,
-		    space.context);
+		tell("fastrpc: THE SMMU DID NOT TAKE WHAT WAS WRITTEN: stream %#x is not going through context %u (wanted smr %#x s2cr %#x; "
+		    "read smr %#x s2cr %#x sctlr %#x ttbr0 %#x%08x, match %u)\n", FRPC_STREAM, space.context, 1u << 31 | FRPC_STREAM,
+		    space.context, get(&apps_smmu, smr), get(&apps_smmu, s2cr), get(&apps_smmu_context, SMMU_CB_SCTLR),
+		    get(&apps_smmu_context, SMMU_CB_TTBR0 + 4), get(&apps_smmu_context, SMMU_CB_TTBR0), space.match);
 		return false;
 	}
 	tell("fastrpc: stream %#x goes through context %u of the SMMU (match register %u): %u KB of ours at %#llx for the DSP\n",
@@ -477,29 +486,73 @@ static char *manifest;                  /* /fw/sensors/manifest: a path a line, 
 static uint64_t manifest_size;
 
 static struct {
-	bool used, dir;
+	bool used, dir, sink;
 	const uint8_t *data;            /* a file's bytes, whole */
 	uint64_t size, at;              /* its size and our place in it; a directory's: the place in the manifest */
 	char path[160];                 /* a directory's, with its slash */
 } files[FILES];
 
-/* The DSP's path as ours: relative to /fw/sensors/, Android's names for the same places taken to one. */
+/*
+ * The DSP's path as ours, relative to /fw/sensors/: Android's names for the same places taken to one,
+ * "." and ".." taken out (the DSP names ".../registry/registry/../sns_reg_version"); a ".." above the
+ * root is refused, so nothing outside fw/sensors is ever named.
+ */
 static bool
-our_path(const char *theirs, char *ours, size_t room)
+our_path(const char *theirs, const char *dir, char *ours, size_t room)
 {
-	const char *p = theirs;
+	char joined[256], clean[256];
+	const char *p = joined;
+	size_t at = 0;
 
-	while (*p == '/') {
-		p++;
-	}
-	if (strncmp(p, "persist/", 8) == 0) {
-		snprintf(ours, room, "mnt/vendor/%s", p);
-	} else if (strncmp(p, "system/vendor/", 14) == 0) {
-		snprintf(ours, room, "%s", p + 7);
+	if (theirs[0] == '/') {
+		snprintf(joined, sizeof(joined), "%s", theirs);
 	} else {
-		snprintf(ours, room, "%s", p);
+		snprintf(joined, sizeof(joined), "%s/%s", dir, theirs);
 	}
-	return strnstr(ours, "..", room) == NULL;
+	if (strncmp(p, "/system/vendor/", 15) == 0) {
+		p += 7;
+	}
+	clean[0] = 0;
+	while (*p != 0) {
+		const char *end;
+		size_t n;
+
+		while (*p == '/') {
+			p++;
+		}
+		end = p;
+		while (*end != 0 && *end != '/') {
+			end++;
+		}
+		n = (size_t)(end - p);
+		if (n == 0 || (n == 1 && p[0] == '.')) {
+			/* nothing */
+		} else if (n == 2 && p[0] == '.' && p[1] == '.') {
+			if (at == 0) {
+				return false;
+			}
+			while (at > 0 && clean[at - 1] != '/') {
+				at--;
+			}
+			at = at > 0 ? at - 1 : 0;
+			clean[at] = 0;
+		} else {
+			if (at + 1 + n >= sizeof(clean)) {
+				return false;
+			}
+			clean[at++] = '/';
+			memcpy(clean + at, p, n);
+			at += n;
+			clean[at] = 0;
+		}
+		p = end;
+	}
+	if (strncmp(clean, "/persist/", 9) == 0) {
+		snprintf(ours, room, "mnt/vendor%s", clean);
+	} else {
+		snprintf(ours, room, "%s", clean[0] == '/' ? clean + 1 : clean);
+	}
+	return true;
 }
 
 static int
@@ -513,11 +566,35 @@ file_slot(void)
 	return -1;
 }
 
+/* What /sys/devices/soc0 says on this phone, which the sensor hub asks through the file service. */
+static const struct {
+	const char *path, *value;
+} soc_files[] = {
+	{ "sys/devices/soc0/hw_platform", "DAVINCI\n" },
+	{ "sys/devices/soc0/platform_subtype", "0\n" },
+	{ "sys/devices/soc0/platform_subtype_id", "0\n" },
+	{ "sys/devices/soc0/platform_version", "SM7150\n" },
+	{ "sys/devices/soc0/soc_id", "365\n" },
+	{ "sys/devices/soc0/revision", "1.0\n" },
+};
+
 static const uint8_t *
 file_bytes(const char *path, uint64_t *size)
 {
 	char name[200];
 
+	for (unsigned i = 0; i < sizeof(soc_files) / sizeof(soc_files[0]); i++) {
+		if (strcmp(path, soc_files[i].path) == 0) {
+			size_t n = strlen(soc_files[i].value);
+			uint8_t *copy = kalloc_data(n, Z_WAITOK);
+
+			if (copy != NULL) {
+				memcpy(copy, soc_files[i].value, n);
+			}
+			*size = n;
+			return copy;
+		}
+	}
 	snprintf(name, sizeof(name), "sensors/%s", path);
 	return hakios_adsp_fw_file(name, size);
 }
@@ -560,7 +637,7 @@ struct buffers {
 	} b[MAX_ARGS];
 };
 
-static uint32_t opens, reads, refusals, missing;
+static uint32_t opens, reads, refusals, missing, prints;
 
 static uint32_t
 word(const struct buffers *in, uint32_t at)
@@ -631,7 +708,8 @@ apps_std(uint32_t method, const struct buffers *in, uint8_t **out, const uint32_
 		uint32_t size = word(in, 4), n;
 
 		fd = word(in, 0);
-		if (fd >= FILES || !files[fd].used || files[fd].dir || out_length[0] < 8 || out_length[1] < size) {
+		if (fd >= FILES || !files[fd].used || files[fd].dir || files[fd].sink || out_length[0] < 8 ||
+		    out_length[1] < size) {
 			return AEE_EBADPARM;
 		}
 		n = files[fd].at >= files[fd].size ? 0 : (uint32_t)MIN((uint64_t)size, files[fd].size - files[fd].at);
@@ -659,28 +737,34 @@ apps_std(uint32_t method, const struct buffers *in, uint8_t **out, const uint32_
 		files[fd].at = (uint64_t)to;
 		return 0;
 	}
+	case 0:         /* fopen: the name, the mode -> fd */
 	case 19: {      /* fopen_with_env: the variable, the delimiter, the name, the mode -> fd */
-		char variable[32];
+		char variable[32] = "";
+		bool with_env = method == 19;
+		const char *dir;
 
-		if (!string_arg(in, 1, variable, sizeof(variable)) || !string_arg(in, 3, theirs, sizeof(theirs)) ||
-		    !string_arg(in, 4, mode, sizeof(mode)) || out_length[0] < 4) {
+		if ((with_env && !string_arg(in, 1, variable, sizeof(variable))) ||
+		    !string_arg(in, with_env ? 3 : 1, theirs, sizeof(theirs)) ||
+		    !string_arg(in, with_env ? 4 : 2, mode, sizeof(mode)) || out_length[0] < 4) {
 			return AEE_EBADPARM;
 		}
 		opens++;
 		if (mode[0] == 'w' || mode[0] == 'a' || strchr(mode, '+') != NULL) {
-			refusals++;
-			tell("fastrpc: the DSP opens \"%s\" to write (\"%s\"): refused, files are read only here\n", theirs, mode);
-			return AEE_EUNSUPPORTED;
+			/* (the registry it makes from the JSON files, temp.json, sns_reg_version: taken and dropped) */
+			if ((slot = file_slot()) < 0) {
+				return AEE_ENOMEMORY;
+			}
+			files[slot].used = true;
+			files[slot].sink = true;
+			files[slot].at = 0;
+			strlcpy(files[slot].path, theirs, sizeof(files[slot].path));
+			fd = (uint32_t)slot;
+			memcpy(out[0], &fd, 4);
+			return 0;
 		}
-		if (theirs[0] != '/') {
-			/* (a name on a search path: the DSP's libraries, ADSP_LIBRARY_PATH, or the audio's, ADSP_AVS_CFG_PATH) */
-			char joined[200];
-
-			snprintf(joined, sizeof(joined), "%s%s", strcmp(variable, "ADSP_AVS_CFG_PATH") == 0 ? "/vendor/etc/acdbdata/" :
-			    "/usr/lib/qcom/adsp/", theirs);
-			strlcpy(theirs, joined, sizeof(theirs));
-		}
-		if (!our_path(theirs, ours, sizeof(ours)) || (slot = file_slot()) < 0) {
+		/* (a name on a search path: the DSP's libraries, or the audio's, ADSP_AVS_CFG_PATH) */
+		dir = strcmp(variable, "ADSP_AVS_CFG_PATH") == 0 ? "/vendor/etc/acdbdata" : "/usr/lib/qcom/adsp";
+		if (!our_path(theirs, dir, ours, sizeof(ours)) || (slot = file_slot()) < 0) {
 			return AEE_EFAILED;
 		}
 		files[slot].data = file_bytes(ours, &files[slot].size);
@@ -696,10 +780,63 @@ apps_std(uint32_t method, const struct buffers *in, uint8_t **out, const uint32_
 		memcpy(out[0], &fd, 4);
 		return 0;
 	}
+	case 5: {       /* fwrite: {fd, size} -> {written, eof}: into a sink, all of it */
+		uint32_t length = in->n > 1 ? in->b[1].length : 0;
+
+		fd = word(in, 0);
+		if (fd >= FILES || !files[fd].used || !files[fd].sink || out_length[0] < 8) {
+			return AEE_EBADPARM;
+		}
+		files[fd].at += length;
+		memcpy(out[0], &length, 4);
+		return 0;
+	}
+	case 8:         /* ftell: {fd} -> {position} */
+	case 10:        /* flen: {fd} -> {length} */
+	case 12: {      /* feof: {fd} -> {eof} */
+		uint64_t value;
+
+		fd = word(in, 0);
+		if (fd >= FILES || !files[fd].used || files[fd].dir) {
+			return AEE_EBADPARM;
+		}
+		value = method == 8 ? files[fd].at : method == 10 ? files[fd].size : files[fd].at >= files[fd].size;
+		if (method == 10) {
+			memcpy(out[0], &value, 8);
+		} else {
+			uint32_t word_value = (uint32_t)value;
+
+			memcpy(out[0], &word_value, 4);
+		}
+		return 0;
+	}
+	case 11:        /* rewind */
+		fd = word(in, 0);
+		if (fd < FILES && files[fd].used) {
+			files[fd].at = 0;
+		}
+		return 0;
+	case 15: {      /* print_string: the DSP's word to us, said */
+		char text[200];
+
+		if (string_arg(in, 1, text, sizeof(text))) {
+			if (prints++ < 8) {
+				tell("fastrpc: the DSP says: %s\n", text);
+			}
+		}
+		return 0;
+	}
+	case 23:        /* fsync */
+	case 24:        /* fremove */
+	case 29:        /* mkdir */
+	case 32:        /* ftrunc */
+	case 33:        /* frename */
+		return 0;
 	case 26: {      /* opendir: the name -> a directory (u64) */
 		uint64_t dir;
 
-		if (!string_arg(in, 1, theirs, sizeof(theirs)) || out_length[0] < 8 || !our_path(theirs, ours, sizeof(ours) - 1)) {
+		if (!string_arg(in, 1, theirs, sizeof(theirs)) || out_length[0] < 8 ||
+		    !our_path(theirs, "", ours, sizeof(ours) - 1)) {
 			return AEE_EBADPARM;
 		}
 		if (ours[0] != 0 && ours[strlen(ours) - 1] != '/') {
@@ -791,13 +928,7 @@ apps_std(uint32_t method, const struct buffers *in, uint8_t **out, const uint32_
 		if (!string_arg(in, 1, theirs, sizeof(theirs)) || out_length[0] < 96) {
 			return AEE_EBADPARM;
 		}
-		if (theirs[0] != '/') {
-			char joined[200];
-
-			snprintf(joined, sizeof(joined), "/usr/lib/qcom/adsp/%s", theirs);
-			strlcpy(theirs, joined, sizeof(theirs));
-		}
-		if (!our_path(theirs, ours, sizeof(ours))) {
+		if (!our_path(theirs, "/usr/lib/qcom/adsp", ours, sizeof(ours))) {
 			return AEE_EFAILED;
 		}
 		bzero(out[0], 96);
@@ -958,8 +1089,14 @@ out_sizes(uint32_t handle, uint32_t method, const struct buffers *in, uint32_t c
 	} else if (handle == 1 && method == 4 && count == 2) {  /* fread: {read, eof}, the bytes */
 		sizes[0] = 8;
 		sizes[1] = word(in, 4);
-	} else if (handle == 1 && (method == 19) && count == 1) {
+	} else if (handle == 1 && (method == 0 || method == 19) && count == 1) {
 		sizes[0] = 4;
+	} else if (handle == 1 && method == 5 && count == 1) {  /* fwrite: {written, eof} */
+		sizes[0] = 8;
+	} else if (handle == 1 && (method == 8 || method == 12) && count == 1) {
+		sizes[0] = 4;
+	} else if (handle == 1 && method == 10 && count == 1) {
+		sizes[0] = 8;
 	} else if (handle == 1 && method == 26 && count == 1) {
 		sizes[0] = 8;
 	} else if (handle == 1 && method == 28 && count == 1) {

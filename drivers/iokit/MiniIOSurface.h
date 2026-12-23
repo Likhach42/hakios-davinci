@@ -108,6 +108,19 @@ struct minisurf_aux {
 
 #define MINISURF_AUX_OFFSET     0x400           /* of the aux structure inside the shared page */
 
+/*
+ * A piece of the loader's low DMA memory (boot-args lowdma=, lowdma_mb=): RAM below 4 GB that the display controller can
+ * fetch from with its 32-bit addresses. It is mapped write-back in the kernel (and into clients by the descriptor), so
+ * whoever writes it for the hardware cleans the caches first (MiniIOSurfaceLowCleanRange()).
+ */
+struct MiniIOSurfaceLowBuffer {
+	IOMemoryDescriptor * memory;
+	IOMemoryMap *        map;
+	uint8_t *            virt;          /* the same, mapped in the kernel */
+	uint64_t             phys;
+	vm_size_t            bytes;
+};
+
 class MiniIOSurface : public OSObject
 {
 	OSDeclareDefaultStructors(MiniIOSurface);
@@ -115,7 +128,7 @@ class MiniIOSurface : public OSObject
 public:
 	uint32_t                        sid;
 	uint32_t                        holders;        /* clients, send rights, kernel users */
-	IOBufferMemoryDescriptor *      memory;         /* one page of shared state, then the pixels */
+	IOMemoryDescriptor *            memory;         /* one page of shared state, then the pixels */
 	uint8_t *                       kbase;          /* the same, in the kernel */
 	/*
 	 * ... unless the surface was made around memory its maker has already (IOSurfaceAddress):
@@ -158,9 +171,12 @@ public:
 	struct minisurf_plane           planes[MINISURF_MAX_PLANES];
 	OSDictionary *                  values;
 	uint32_t                        useCount[2];
-	/* the physical address of `memory` when it is one piece below 4 GB, for the display controller to fetch the pixels
-	 * from itself (MiniIOSurfaceSetScanout); 0 otherwise */
+	/* the physical address of `memory` when it is a piece of low DMA memory for the display controller to fetch the pixels
+	 * from itself (MiniIOSurfaceSetScanout); 0 otherwise. Then `scanoutVirt` is its mapping here (the surface's `kbase`)
+	 * and `scanoutSize` the bytes of it to clean for the controller. */
 	uint64_t                        scanoutPhys;
+	uint8_t *                       scanoutVirt;
+	vm_size_t                       scanoutSize;
 	uint32_t                        purgeable;
 	/*
 	 * Of `holders`, those of other parts of the kernel (MiniIOSurfaceCopy(): a swap the display has yet to show, a GPU
@@ -243,6 +259,14 @@ void            MiniIOSurfaceDrop(MiniIOSurface * surface);
 unsigned        MiniIOSurfaceSetScanout(uint32_t width, uint32_t height);
 /* where the display controller fetches SURFACE's first pixel from, or 0 when it cannot (not such a surface) */
 uint64_t        MiniIOSurfaceScanoutAddress(MiniIOSurface * surface);
+/* the low DMA pool the display's buffers come from (MiniIOSurface.cpp): allocate from it top-down, give a piece back */
+bool            MiniIOSurfaceLowAllocate(vm_size_t bytes, MiniIOSurfaceLowBuffer * out);
+void            MiniIOSurfaceLowRelease(MiniIOSurfaceLowBuffer * low);
+/* clean (write back, keep) or flush (write back and invalidate) a mapped range of a low buffer on every online processor */
+void            MiniIOSurfaceLowCleanRange(const void * virt, vm_size_t bytes);
+void            MiniIOSurfaceLowFlushRange(const void * virt, vm_size_t bytes);
+/* clean SURFACE's low memory before the display controller fetches it (a surface not of the low pool: nothing) */
+void            MiniIOSurfaceScanoutClean(MiniIOSurface * surface);
 /* A Mach send right for the surface in the task (what IOSurfaceCreateMachPort gives); 0 on failure. */
 mach_port_name_t MiniIOSurfaceMakeSendRight(task_t task, MiniIOSurface * surface);
 

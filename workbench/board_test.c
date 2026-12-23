@@ -29,7 +29,7 @@ known_phone(void)
 	/* a command-mode panel, followed on the interface it hangs on */
 	CHECK(hakios_board_has(HAKIOS_HAS_DISPLAY_SCAN) && b != NULL && b->display.intf == 0x0ae6b800 && !b->backlight.video_mode,
 	    "its panel's readout: %#x", b ? b->display.intf : 0);
-	CHECK(!hakios_board_has(HAKIOS_HAS_HAPTIC_AW86927) && !hakios_board_has(HAKIOS_HAS_TORCH_PM8350C) &&
+	CHECK(!hakios_board_has(HAKIOS_HAS_HAPTIC_AW86927) && !hakios_board_has(HAKIOS_HAS_TORCH_PM8350C) && !hakios_board_has(HAKIOS_HAS_TORCH_PM6150L) &&
 	    !hakios_board_has(HAKIOS_HAS_SPEAKER_AW88261) && !hakios_board_has(HAKIOS_HAS_CAMERA_SM7325) &&
 	    !hakios_board_has(HAKIOS_HAS_WIFI_WCN6750) && !hakios_board_has(HAKIOS_HAS_MIC_WCD938X) &&
 	    !hakios_board_has(HAKIOS_HAS_IMU_LSM6DSO) && !hakios_board_has(HAKIOS_HAS_IMU_BMI160),
@@ -237,7 +237,7 @@ table(void)
 		CHECK(!(b->features & HAKIOS_HAS_BUTTONS_PMIC) || (b->spmi.core != 0 && b->spmi.cnfg != 0 && b->spmi.observer != 0 &&
 		    b->buttons.pon != 0 && b->buttons.volume_up != 0), "%s: buttons-pmic without spmi { } or buttons { }", b->name);
 		CHECK(b->rtc.peripheral == 0 || b->spmi.core != 0, "%s: rtc { } without spmi { }", b->name);
-		CHECK(!(b->features & (HAKIOS_HAS_TORCH_PM8350C | HAKIOS_HAS_CAMERA_SM7325)) || (b->spmi.core != 0 &&
+		CHECK(!(b->features & (HAKIOS_HAS_TORCH_PM8350C | HAKIOS_HAS_TORCH_PM6150L | HAKIOS_HAS_CAMERA_SM7325)) || (b->spmi.core != 0 &&
 		    b->spmi.channels != 0), "%s: a driver that writes to a PMIC without the arbiter's channels", b->name);
 		CHECK(!(b->features & (HAKIOS_HAS_TOUCH_GOODIX | HAKIOS_HAS_TOUCH_FT3658U | HAKIOS_HAS_SPEAKER_AW88261 |
 		    HAKIOS_HAS_HAPTIC_AW86927 | HAKIOS_HAS_CAMERA_SM7325 | HAKIOS_HAS_MIC_WCD938X | HAKIOS_HAS_WIFI_WCN6750 |
@@ -291,7 +291,7 @@ table(void)
 		CHECK(!(b->features & HAKIOS_HAS_SPEAKER_AW88261) || (b->speaker.sda != b->speaker.scl &&
 		    b->speaker.address[0] != 0 && b->speaker.address[1] != 0 && b->speaker.address[0] != b->speaker.address[1]),
 		    "%s: the speaker amplifiers' driver without their bus and addresses", b->name);
-		CHECK(!(b->features & HAKIOS_HAS_TORCH_PM8350C) || (b->torch.flash != 0 && b->torch.temp_alarm != 0),
+		CHECK(!(b->features & (HAKIOS_HAS_TORCH_PM8350C | HAKIOS_HAS_TORCH_PM6150L)) || (b->torch.flash != 0 && b->torch.temp_alarm != 0),
 		    "%s: the flashlight's driver without its peripherals", b->name);
 		CHECK(!(b->features & HAKIOS_HAS_DDR_RPMH) || (b->rpmh.cmd_db != 0 && b->rpmh.cmd_db_size != 0 && b->rpmh.rsc != 0 &&
 		    b->rpmh.tcs_offset != 0), "%s: ddr-rpmh without rpmh { }", b->name);
@@ -303,10 +303,10 @@ table(void)
 		    b->name);
 		if (b->features & HAKIOS_HAS_GPU_A660) {
 			CHECK(b->gpu.chip_id != 0 && b->gpu.model != NULL && b->gpu.firmware != NULL, "%s: gpu-a660 without gpu { }", b->name);
-			CHECK(b->gpu.speed_count >= 1 && b->gpu.speed_count <= 5 && b->gpu.default_speed >= 1 &&
+			CHECK(b->gpu.speed_count >= 1 && b->gpu.speed_count <= 10 && b->gpu.default_speed >= 1 &&
 			    b->gpu.default_speed <= b->gpu.speed_count, "%s: %u GPU speeds, default %u", b->name, b->gpu.speed_count,
 			    b->gpu.default_speed);
-			for (unsigned s = 1; s < b->gpu.speed_count && s < 5; s++) {
+			for (unsigned s = 1; s < b->gpu.speed_count && s < 10; s++) {
 				CHECK(b->gpu.speeds_khz[s - 1] < b->gpu.speeds_khz[s], "%s: GPU speeds from the slowest up", b->name);
 			}
 		}

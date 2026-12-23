@@ -1997,6 +1997,7 @@ hakios_sysctl_switch_root SYSCTL_HANDLER_ARGS
 	if (req->newptr == USER_ADDR_NULL) {
 		return SYSCTL_OUT(req, hakios_root_switched ? "1" : "0", 2);
 	}
+	printf("hakios: switch_root called by pid %d (%zu bytes)\n", proc_getpid(current_proc()), req->newlen);
 	if (proc_getpid(current_proc()) != 1 || suser(kauth_cred_get(), NULL) != 0) {
 		return EPERM;
 	}

@@ -87,7 +87,7 @@
  * into that window and nowhere else (ufshc_set_write_window), or, when that driver is not in, through the loader as
  * /dev/rufs_darwin's do.
  */
-#define UFS_VAR_FIRST      3145728ULL
+#define UFS_VAR_FIRST      1180672ULL
 
 /* iokit/Kernel/BoardMedia.cpp: an IOMedia "disk0" of BYTES */
 extern int hakios_media_publish(const char *bsd_name, uint64_t bytes, uint32_t block_size, int major, int minor);

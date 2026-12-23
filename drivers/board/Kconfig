@@ -192,6 +192,16 @@ config TOUCH_FTS
 	help
 	  A FocalTech FT3658U on a serial engine as SPI (board/fts.c, the board's "touch-ft3658u").
 
+config TOUCH_GOODIX_I2C
+	bool "Goodix GT9886-family touch screens on I2C"
+	default y
+	select QCOM_TLMM
+	select QCOM_RPMH
+	help
+	  A Goodix GT9886-family controller on two of the SoC's pins as I2C, driven by hand (board/goodix_i2c.c, the
+	  board's "touch-goodix-i2c" and touch-i2c { }). The chip's own firmware runs its touch reports; no firmware is
+	  uploaded here.
+
 config TOUCH_FT5X06
 	bool "FocalTech FT5x06-family touch screens on I2C"
 	default y
@@ -200,6 +210,14 @@ config TOUCH_FT5X06
 	help
 	  A FocalTech controller of the FT5x06 register family (FT5x06, FT5x46, FT6x36 ...) on two of the SoC's pins as
 	  I2C, driven by hand (board/ft5x06.c, the board's "touch-ft5x06" and touch-i2c { }). No firmware is uploaded.
+
+config NFC_NXP
+	bool "An NXP NCI NFC controller on I2C"
+	default y
+	select QCOM_TLMM
+	help
+	  An NXP NCI NFC controller found on its I2C bus, powered and probed with NCI (board/nfc.c, the board's
+	  "nfc-nxp", nfc=). The bus is driven by hand on two of the SoC's pins, as the touch screen's is.
 
 config ADRENO_A6XX
 	bool "Adreno 6xx GPU (A660 family): started, and Metal's device for Darwin"

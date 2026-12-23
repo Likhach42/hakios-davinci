@@ -10,6 +10,9 @@
 
 #include <stdint.h>
 #include <kern/clock.h>
+#include <kern/locks.h>
+#include <machine/machine_routines.h>
+extern lck_mtx_t hakios_scm_lock;
 
 #define SCM_FAST                (1ull << 31)            /* answered at once; without it a call may be preempted */
 #define SCM_64                  (1ull << 30)
@@ -74,12 +77,24 @@ static inline int
 hakios_scm_call(uint64_t function, uint64_t arguments, uint64_t first, uint64_t second, uint64_t third, uint64_t *answer)
 {
 	int status = SCM_BUSY;
+	bool locked = ml_get_interrupts_enabled();
 
+	/*
+	 * On the way back to the loader (hakios_*_quiesce) this processor is alone with its interrupts
+	 * off, and lck_mtx_lock panics there: "Attempt to take mutex with preemption disabled". Nobody
+	 * else can be in a call then, so the lock is taken only while the rest of the system runs.
+	 */
+	if (locked) {
+		lck_mtx_lock(&hakios_scm_lock);
+	}
 	for (int tries = 0; tries < SCM_BUSY_TRIES && status == SCM_BUSY; tries++) {
 		if (tries != 0) {
 			delay_for_interval(SCM_BUSY_WAIT_MS, NSEC_PER_MSEC);
 		}
 		status = hakios_scm_once(function, arguments, first, second, third, answer);
+	}
+	if (locked) {
+		lck_mtx_unlock(&hakios_scm_lock);
 	}
 	return status;
 }

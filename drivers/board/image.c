@@ -15,9 +15,12 @@
 #include <kern/locks.h>
 #include <libkern/libkern.h>
 #include <sys/errno.h>
+#include <sys/kauth.h>
 #include <sys/param.h>
 #include <sys/stat.h>
 #include <sys/systm.h>
+#include <sys/vnode.h>
+#include <sys/vnode_internal.h>
 #include <miscfs/apfs/apfs_lib.h>
 
 #include "kernel.h"
@@ -167,6 +170,54 @@ out:
 	return data;
 }
 
+/* A file of the same small image through its mount (/hakios), or of the root (/fw), when md1 is not readable in place yet. */
+static const uint8_t *
+vfs_file(const char *dir, const char *name, uint64_t *size)
+{
+	static const char *const roots[] = { "/hakios", "" };
+	vfs_context_t context = vfs_context_kernel();
+
+	if (rootvnode == NULLVP) {
+		return NULL;
+	}
+	for (unsigned r = 0; r < sizeof(roots) / sizeof(roots[0]); r++) {
+		char path[200];
+		vnode_t vnode = NULLVP;
+		struct vnode_attr attributes;
+		uint8_t *data;
+		int left = 0, error;
+
+		if (snprintf(path, sizeof(path), "%s/%s/%s", roots[r], dir, name) >= (int)sizeof(path)) {
+			continue;
+		}
+		if (vnode_lookup(path, 0, &vnode, context) != 0) {
+			continue;
+		}
+		VATTR_INIT(&attributes);
+		VATTR_WANTED(&attributes, va_data_size);
+		if (vnode_getattr(vnode, &attributes, context) != 0 || attributes.va_data_size == 0 ||
+		    attributes.va_data_size > 256 * 1024 * 1024) {
+			vnode_put(vnode);
+			continue;
+		}
+		data = kalloc_data(attributes.va_data_size, Z_WAITOK);
+		if (data == NULL) {
+			vnode_put(vnode);
+			return NULL;
+		}
+		error = vn_rdwr(UIO_READ, vnode, (caddr_t)data, (int)attributes.va_data_size, 0, UIO_SYSSPACE, 0,
+		    vfs_context_ucred(context), &left, vfs_context_proc(context));
+		vnode_put(vnode);
+		if (error != 0 || left != 0) {
+			kfree_data(data, attributes.va_data_size);
+			continue;
+		}
+		*size = attributes.va_data_size;
+		return data;
+	}
+	return NULL;
+}
+
 const uint8_t *
 hakios_image_file(const char *dir, const char *name, uint64_t *size, int *disk_out)
 {
@@ -183,6 +234,15 @@ hakios_image_file(const char *dir, const char *name, uint64_t *size, int *disk_o
 		if (data != NULL) {
 			if (disk_out != NULL) {
 				*disk_out = disk;
+			}
+			return data;
+		}
+	}
+	{
+		const uint8_t *data = vfs_file(dir, name, size);
+		if (data != NULL) {
+			if (disk_out != NULL) {
+				*disk_out = -1;
 			}
 			return data;
 		}

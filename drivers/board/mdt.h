@@ -78,7 +78,9 @@ mdt_apart(uint32_t a, uint32_t a_size, uint32_t b, uint32_t b_size)
 
 /*
  * Is the header file the ELF header, the table and the block of hashes, and nothing else: one segment of hashes
- * and only one, of some bytes, whose place in the file is right after the table, and the file ending with it?
+ * and only one, of some bytes, right after the table (the file ending with it)? In a split firmware the program
+ * header's offset can still name the unpacked image's offset (Linux's qcom_mdt_read_metadata packs the block
+ * after the table regardless), so the place is checked by the file's size, not by that offset.
  * `hashes': its size, or 0.
  */
 static inline bool
@@ -95,7 +97,9 @@ mdt_header_whole(const uint8_t *header, uint32_t count, uint64_t size, uint32_t 
 		}
 	}
 	*hashes = seen == 1 ? found.file_size : 0;
-	return seen == 1 && found.file_size != 0 && found.offset == MDT_ELF_HEADER + (uint64_t)MDT_SEGMENT * count &&
+	/* Linux's qcom_mdt_read_metadata(): a split firmware packs the hashes right after the table,
+	 * whether or not the program header still names the original (unpacked) offset. */
+	return seen == 1 && found.file_size != 0 &&
 	       MDT_ELF_HEADER + (uint64_t)MDT_SEGMENT * count + found.file_size == size;
 }
 

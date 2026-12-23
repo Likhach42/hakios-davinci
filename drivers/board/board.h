@@ -67,7 +67,20 @@ enum {
 	                                         * FT6x36 ...) on I2C, wired as touch-i2c { } says (board/ft5x06.c) */
 	HAKIOS_HAS_BLUETOOTH_WCN6750 = 1u << 22, /* a WCN6750's Bluetooth on serial engine 7 of the first QUP, BT_EN on pin 85,
 	                                         * as redwood has it (board/bt_wcn6750.c, board/bt_host.c) */
+	HAKIOS_HAS_TOUCH_GOODIX_I2C = 1u << 23, /* Goodix GT9886-family controller on I2C, wired as touch-i2c { } says
+	                                         * (board/goodix_i2c.c) */
+	HAKIOS_HAS_BATTERY_QG   = 1u << 24,     /* the PMIC's Qualcomm fuel gauge (QG) read directly over SPMI, as
+	                                         * battery-qg { } says (board/battery.c) */
 	HAKIOS_HAS_CPUFREQ_SCMI = 1u << 16,     /* CPU performance queries via SCMI */
+	HAKIOS_HAS_TORCH_PM6150L   = 1u << 25,  /* the flash LED module of a PM6150L (board/torch.c, 3 channels) */
+	HAKIOS_HAS_MODEM_SM7150    = 1u << 26,  /* an SM7150's modem (board/mpss.c): SMEM 0x86000000, MPSS memory 0x8b000000,
+	                                         * command database 0x85f20000, AOP and MPSS rung through the APCS mailbox */
+	HAKIOS_HAS_WIFI_WCN3990    = 1u << 27,  /* a WCN3990-series radio on the SoC's SNOC bus (Linux's ath10k on kernel/lx,
+	                                         * board/wifi.c): the Wi-Fi firmware's processor is the modem's, WLFW by QMI */
+	HAKIOS_HAS_HAPTIC_PM6150   = 1u << 28,  /* the PM6150's vibrator LDO on SPMI, wired as haptic { } says (board/haptic.c) */
+	HAKIOS_HAS_SPEAKER_TFA9874 = 1u << 29,  /* an NXP TFA9874 amplifier on I2C and the primary MI2S (board/speaker.c, board/sound.c) */
+	HAKIOS_HAS_MIC_WCD937X     = 1u << 30,  /* the microphones on a WCD937x codec, through the audio DSP (board/mic.c) */
+	HAKIOS_HAS_NFC_NXP         = 1u << 31,  /* an NXP NCI NFC controller on I2C, wired as nfc { } says (board/nfc.c) */
 };
 
 /* how the panel's light is set (bsd/dev/board/backlight.c) */
@@ -133,6 +146,7 @@ struct hakios_board {
 	/* the Adreno's blocks (soc: adreno { }); what differs from one phone to the next is gpu { } below */
 	struct {
 		uint32_t gpu, gmu, gpucc, cx_misc, rscc, smmu, pdc;
+		uint32_t pdc_seq;               /* the PDC sequencer's program memory; 0: not given (AOP programs it) */
 		uint32_t qfprom;                /* the fuses, where the speed and gaming bins are */
 		uint32_t tsens;                 /* the TSENS controller with the GPU's two sensors; 0: not read */
 	} adreno;
@@ -140,7 +154,9 @@ struct hakios_board {
 	/* the GPU (board: gpu { }) */
 	struct {
 		const char *model;              /* "Adreno 642" */
-		const char *firmware;           /* the small image's directory with a660_gmu.bin, a660_sqe.fw, a660_zap.* */
+		const char *firmware;           /* the small image's directory with the GPU's firmware */
+		const char *gmu_firmware, *sqe_firmware;        /* file names in it; a660_gmu.bin, a660_sqe.fw if empty */
+		const char *zap_mdt, *zap_b02;  /* the zap shader's header and its segment; a660_zap.mdt/.b02 if empty */
 		const char *alt_model;          /* what the parts with the speed bins alt_bins are sold as; NULL: none */
 		uint32_t alt_bins[2];
 		uint32_t chip_id, gmem_bytes;
@@ -148,9 +164,15 @@ struct hakios_board {
 		uint32_t speed_fuse, gaming_fuse;       /* where in the fuses the speed and gaming bins are */
 		uint32_t highest_bank_bit;
 		uint32_t gcc_debug_gpucc;       /* the GPU clock controller's place in GCC's debug multiplexer */
+		uint32_t zap_memory, zap_memory_size;   /* the zap shader's reserved memory */
+		uint32_t smmu_size;             /* how long the GPU's SMMU's registers are */
+		uint32_t smmu_stream_mask;      /* the second cell of the GPU's iommus */
 		uint8_t zap_must_authenticate;  /* stop when TrustZone does not confirm the zap shader */
+		uint8_t legacy_gmu;             /* A6xx gen1 GMU: raw firmware, legacy HFI, OOB, PDC/RSC setup */
+		uint8_t sm7150_clocks;          /* SM7150's GCC/GPUCC offsets and debug registers */
+		uint8_t no_lpac;                /* no low-priority command processor (stream 1) */
 		uint8_t speed_count, default_speed;     /* how many of speeds_khz; the one to run at, counted from 1 */
-		uint32_t speeds_khz[5], speed_levels[5];        /* the core clock's steps and their supply levels */
+		uint32_t speeds_khz[10], speed_levels[10];      /* the core clock's steps and their supply levels */
 	} gpu;
 
 	/* the PMICs' bus (soc: spmi { }): the blocks of the SPMI arbiter this system reads and writes through */
@@ -165,6 +187,7 @@ struct hakios_board {
 	/* the SoC's own pins (soc: pins { }) */
 	struct {
 		uint32_t tlmm;                  /* where GPIO 0's registers are; GPIO n's are 0x1000 n further */
+		uint32_t tlmm_south, tlmm_west; /* the SM7150's other TLMM tiles (its pins live in one of three); 0: none */
 	} pins;
 
 	/* the SMMU that stands between the SoC's devices and memory (soc: smmu { }); the GPU has its own (adreno { }) */
@@ -234,12 +257,22 @@ struct hakios_board {
 		const char *name;               /* for the log: "the PMK8350's RTC" */
 	} rtc;
 
-	/* the vibration motor's chip (board: haptic { }): which of the SoC's pins it is on, and this motor's calibration */
+	/* the PMIC's fuel gauge (board: battery-qg { }); a peripheral as in buttons { } */
 	struct {
-		uint8_t sda, scl;               /* its I2C bus's two lines */
-		uint8_t reset;                  /* high: the chip runs */
-		uint8_t interrupt;              /* low when the chip has something to say (only looked at) */
-		uint8_t f0_calibration;         /* what Android's driver found for this motor's resonance (its trim register) */
+		uint16_t peripheral;            /* its QG block: the average voltage and current (registers 0x4800) */
+		uint16_t min_mv, max_mv;        /* the design voltages the charge is estimated between */
+		const char *name;               /* for the log: "the PM6150's QG" */
+	} battery_qg;
+
+	/* the vibration motor (board: haptic { }): an Awinic AW86927 on two of the SoC's pins, or a PM6150 vibrator LDO */
+	struct {
+		uint8_t sda, scl;               /* its I2C bus's two lines (AW86927) */
+		uint8_t reset;                  /* high: the chip runs (AW86927) */
+		uint8_t interrupt;              /* low when the chip has something to say (only looked at, AW86927) */
+		uint8_t f0_calibration;         /* what Android's driver found for this motor's resonance (its trim register, AW86927) */
+		uint16_t peripheral;            /* PM6150: SPMI slave << 8 | the vibrator LDO's peripheral (0x153) */
+		uint32_t voltage_uv;            /* PM6150: the motor's voltage in microvolts (qcom,vib-ldo-volt-uv) */
+		uint8_t disable_overdrive;      /* PM6150: 1 when qcom,disable-overdrive is set */
 	} haptic;
 
 	/*
@@ -278,7 +311,8 @@ struct hakios_board {
 	/*
 	 * A touch controller on I2C (board: touch-i2c { }): two of the SoC's pins for its bus, driven by hand, its
 	 * address there, its interrupt and reset, its supplies and what its reports can say. For the feature
-	 * "touch-ft5x06" (board/ft5x06.c).
+	 * "touch-ft5x06" (board/ft5x06.c) or the Goodix GT9886-family controller of "touch-goodix-i2c"
+	 * (board/goodix_i2c.c).
 	 */
 	struct {
 		uint8_t sda, scl;               /* its I2C bus's two lines */
@@ -292,12 +326,23 @@ struct hakios_board {
 		uint32_t max_x, max_y;          /* the largest coordinates the controller reports */
 	} touch_i2c;
 
+	/* an NXP NCI NFC controller on I2C (board: nfc { }), feature "nfc-nxp" (board/nfc.c) */
+	struct {
+		uint8_t sda, scl;               /* the I2C bus's two lines, pins of the SoC */
+		uint8_t address;                /* its 7-bit I2C address (0x28 on this phone) */
+		uint8_t enable;                 /* VEN: high powers the controller, low holds it off */
+		uint8_t firmware;               /* FIRM/DWL_REQ: high is firmware-download mode, low is NCI */
+		uint8_t interrupt;              /* IRQ from the controller: high when a frame is ready */
+		int16_t clkreq;                 /* CLKREQ line, or -1 when the board does not name it */
+	} nfc;
+
 	/* Bluetooth H4 wiring (board: bluetooth { }); GCC offsets are explicit, including the RCG. */
 	struct {
 		uint32_t serial_engine, wrapper;
 		uint32_t clocks[3], clock_source, vote_register;
 		uint8_t votes[5], uart_pins[4], uart_function, sw_ctrl;
 		uint16_t enable_ppid;
+		uint8_t power_pulse;            /* WCN3990-series: the PMU's supplies and the two TX power pulses, no PMIC enable GPIO */
 		uint8_t supply_count;
 		const char *supplies[8], *rf_clock;
 		uint16_t supply_mv[8];
@@ -317,6 +362,7 @@ struct hakios_board {
 		uint8_t sda, scl;               /* the bus's two lines, pins of the SoC */
 		uint8_t address[2];             /* each one's I2C address; the first plays the sound's slot 0 */
 		uint8_t interrupt[2];           /* each one's interrupt pin (only looked at) */
+		uint8_t reset;                  /* the TFA9874's reset/enable pin (high releases it); 0: none */
 		uint8_t sound_pin[4];           /* the sound's own pins: bit clock, frame sync, data in, data out */
 		uint8_t sound_function;         /* which of those pins' functions is the sound's (the SoC's first MI2S: 1) */
 		uint8_t tdm;                    /* which of the SoC's TDM interfaces they are on: 0 the primary ... 4 the quinary */
@@ -336,6 +382,8 @@ struct hakios_board {
 	struct {
 		uint16_t flash;                 /* the flash LED module */
 		uint16_t temp_alarm;            /* that PMIC's temperature alarm, which the driver watches while the light is on */
+		uint8_t channel;                /* its LED channel, 0-based (torch { channel } minus 1) */
+		uint8_t mask;                   /* the channels to light, a bit each (torch { mask }; 0: channel alone) */
 	} torch;
 
 	/* the audio DSP (board: adsp { }) */
@@ -350,6 +398,7 @@ struct hakios_board {
 	struct {
 		uint8_t wired;                  /* the board gives the section */
 		uint8_t codec_reset;            /* the SoC's pin the codec's reset is on */
+		uint8_t codec_reset_lpi;        /* 1: codec_reset is a pin of the LPASS (lpass { } lpi), not the TLMM */
 	} mic;
 
 	/* the Wi-Fi radio (board: wifi { }), for the driver's layer under it (board/lx.c) */

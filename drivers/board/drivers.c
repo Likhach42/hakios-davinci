@@ -33,6 +33,7 @@ extern void hakios_backlight_init(void);        /* bsd/dev/board/backlight.c */
 extern void hakios_thermal_init(void);          /* bsd/dev/board/thermal.c */
 extern void hakios_imu_init(void);              /* bsd/dev/board/imu.c */
 extern void hakios_rtc_init(void);              /* bsd/dev/board/rtc.c */
+extern void hakios_nfc_init(void);              /* bsd/dev/board/nfc.c */
 
 /* The touch screen: the driver of the controller this board has, if it lists one. */
 static void
@@ -45,6 +46,12 @@ touch_controller_init(void)
 			hakios_fts_init();
 		} else {
 			hakios_say("touch: this board's FocalTech FT3658U has no driver in this kernel (CONFIG_TOUCH_FTS)\n");
+		}
+	} else if (hakios_board_has(HAKIOS_HAS_TOUCH_GOODIX_I2C)) {
+		if (CONFIG_TOUCH_GOODIX_I2C) {
+			hakios_goodix_i2c_init();
+		} else {
+			hakios_say("touch: this board's Goodix I2C touch screen has no driver in this kernel (CONFIG_TOUCH_GOODIX_I2C)\n");
 		}
 	} else if (hakios_board_has(HAKIOS_HAS_TOUCH_FT5X06)) {
 		if (CONFIG_TOUCH_FT5X06) {
@@ -153,6 +160,9 @@ hakios_drivers_init(void)
 	}
 	if (CONFIG_BT_WCN6750) {
 		hakios_bt_wcn6750_init();  /* boot-arg bt=N: a WCN6750 wired as redwood's, for bluetoothd */
+	}
+	if (CONFIG_NFC_NXP) {
+		hakios_nfc_init();     /* boot-arg nfc=N: the NXP NCI NFC controller */
 	}
 
 	/* storage that is not the phone's own */

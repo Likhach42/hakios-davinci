@@ -43,6 +43,9 @@ extern struct vc_info vinfo;            /* the boot framebuffer, as the text con
 #include "MiniIOSurface.h"
 
 extern "C" void hakios_tl(const char * format, ...) __printflike(1, 2);
+extern "C" uint64_t kvtophys(vm_offset_t va);
+extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+extern "C" void loader_log_line(const char *line);
 /* hakios: once user space owns the console the kernel's IOLog reaches no log we can read: say it in the loader's */
 #define IOLog(...) hakios_tl(__VA_ARGS__)
 
@@ -439,6 +442,7 @@ extern "C" uint64_t loader_recording[3];        /* { physical address, bytes, ke
 extern "C" bool hakios_backlight_soft(void);
 extern "C" uint32_t hakios_backlight_dim(void);
 extern "C" void hakios_backlight_set_redraw(void (*redraw)(void));
+extern "C" bool hakios_night_shift(uint16_t *r, uint16_t *g, uint16_t *b);
 
 static inline uint32_t
 dimPixel(uint32_t pixel, uint32_t dim)
@@ -477,6 +481,113 @@ swapWord(const uint8_t * swap, unsigned offset)
 }
 
 /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
+
+
+static inline uint32_t fb_rd(volatile uint32_t *b, uint32_t off) { return b[off / 4]; }
+static inline void fb_wr(volatile uint32_t *b, uint32_t off, uint32_t v) { b[off / 4] = v; }
+extern "C" void fb_loader_log(const char *line) { loader_log_line(line); }
+
+static void
+fb_display_probe(uint8_t *base, uint32_t width, uint32_t height, uint32_t row_bytes)
+{
+	uint32_t v = 0, i;
+	char line[200];
+
+	if (!PE_parse_boot_argn("fbprobe", &v, sizeof(v)) || !v) {
+		return;
+	}
+	volatile uint32_t *gcc = (volatile uint32_t *) ml_io_map(0x00100000, 0x10000);
+	volatile uint32_t *dispcc = (volatile uint32_t *) ml_io_map(0x0af00000, 0x4000);
+	volatile uint32_t *mdp = (volatile uint32_t *) ml_io_map(0x0ae01000, 0x90000);
+	volatile uint32_t *dsi = (volatile uint32_t *) ml_io_map(0x0ae94000, 0x1000);
+	if (gcc == NULL || dispcc == NULL || mdp == NULL || dsi == NULL) {
+		loader_log_line("fbprobe: map failed\n");
+		return;
+	}
+	snprintf(line, sizeof(line), "fbprobe: gcc disp_ahb=%#x dispcc gdsc=%#x ahb=%#x mdp_clk=%#x pclk0=%#x\n",
+	    fb_rd(gcc, 0xb00c), fb_rd(dispcc, 0x3000), fb_rd(dispcc, 0x2080), fb_rd(dispcc, 0x2000), fb_rd(dispcc, 0x2004));
+	loader_log_line(line);
+	if (!(fb_rd(gcc, 0xb00c) & 1)) {
+		fb_wr(gcc, 0xb00c, fb_rd(gcc, 0xb00c) | 1);
+		delay_for_interval(10000, NSEC_PER_USEC);
+	}
+	if (fb_rd(dispcc, 0x2080) & 0x80000000u) {
+		fb_wr(dispcc, 0x2080, fb_rd(dispcc, 0x2080) | 1);
+		delay_for_interval(10000, NSEC_PER_USEC);
+	}
+	snprintf(line, sizeof(line), "fbprobe: after clocks gcc=%#x dispcc_gdsc=%#x ahb=%#x\n",
+	    fb_rd(gcc, 0xb00c), fb_rd(dispcc, 0x3000), fb_rd(dispcc, 0x2080));
+	loader_log_line(line);
+
+	/* force all 5 SSPP clocks on and read their state */
+	static const uint32_t ctl_off[5] = { 0x2ac, 0x2b4, 0x2ac, 0x2b4, 0x2bc };
+	static const uint32_t ctl_bit[5] = { 0, 0, 8, 8, 8 };
+	static const uint32_t sspp_base[5] = { 0x04000, 0x06000, 0x24000, 0x26000, 0x28000 };
+	static const char *const sspp_name[5] = { "vig0", "vig1", "dma0", "dma1", "dma2" };
+	for (i = 0; i < 5; i++) {
+		uint32_t was = fb_rd(mdp, ctl_off[i]);
+		if (!(was & (1u << ctl_bit[i]))) {
+			fb_wr(mdp, ctl_off[i], was | (1u << ctl_bit[i]));
+			delay_for_interval(50, NSEC_PER_USEC);
+		}
+		volatile uint32_t *s = mdp + sspp_base[i] / 4;
+		snprintf(line, sizeof(line), "fbprobe: %s clkctl=%#x size=%#x xy=%#x outsz=%#x src0=%#x src1=%#x stride=%#x fmt=%#x fetch=%#x multi=%#x\n",
+		    sspp_name[i], fb_rd(mdp, ctl_off[i]), fb_rd(s, 0x00), fb_rd(s, 0x08), fb_rd(s, 0x0c), fb_rd(s, 0x14), fb_rd(s, 0x18),
+		    fb_rd(s, 0x24), fb_rd(s, 0x30), fb_rd(s, 0x48), fb_rd(s, 0x170));
+		loader_log_line(line);
+		if (!(was & (1u << ctl_bit[i]))) {
+			fb_wr(mdp, ctl_off[i], was);
+		}
+	}
+	/* CTL blocks: catalog ctl0 at mdp base + 0x1000 = abs 0xae02000 */
+	for (i = 0; i < 6; i++) {
+		volatile uint32_t *c = mdp + 0x1000 / 4 + i * 0x200 / 4;
+		uint32_t la = fb_rd(c, 0x00), top = fb_rd(c, 0x14), flush = fb_rd(c, 0x18), start = fb_rd(c, 0x1c);
+		uint32_t ia = fb_rd(c, 0xf4), da = fb_rd(c, 0xe8), pa = fb_rd(c, 0xfc), pipe = fb_rd(c, 0x12c), layer = fb_rd(c, 0x130),
+		    im = fb_rd(c, 0x134);
+		if (la || top || flush || start || ia || da || pa || pipe || layer || im) {
+			snprintf(line, sizeof(line), "fbprobe: ctl%u l0=%#x top=%#x flush=%#x start=%#x intf_act=%#x dsc_act=%#x fetch_act=%#x pipe_act=%#x layer_act=%#x intf_master=%#x\n",
+			    i, la, top, flush, start, ia, da, pa, pipe, layer, im);
+			loader_log_line(line);
+		}
+	}
+	/* INTF1 = catalog intf_1 at 0xae6b800 (qcom,sde-intf-off[1] 0x6b800 + mdp base) */
+	volatile uint32_t *it = mdp + 0x6a800 / 4;
+	snprintf(line, sizeof(line), "fbprobe: intf1 te=%#x cfg=%#x hsync=%#x vsync=%#x vstart=%#x vend=%#x hctl=%#x cmdtrig=%#x fmt=%#x cnten=%#x status=%#x mux=%#x\n",
+	    fb_rd(it, 0x000), fb_rd(it, 0x004), fb_rd(it, 0x008), fb_rd(it, 0x00c), fb_rd(it, 0x01c), fb_rd(it, 0x024), fb_rd(it, 0x03c),
+	    fb_rd(it, 0x084), fb_rd(it, 0x090), fb_rd(it, 0x0a8), fb_rd(it, 0x26c), fb_rd(it, 0x25c));
+	loader_log_line(line);
+	snprintf(line, sizeof(line), "fbprobe: intf1 avr ctl=%#x mode=%#x trig=%#x vtot=%#x tear sel=%#x chk=%#x sync=%#x h=%#x wr=%#x init=%#x int=%#x thr=%#x pos=%#x rd=%#x wrp=%#x out=%#x line=%#x auto=%#x\n",
+	    fb_rd(it, 0x270), fb_rd(it, 0x274), fb_rd(it, 0x278), fb_rd(it, 0x27c), fb_rd(it, 0x280), fb_rd(it, 0x284), fb_rd(it, 0x288),
+	    fb_rd(it, 0x28c), fb_rd(it, 0x290), fb_rd(it, 0x294), fb_rd(it, 0x298), fb_rd(it, 0x29c), fb_rd(it, 0x2a0), fb_rd(it, 0x2a4),
+	    fb_rd(it, 0x2a8), fb_rd(it, 0x2ac), fb_rd(it, 0x2b0), fb_rd(it, 0x2b4));
+	loader_log_line(line);
+	uint32_t f0 = fb_rd(it, 0x0ac), l0 = fb_rd(it, 0x0b0);
+	delay_for_interval(100000, NSEC_PER_USEC);
+	uint32_t f1 = fb_rd(it, 0x0ac), l1 = fb_rd(it, 0x0b0);
+	snprintf(line, sizeof(line), "fbprobe: intf1 counters frame %u->%u line %u->%u\n", f0, f1, l0, l1);
+	loader_log_line(line);
+	/* DSI0 */
+	snprintf(line, sizeof(line), "fbprobe: dsi0 ver=%#x ctrl=%#x status=%#x dma=%#x int=%#x\n", fb_rd(dsi, 0x000), fb_rd(dsi, 0x004),
+	    fb_rd(dsi, 0x008), fb_rd(dsi, 0x03c), fb_rd(dsi, 0x110));
+	loader_log_line(line);
+	if (v == 2) {
+		for (uint32_t y = 0; y < height; y++) {
+			volatile uint64_t *row = (volatile uint64_t *)(base + (size_t) y * row_bytes);
+			for (uint32_t x = 0; x < width / 2; x++) {
+				row[x] = 0xff00ff00ff00ff00ULL;   /* BGRA green, opaque */
+			}
+		}
+		__asm__ volatile("dsb sy" ::: "memory");
+		loader_log_line("fbprobe: filled screen green\n");
+	}
+	/* CTL0 deeper if it is active */
+	volatile uint32_t *c0 = mdp + 0x1000 / 4;
+	snprintf(line, sizeof(line), "fbprobe: ctl0 ext l1=%#x l2=%#x l3=%#x ext0=%#x ext1=%#x ext2=%#x ext3=%#x intf_flush=%#x periph=%#x dsc_flush=%#x\n",
+	    fb_rd(c0, 0x04), fb_rd(c0, 0x08), fb_rd(c0, 0x0c), fb_rd(c0, 0x40), fb_rd(c0, 0x44), fb_rd(c0, 0x48), fb_rd(c0, 0x4c),
+	    fb_rd(c0, 0x110), fb_rd(c0, 0x128), fb_rd(c0, 0x104));
+	loader_log_line(line);
+}
 
 struct RowJob;
 
@@ -585,7 +696,7 @@ public:
 	volatile uint32_t * fCtlRegs;
 	volatile uint32_t * fIntfRegs;
 	uint32_t        fPipePhys, fCtlPhys, fIntfPhys, fIntfIndex;
-	IOBufferMemoryDescriptor * fFlipMemory[FLIP_BUFFERS];
+	MiniIOSurfaceLowBuffer fFlipLow[FLIP_BUFFERS];
 	uint32_t        fFlipBit;
 	uint32_t        fStatFlips, fStatFlipsOver, fStatUnderruns, fFlipChecks, fStatFlushPending;
 	/* scanout (gScanout): the window server's surface on the panel, or flushed and not yet taken (each held, and its
@@ -597,6 +708,9 @@ public:
 	bool            fPipeScaled, fScanoutOK;
 	uint32_t        fScaledW, fScaledH, fScaledStride;
 	uint32_t        fStatScanned, fStatFlushLate;
+	volatile uint32_t * fDsppRegs;          /* DSPP0: its PCC, the hardware colour matrix (Night Shift) */
+	bool            fNightOn, fPccFlush;    /* what is in the PCC now, and a flush owed for it */
+	uint16_t        fNightR, fNightG, fNightB;
 	/* boot-arg fb_diff=1: which pixels of the panel each frame changed (it costs: the panel's memory is slow to read) */
 	bool            fDiff;
 	uint64_t        fDiffPixels;
@@ -628,6 +742,7 @@ public:
 	void drawShare(const struct RowJob * job, unsigned share, uint32_t * blendRow);
 	static void helperMain(void * self, wait_result_t result);
 	void copyBackBuffer(void);
+	void setNightShift(bool on, uint16_t r, uint16_t g, uint16_t b);
 	void redrawForLight(void);
 	static void lightChanged(void);
 	static void lightCall(thread_call_param_t self, thread_call_param_t unused);
@@ -909,6 +1024,7 @@ IOMobileFramebuffer::start(IOService * provider)
 	fPanelWidth = vinfo.v_width;
 	fPanelHeight = vinfo.v_height;
 	fRowBytes = vinfo.v_rowbytes;
+	fb_display_probe(fBase, fPanelWidth, fPanelHeight, fRowBytes);
 	uint32_t width = kFBDefaultWidth, height = kFBDefaultHeight, ownScale = kFBDefaultScale;
 	{
 		IORegistryEntry * chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
@@ -1054,6 +1170,9 @@ IOMobileFramebuffer::flipStart(void)
 
 	fFront = 0;
 	fPending = FLIP_NONE;
+	fNightOn = false;
+	fPccFlush = false;
+	fNightR = fNightG = fNightB = 256;
 	if (!gFlip || board == NULL || board->display.scanout_pipe == 0 || board->display.ctl0 == 0 || board->display.flip_region == 0 ||
 	    vinfo.v_physaddr == 0) {
 		return;
@@ -1077,8 +1196,29 @@ IOMobileFramebuffer::flipStart(void)
 	fPipePhys = board->display.scanout_pipe;
 	fCtlPhys = board->display.ctl0;
 	fIntfPhys = board->display.intf;
-	/* (the interface's number in CTL_INTF_FLUSH: DPU 7's interfaces 0x1000 apart from 0x34000 in the display block) */
-	fIntfIndex = (board->display.intf & 0xfffff) >= 0x34000 ? ((board->display.intf & 0xfffff) - 0x34000) >> 12 : 1;
+	/* (the scanning pipe is VIG0 at the MDP's 0x5000; DSPP0, its colour correction after the mixer, at 0x55000) */
+	fDsppRegs = (volatile uint32_t *) mapPhysical(fPipePhys + 0x50000, 0x1800, kIOMapInhibitCache);
+	if (fDsppRegs == NULL) {
+		IOLog("MiniIOMobileFramebuffer: the DSPP's registers not mapped: no Night Shift in the hardware\n");
+	}
+	/*
+	 * The interface's number in CTL_INTF_FLUSH: INTF_0 is bit 0 of that register (vendor
+	 * sde_hw_ctl.c: intf_flush_tbl[], indexed by the interface's id = INTF_0 + i from
+	 * qcom,sde-intf-off). On sm7150 (DPU 6) those are 0x6b000 0x6b800 0x6c000 0x6c800, so
+	 * intf1 at 0xae6b800 is index 1 -> CTL_INTF_FLUSH bit 1. On DPU 7 the blocks are 0x1000
+	 * apart from 0x34000.
+	 */
+	{
+		const uint32_t at = board->display.intf & 0xfffff;
+
+		if (at >= 0x34000 && at < 0x40000) {
+			fIntfIndex = (at - 0x34000) >> 12;
+		} else if (at >= 0x6b000 && at < 0x70000) {
+			fIntfIndex = (at - 0x6b000) / 0x800;
+		} else {
+			fIntfIndex = 1;
+		}
+	}
 	if (fPipeRegs == NULL || fCtlRegs == NULL) {
 		IOLog("MiniIOMobileFramebuffer: flipping: the pipe's or the control path's registers not mapped: off\n");
 		return;
@@ -1112,15 +1252,14 @@ IOMobileFramebuffer::flipStart(void)
 	 * first flips: an underrun at the interface, and flipping is undone, the firmware's buffer shown again.)
 	 */
 	for (unsigned i = 1; i < count; i++) {
-		fFlipMemory[i] = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
-		    kIODirectionInOut | kIOMemoryPhysicallyContiguous | kIOMapWriteCombineCache, frame, 0x00000000fffff000ULL);
-		fFlipPhys[i] = fFlipMemory[i] != NULL ? fFlipMemory[i]->getPhysicalSegment(0, NULL, kIOMemoryMapperNone) : 0;
-		fFlipVirt[i] = fFlipMemory[i] != NULL ? (uint8_t *) fFlipMemory[i]->getBytesNoCopy() : NULL;
-		if (fFlipVirt[i] == NULL || fFlipPhys[i] == 0 || fFlipPhys[i] + frame > 0x100000000ULL) {
-			IOLog("MiniIOMobileFramebuffer: flipping: no %zu KB in one piece below 4 GB for buffer %u (%#llx)%s\n", frame >> 10, i,
-			    (unsigned long long) fFlipPhys[i], scanSlots != 0 ? ": the window server's frames shown as they are, and the firmware's "
+		MiniIOSurfaceLowBuffer * low = &fFlipLow[i];
+
+		if (!MiniIOSurfaceLowAllocate(frame, low) || low->virt == NULL || low->phys == 0 ||
+		    low->phys + frame > 0x100000000ULL) {
+			IOLog("MiniIOMobileFramebuffer: flipping: no %zu KB from the low pool below 4 GB for buffer %u (%#llx)%s\n", frame >> 10, i,
+			    (unsigned long long) low->phys, scanSlots != 0 ? ": the window server's frames shown as they are, and the firmware's "
 			    "buffer" : ": off");
-			OSSafeReleaseNULL(fFlipMemory[i]);
+			MiniIOSurfaceLowRelease(low);
 			fFlipVirt[i] = NULL;
 			fFlipPhys[i] = 0;
 			if (scanSlots == 0) {
@@ -1129,6 +1268,8 @@ IOMobileFramebuffer::flipStart(void)
 			count = i;
 			break;
 		}
+		fFlipPhys[i] = low->phys;
+		fFlipVirt[i] = low->virt;
 		/* (what the panel shows now, in every buffer: what a frame does not cover stays the same whichever is shown;
 		 * aligned 8-byte loads and stores alone, as the panel's memory under the hypervisor wants them) */
 		for (uint32_t y = 0; y < fPanelHeight; y++) {
@@ -1340,7 +1481,8 @@ IOMobileFramebuffer::flipSettle(void)
 			pipeUnscaled();
 			fPipeRegs[SSPP_SRC0_ADDR / 4] = (uint32_t) fFlipPhys[0];
 			fCtlRegs[CTL_INTF_FLUSH / 4] = 1u << fIntfIndex;
-			fCtlRegs[CTL_FLUSH / 4] = (1u << fFlipBit) | CTL_FLUSH_INTF;
+			fCtlRegs[CTL_FLUSH / 4] = (1u << fFlipBit) | CTL_FLUSH_INTF | (fPccFlush ? 1u << 13 : 0);
+			fPccFlush = false;
 			fBase = fFlipVirt[0];
 			fFlipCount = 0;
 			loader_screen_shown(0);
@@ -1368,7 +1510,7 @@ IOMobileFramebuffer::flipBack(void)
  * its frame start: dpu_encoder_phys_vid flushes its interface with every frame, CTL_INTF_FLUSH first, then CTL_FLUSH) */
 static inline void
 flushAddress(volatile uint32_t * pipe, volatile uint32_t * ctl, uint32_t pipePhys, uint32_t ctlPhys, uint64_t address, uint32_t bit,
-    uint32_t intf)
+    uint32_t intf, uint32_t extra)
 {
 	__builtin_arm_dsb(0xf); /* (the frame in memory before the pipe is told to fetch it) */
 	hakios_mmio_watch("the scanout pipe's SRC0_ADDR", pipePhys + SSPP_SRC0_ADDR);
@@ -1376,7 +1518,7 @@ flushAddress(volatile uint32_t * pipe, volatile uint32_t * ctl, uint32_t pipePhy
 	hakios_mmio_watch("ctl0 CTL_INTF_FLUSH", ctlPhys + CTL_INTF_FLUSH);
 	ctl[CTL_INTF_FLUSH / 4] = 1u << intf;
 	hakios_mmio_watch("ctl0 CTL_FLUSH", ctlPhys + CTL_FLUSH);
-	ctl[CTL_FLUSH / 4] = (1u << bit) | CTL_FLUSH_INTF;
+	ctl[CTL_FLUSH / 4] = (1u << bit) | extra | CTL_FLUSH_INTF;
 	__builtin_arm_dsb(0xf);
 	hakios_mmio_watch(NULL, 0);
 }
@@ -1385,8 +1527,14 @@ flushAddress(volatile uint32_t * pipe, volatile uint32_t * ctl, uint32_t pipePhy
 void
 IOMobileFramebuffer::flipShow(unsigned buffer)
 {
+	if (buffer != 0 && buffer < FLIP_BUFFERS && !fFlipQuiescing && fFlipLow[buffer].virt != NULL && fFlipLow[buffer].bytes != 0) {
+		/* (what the processor drew into the low buffer: out to memory, from every core, before the pipe fetches it) */
+		MiniIOSurfaceLowCleanRange(fFlipLow[buffer].virt, fFlipLow[buffer].bytes);
+	}
 	pipeUnscaled();
-	flushAddress(fPipeRegs, fCtlRegs, fPipePhys, fCtlPhys, fFlipPhys[buffer], fFlipBit, fIntfIndex);
+	uint32_t extra = fPccFlush ? 1u << 13 : 0;              /* DSPP0's flush in CTL_FLUSH (DPU 5.x) */
+	fPccFlush = false;
+	flushAddress(fPipeRegs, fCtlRegs, fPipePhys, fCtlPhys, fFlipPhys[buffer], fFlipBit, fIntfIndex, extra);
 	if (!fFlipQuiescing && fFlipLock != NULL) {
 		IOLockLock(fFlipLock);
 	}
@@ -1410,8 +1558,11 @@ IOMobileFramebuffer::flipShowSurface(MiniIOSurface * s, uint64_t address)
 		return;
 	}
 	OSIncrementAtomic((volatile SInt32 *) &held->shownReading);
+	MiniIOSurfaceScanoutClean(held);
 	pipeScaled(held);
-	flushAddress(fPipeRegs, fCtlRegs, fPipePhys, fCtlPhys, address, fFlipBit, fIntfIndex);
+	uint32_t extra = fPccFlush ? 1u << 13 : 0;
+	fPccFlush = false;
+	flushAddress(fPipeRegs, fCtlRegs, fPipePhys, fCtlPhys, address, fFlipBit, fIntfIndex, extra);
 	if (!fFlipQuiescing && fFlipLock != NULL) {
 		IOLockLock(fFlipLock);
 	}
@@ -1929,6 +2080,42 @@ IOMobileFramebuffer::redrawForLight(void)
 	IOLockUnlock(fLock);
 }
 
+/*
+ * Night Shift in the display hardware: DSPP0's picture colour correction (PCC v4, DSPP offset 0x1700 on
+ * SM7150, DPU 5.2) takes a 3x3 matrix before the frame goes to the interface. Its linear coefficients are
+ * Q2.16 (1.0 = 0x10000, 18 bits); the constant and quadratic ones are zero here: a diagonal matrix that
+ * lowers green and blue keeps red (the white the warm tint is made of). It applies to whatever is scanned
+ * out, so no frame has to be copied or touched by the processor.
+ */
+void
+IOMobileFramebuffer::setNightShift(bool on, uint16_t r, uint16_t g, uint16_t b)
+{
+	const uint32_t pcc = 0x1700;
+
+	if (fDsppRegs == NULL) {
+		return;
+	}
+	if (on) {
+		/* the constant, the other linear terms and all quadratic terms are zero */
+		for (uint32_t offset = 0x4; offset <= 0x84; offset += 4) {
+			fDsppRegs[(pcc + offset) / 4] = 0;
+		}
+		/* red out <- red in, green out <- green in, blue out <- blue in (Q2.16; the gains are in 256ths) */
+		fDsppRegs[(pcc + 0x10) / 4] = (uint32_t) r << 8;
+		fDsppRegs[(pcc + 0x20) / 4] = (uint32_t) g << 8;
+		fDsppRegs[(pcc + 0x30) / 4] = (uint32_t) b << 8;
+		fDsppRegs[pcc / 4] = 1;                 /* PCC_EN */
+	} else {
+		fDsppRegs[pcc / 4] = 0;                 /* PCC_DIS */
+	}
+	__builtin_arm_dsb(0xf);
+	fNightOn = on;
+	fNightR = r;
+	fNightG = g;
+	fNightB = b;
+	fPccFlush = true;
+}
+
 void
 IOMobileFramebuffer::copyBackBuffer(void)
 {
@@ -2365,6 +2552,12 @@ IOMobileFramebuffer::presenter(void)
 void
 IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 {
+	uint16_t night_r = 256, night_g = 256, night_b = 256;
+	bool night = hakios_night_shift(&night_r, &night_g, &night_b);
+
+	if (fDsppRegs != NULL && (night != fNightOn || (night && (night_r != fNightR || night_g != fNightG || night_b != fNightB)))) {
+		setNightShift(night, night_r, night_g, night_b);
+	}
 	hakios_cpufreq_hint();                  /* (a frame: the interface moves -- board/cpufreq.c GOV_HINT_MS) */
 	uint32_t set = swapWord(swap, SWAP_LAYERS_SET);
 	uint64_t began = mach_absolute_time(), nanos, ready, shown, composed, drawn;
@@ -2703,6 +2896,39 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	composed = mach_absolute_time();
 	if (scanned == NULL) {
 		copyBackBuffer();
+	}
+	__builtin_arm_dsb(0xf);
+	{
+		static unsigned fbDbgSaid;
+		uint32_t dbgOn = 0;
+
+		if (fbDbgSaid < 12 && PE_parse_boot_argn("fb_dbg", &dbgOn, sizeof(dbgOn)) && dbgOn != 0) {
+			char line[360];
+			MiniIOSurface * s0 = surfaces[0];
+			uint32_t sp0 = 0, spm = 0, bp0 = 0, bpm = 0;
+			uint64_t sp = 0;
+			int sw = 0, sh = 0, sbpe = 0, spl = 0;
+
+			if (s0 != NULL && s0->pixels() != NULL) {
+				sw = (int) s0->info.width;
+				sh = (int) s0->info.height;
+				sbpe = (int) s0->info.bytesPerElement;
+				spl = (int) s0->info.planeCount;
+				sp = (uint64_t) (uintptr_t) s0->pixels();
+				memcpy(&sp0, s0->pixels(), 4);
+				if (s0->holds((uint64_t) (sh / 2) * s0->info.bytesPerRow + (uint64_t) (sw / 2) * 4, 4)) {
+					memcpy(&spm, s0->pixels() + (size_t) (sh / 2) * s0->info.bytesPerRow + (size_t) (sw / 2) * 4, 4);
+				}
+			}
+			memcpy(&bp0, fBase, 4);
+			memcpy(&bpm, fBase + (size_t) (fPanelHeight / 2) * fRowBytes + (size_t) (fPanelWidth / 2) * 4, 4);
+			snprintf(line, sizeof(line), "fbdbg: #%u sid=%u surface=%dx%d bpe=%d planes=%d sp=%#llx sp0=%08x spm=%08x base=%#llx phys=%#llx row=%u back=%d gfx=%d layers=%x bp0=%08x bpm=%08x\n",
+			    fSwapsShown, s0 != NULL ? s0->sid : 0, sw, sh, sbpe, spl, (unsigned long long) sp, sp0, spm,
+			    (unsigned long long) (uintptr_t) fBase, (unsigned long long) kvtophys((vm_offset_t) (uintptr_t) fBase), fRowBytes,
+			    fBackBuffer != NULL, fGraphics ? 1 : 0, layers, bp0, bpm);
+			loader_log_line(line);
+			fbDbgSaid++;
+		}
 	}
 	if (fComposing) {
 		fBackBuffer = NULL;
@@ -3459,13 +3685,13 @@ publishAccelerator(IOService * provider)
 	if (accelerator != NULL && accelerator->init() && accelerator->attach(provider)) {
 		accelerator->setName("sgx");
 		accelerator->setProperty("ArcturusEngineVersion", "2.0-arcturus");
-		accelerator->setProperty("ArcturusRenderer", "Adreno 642L Tile-First");
+		accelerator->setProperty("ArcturusRenderer", "Adreno 618 Tile-First");
 		/* (before registerService: whoever finds the service finds it with them) */
 		if (gAcceleratorTakesProperties) {
 			accelerator->setProperty(kAcceleratorPluginNameKey, kAcceleratorPluginName);
 			accelerator->setProperty(kAcceleratorPluginClassNameKey, kAcceleratorPluginClassName);
 			/* the first line to look for in the log of such a boot */
-			IOLog("ArcturusEngine: %s=%u: bound ArcturusDevice via ArcturusEngine.bundle (SM7325 Adreno 642L); "
+			IOLog("ArcturusEngine: %s=%u: bound ArcturusDevice via ArcturusEngine.bundle (SM7150 Adreno 618); "
 			    "user space may remove or restore " kAcceleratorPluginNameKey " and " kAcceleratorPluginClassNameKey "\n",
 			    hasArcturus ? "arcturus" : "metal", metal);
 		}

@@ -11,10 +11,12 @@
  * every device package that was there: a kernel knows the boards it was built with.
  */
 #include <libkern/libkern.h>
+#include <kern/locks.h>
 #include <machine/machine_routines.h>
 #include <pexpert/device_tree.h>
 #include <pexpert/pexpert.h>
 #include <sys/sysctl.h>
+SYSCTL_DECL(_kern_hakios);
 #include <sys/systm.h>
 
 #include "kernel.h"
@@ -162,3 +164,33 @@ SYSCTL_PROC(_hw_board, OID_AUTO, name, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOC
 SYSCTL_PROC(_hw_board, OID_AUTO, soc, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 1, sysctl_board, "A", "");
 SYSCTL_PROC(_hw_board, OID_AUTO, description, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 2, sysctl_board, "A", "");
 SYSCTL_PROC(_hw_board, OID_AUTO, features, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 3, sysctl_board, "A", "");
+
+/* kern.hakios.userlog: a line of user space (init, stage0) into the kernel log (and the loader's), for bring-up. */
+static int
+sysctl_userlog SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	char buf[512];
+	int error;
+
+	if (req->newptr == USER_ADDR_NULL) {
+		return 0;
+	}
+	if (req->newlen == 0 || req->newlen >= sizeof(buf)) {
+		return EINVAL;
+	}
+	error = SYSCTL_IN(req, buf, req->newlen);
+	if (error != 0) {
+		return error;
+	}
+	buf[req->newlen] = 0;
+	printf("%s", buf);
+	return 0;
+}
+SYSCTL_PROC(_kern_hakios, OID_AUTO, userlog, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_ANYBODY,
+    NULL, 0, sysctl_userlog, "A", "user space messages into the kernel log");
+
+/* TrustZone SCM calls are one conversation: ADSP, modem and GPU ask from their own threads, and concurrent
+ * SiP calls are answered SCM_INTERRUPTED (or never) -- all of them take this lock. */
+LCK_GRP_DECLARE(hakios_scm_lock_group, "hakios-scm");
+LCK_MTX_DECLARE(hakios_scm_lock, &hakios_scm_lock_group);
