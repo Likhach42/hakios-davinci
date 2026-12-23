@@ -12,6 +12,8 @@
 
 #include "fakekernel.h"
 
+#define GIC_INTID_VTIMER 27             /* the default EL1 virtual timer PPI (arch/arm64/kernel/gic_v3_irq.c) */
+
 extern void loader_log_line(const char *line);
 
 /* ---- the processor's system registers ---------------------------------------------------------- */

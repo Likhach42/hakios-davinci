@@ -251,7 +251,7 @@ static void
 ustacks_task(task_t task, struct proc *proc)
 {
 	static struct {
-		uint64_t tid, pc, lr, fp;
+		uint64_t tid, pc, lr, fp, wait;
 		int state;
 		char name[64];          /* (bsd_getthreadname() copies MAXTHREADNAMESIZE, 64) */
 	} snap[USTACKS_MAX_THREADS];
@@ -282,6 +282,7 @@ ustacks_task(task_t task, struct proc *proc)
 		}
 		snap[count].tid = thread_tid(thread);
 		snap[count].state = thread->state;
+		snap[count].wait = thread->wait_event;
 		snap[count].pc = get_saved_state_pc(state);
 		snap[count].lr = get_saved_state_lr(state);
 		snap[count].fp = get_saved_state_fp(state);
@@ -316,9 +317,10 @@ ustacks_task(task_t task, struct proc *proc)
 		uint64_t frame[2], fp = snap[i].fp;
 
 		/* (a thread that runs shows where it last came into the kernel, not where it is) */
-		at = snprintf(line, sizeof(line), "ustacks:  thread 0x%llx%s%s%s%s: 0x%llx 0x%llx", (unsigned long long)snap[i].tid,
+		at = snprintf(line, sizeof(line), "ustacks:  thread 0x%llx%s%s%s%s st=%x w=%llx: 0x%llx 0x%llx", (unsigned long long)snap[i].tid,
 		    snap[i].name[0] ? " \"" : "", snap[i].name, snap[i].name[0] ? "\"" : "",
-		    (snap[i].state & TH_RUN) ? " (running)" : "", (unsigned long long)snap[i].pc, (unsigned long long)snap[i].lr);
+		    (snap[i].state & TH_RUN) ? " (running)" : "", (unsigned)snap[i].state, (unsigned long long)snap[i].wait,
+		    (unsigned long long)snap[i].pc, (unsigned long long)snap[i].lr);
 		for (int depth = 0; depth < USTACKS_MAX_FRAMES && plausible_user_address(fp) && (fp & 7) == 0; depth++) {
 			if (copyin((user_addr_t)fp, frame, sizeof(frame)) != 0) {
 				break;
@@ -417,6 +419,46 @@ ustacks_top(void)
 		printf("top:  %3llu.%llu%%  %s[%d]\n", now[most].used * 100 / elapsed, now[most].used * 1000 / elapsed % 10,
 		    now[most].name, now[most].pid);
 		now[most].used = 0;
+	}
+}
+
+/* The same at once, from a kernel thread that is already running (prof.c), not a thread call. */
+void hakios_ustacks_dump(const char *name);
+
+void
+hakios_ustacks_dump(const char *name)
+{
+	task_t found[8];
+	unsigned count = 0;
+	task_t task;
+
+	if (ustacks_tname[0] == 0) {
+		ustacks_tname[0] = '*';
+		ustacks_tname[1] = 0;
+	}
+	lck_mtx_lock(&tasks_threads_lock);
+	queue_iterate(&tasks, task, task_t, tasks) {
+		struct proc *proc = get_bsdtask_info(task);
+
+		if (count < 8 && proc != NULL && strncmp(proc_name_address(proc), name, 64) == 0) {
+			task_reference(task);
+			found[count++] = task;
+		}
+	}
+	lck_mtx_unlock(&tasks_threads_lock);
+	if (count == 0) {
+		char line[128];
+
+		snprintf(line, sizeof(line), "ustacks: no process called %s\n", name);
+		ustacks_say(line);
+	}
+	for (unsigned i = 0; i < count; i++) {
+		struct proc *proc = get_bsdtask_info(found[i]);
+
+		if (proc != NULL) {
+			ustacks_task(found[i], proc);
+		}
+		task_deallocate(found[i]);
 	}
 }
 

@@ -322,6 +322,24 @@ diff --git a/bsd/kern/kern_credential.c b/bsd/kern/kern_credential.c
  	{
  		void *naked_ptr = model_cred->cr_label;
  		void *signed_ptr;
+diff --git a/bsd/kern/kern_cs.c b/bsd/kern/kern_cs.c
+--- a/bsd/kern/kern_cs.c
++++ b/bsd/kern/kern_cs.c
+@@ -92,10 +92,12 @@ unsigned int cs_debug_unsigned_exec_failures = 0;
+ unsigned int cs_debug_unsigned_mmap_failures = 0;
+ 
+ #if CONFIG_ENFORCE_SIGNED_CODE
+-#define DEFAULT_CS_SYSTEM_ENFORCEMENT_ENABLE 1
++/* hakios: the RAM boot maps the pacstripped dyld shared cache (no code-signing blob covers it) */
++#define DEFAULT_CS_SYSTEM_ENFORCEMENT_ENABLE 0
+ #define DEFAULT_CS_PROCESS_ENFORCEMENT_ENABLE 1
+ #else
+-#define DEFAULT_CS_SYSTEM_ENFORCEMENT_ENABLE 1
++/* hakios: the RAM boot maps the pacstripped dyld shared cache (no code-signing blob covers it) */
++#define DEFAULT_CS_SYSTEM_ENFORCEMENT_ENABLE 0
+ #define DEFAULT_CS_PROCESS_ENFORCEMENT_ENABLE 0
+ #endif
+ 
 diff --git a/bsd/kern/kern_event.c b/bsd/kern/kern_event.c
 --- a/bsd/kern/kern_event.c
 +++ b/bsd/kern/kern_event.c
@@ -788,7 +806,8 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +	 */
 +	if (!may_manage) {
 +		posix_cred_t pcred = posix_cred_get(mycred);
-+
+ 
+-	persona_put(persona);
 +		if ((px_persona->pspi_flags & POSIX_SPAWN_PERSONA_UID) && px_persona->pspi_uid != pcred->cr_ruid &&
 +		    px_persona->pspi_uid != pcred->cr_uid && px_persona->pspi_uid != pcred->cr_svuid) {
 +			error = EPERM;
@@ -808,8 +827,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +			}
 +		}
 +	}
- 
--	persona_put(persona);
++
 +	if (persona) {
 +		persona_put(persona);
 +	}
@@ -1158,7 +1176,33 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  	/*
  	 * Adjust space reserved for the path name by however much padding it
  	 * needs. Doing this here since we didn't know if this would be a 32-
-@@ -6897,6 +7318,114 @@ exec_extract_strings(struct image_params *imgp)
+@@ -6875,6 +7296,14 @@ exec_extract_strings(struct image_params *imgp)
+ 
+ 		error = copyinptr(envv, &env, ptr_size);
+ 		if (error) {
++			/*
++			 * hakios: a launchd shim linked through dyld (no kernel-entry stack) passes an envp whose first
++			 * entry is unreadable: treat an unreadable environment as empty rather than failing the exec.
++			 */
++			if (error == EFAULT) {
++				error = 0;
++				break;
++			}
+ 			goto bad;
+ 		}
+ 
+@@ -6887,6 +7316,10 @@ exec_extract_strings(struct image_params *imgp)
+ 		 */
+ 		error = exec_add_user_string(imgp, env, imgp->ip_seg, TRUE);
+ 		if (error) {
++			if (error == EFAULT) {
++				error = 0;
++				break;
++			}
+ 			goto bad;
+ 		}
+ 		if (imgp->ip_argspace < new_ptr_size) {
+@@ -6897,6 +7330,114 @@ exec_extract_strings(struct image_params *imgp)
  		imgp->ip_envc++;
  	}
  
@@ -1273,7 +1317,20 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  	/* Save space for envv[] NULL terminator */
  	if (imgp->ip_argspace < new_ptr_size) {
  		error = E2BIG;
-@@ -7789,11 +8318,33 @@ handle_mac_transition:
+@@ -7179,6 +7720,12 @@ exec_add_apple_strings(struct image_params *imgp,
+ 
+ 	uint8_t cdhash[SHA1_RESULTLEN];
+ 	int cdhash_errror = ubc_cs_getcdhash(imgp->ip_vp, imgp->ip_arch_offset, cdhash, NULL);
++	if (cdhash_errror != 0) {
++		/* hakios: the RAM images carry no code-signing blob, so give every executable a synthetic cdhash:
++		 * Darwin 27's libmalloc insists on the executable_boothash apple string (built from the cdhash). */
++		memset(cdhash, 0, sizeof(cdhash));
++		cdhash_errror = 0;
++	}
+ 	if (cdhash_errror == 0) {
+ 		char hash_string[strlen(CDHASH_KEY) + 2 * SHA1_RESULTLEN + 1];
+ 		strncpy(hash_string, CDHASH_KEY, sizeof(hash_string));
+@@ -7789,11 +8336,33 @@ handle_mac_transition:
  	 * Also, ensure we always see a modified identity version (rdar://129775819).
  	 */
  	int previous_pid_version = proc_get_ro(p)->p_idversion;
@@ -1312,7 +1369,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  	task_set_uniqueid(proc_task(p));
  
  	/*
-@@ -8767,6 +9318,11 @@ process_signature(proc_t p, struct image_params *imgp)
+@@ -8767,6 +9336,11 @@ process_signature(proc_t p, struct image_params *imgp)
  	}
  
  done:
@@ -1589,6 +1646,24 @@ diff --git a/bsd/kern/mach_loader.c b/bsd/kern/mach_loader.c
  #endif
  		}
  		break;
+diff --git a/bsd/kern/subr_log.c b/bsd/kern/subr_log.c
+--- a/bsd/kern/subr_log.c
++++ b/bsd/kern/subr_log.c
+@@ -548,9 +548,14 @@ STARTUP(OSLOG, STARTUP_RANK_SECOND, oslog_init_firehose);
+  *		log entries do not end up interspersed due to preemption or
+  *		SMP reentrancy.
+  */
++extern void loader_log_putc(char c);   /* (hakios: the kernel's printf lines in the loader's live log too) */
++
+ void
+ log_putc_locked(struct msgbuf *mbp, char c)
+ {
++	if (c != 0) {
++		loader_log_putc(c);
++	}
+ 	mbp->msg_bufc[mbp->msg_bufx++] = c;
+ 	if (mbp->msg_bufx >= mbp->msg_size) {
+ 		mbp->msg_bufx = 0;
 diff --git a/bsd/kern/ubc_subr.c b/bsd/kern/ubc_subr.c
 --- a/bsd/kern/ubc_subr.c
 +++ b/bsd/kern/ubc_subr.c

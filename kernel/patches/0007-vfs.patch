@@ -481,7 +481,41 @@ diff --git a/bsd/vfs/vfs_lookup.c b/bsd/vfs/vfs_lookup.c
 diff --git a/bsd/vfs/vfs_subr.c b/bsd/vfs/vfs_subr.c
 --- a/bsd/vfs/vfs_subr.c
 +++ b/bsd/vfs/vfs_subr.c
-@@ -11432,6 +11432,11 @@ vfs_getextflags(mount_t mp)
+@@ -5319,6 +5319,33 @@ sysctl_vfs_generic_conf SYSCTL_HANDLER_ARGS
+ /* the vfs.generic. branch. */
+ SYSCTL_EXTENSIBLE_NODE(_vfs, VFS_GENERIC, generic,
+     CTLFLAG_RW | CTLFLAG_LOCKED, NULL, "vfs generic hinge");
++/*
++ * vfs.generic.apfs.edt_fstab: what Darwin 27's libignition reads to find the mount points of the APFS volumes
++ * its boot spec names. On a phone iBoot's device tree carries /chosen/fstab; the RAM boot has only the system
++ * volume md0 and the small boot volume md1, and that one is mounted at /private/preboot as the Preboot volume.
++ * The entry is the 236-byte structure libignition walks: a path at 0x20 (NUL-terminated) and the APFS volume
++ * role (uint32_t) at 0xe8; there are at most ten of them (the caller's buffer is 2360 bytes).
++ */
++struct apfs_edt_fstab_entry {
++	uint8_t reserved[0x20];
++	char path[0xc8];
++	uint32_t role;
++} __attribute__((packed));
++
++static int
++sysctl_vfs_generic_apfs_edt_fstab SYSCTL_HANDLER_ARGS
++{
++	struct apfs_edt_fstab_entry entry;
++
++	memset(&entry, 0, sizeof(entry));
++	strlcpy(entry.path, "/private/preboot", sizeof(entry.path));
++	entry.role = 0x10;                              /* APFS_VOL_ROLE_PREBOOT */
++	return SYSCTL_OUT(req, &entry, sizeof(entry));
++}
++
++SYSCTL_NODE(_vfs_generic, OID_AUTO, apfs, CTLFLAG_RD | CTLFLAG_LOCKED, NULL, "APFS");
++SYSCTL_PROC(_vfs_generic_apfs, OID_AUTO, edt_fstab, CTLTYPE_STRUCT | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
++    sysctl_vfs_generic_apfs_edt_fstab, "S,apfs_edt_fstab", "APFS volumes from the device tree fstab");
+ /* retreive a list of mounted filesystem fsid_t */
+ SYSCTL_PROC(_vfs_generic, OID_AUTO, vfsidlist,
+     CTLTYPE_STRUCT | CTLFLAG_RD | CTLFLAG_LOCKED,
+@@ -11432,6 +11459,11 @@ vfs_getextflags(mount_t mp)
  	return flags_ext;
  }
  
@@ -493,7 +527,7 @@ diff --git a/bsd/vfs/vfs_subr.c b/bsd/vfs/vfs_subr.c
  char *
  vfs_getfstypenameref_locked(mount_t mp, size_t *lenp)
  {
-@@ -11441,6 +11446,10 @@ vfs_getfstypenameref_locked(mount_t mp, size_t *lenp)
+@@ -11441,6 +11473,10 @@ vfs_getfstypenameref_locked(mount_t mp, size_t *lenp)
  		name = mp->fstypename_override;
  	} else {
  		name = mp->mnt_vfsstat.f_fstypename;
@@ -507,7 +541,22 @@ diff --git a/bsd/vfs/vfs_subr.c b/bsd/vfs/vfs_subr.c
 diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
 --- a/bsd/vfs/vfs_syscalls.c
 +++ b/bsd/vfs/vfs_syscalls.c
-@@ -14427,6 +14427,16 @@ fsgetpath_extended(user_addr_t buf, user_size_t bufsize, user_addr_t user_fsid,
+@@ -759,9 +759,11 @@ graftdmg(__unused proc_t p, struct graftdmg_args *uap, __unused int32_t *retval)
+ 	vnode_t parent_vp = NULLVP;
+ #endif
+ 
+-	if (!IOTaskHasEntitlement(vfs_context_task(ctx), GRAFTDMG_ENTITLEMENT)) {
+-		return EPERM;
+-	}
++	/*
++	 * hakios: nothing is signed here (miniamfi takes ad hoc signatures for platform ones), so the
++	 * entitlement check is skipped; the RAM boot's cryptexes are already unpacked in the system image.
++	 */
++	(void)GRAFTDMG_ENTITLEMENT;
+ 
+ 	// Copy graftargs in, if provided.
+ 	error = copyin(ua_graftargs, &kern_gda, sizeof(graftdmg_args_un));
+@@ -14427,6 +14429,16 @@ fsgetpath_extended(user_addr_t buf, user_size_t bufsize, user_addr_t user_fsid,
  	int error;
  
  	if (options & ~(FSOPT_NOFIRMLINKPATH | FSOPT_ISREALFSID)) {
@@ -524,7 +573,7 @@ diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
  		return EINVAL;
  	}
  
-@@ -14456,6 +14466,19 @@ fsgetpath_extended(user_addr_t buf, user_size_t bufsize, user_addr_t user_fsid,
+@@ -14456,6 +14468,19 @@ fsgetpath_extended(user_addr_t buf, user_size_t bufsize, user_addr_t user_fsid,
  
  	*retval = (user_ssize_t)length; /* may be superseded by error */
  out:

@@ -43,6 +43,7 @@ extern void gic_v3_irq_quiesce(void);
 extern void gic_v3_irq_cpu_shutdown(void);
 #endif
 
+extern int printf(const char *, ...);
 void loader_log_putc(char c);
 void loader_return(void);
 extern void hakios_adreno_quiesce(void);
@@ -52,6 +53,7 @@ extern void hakios_wifi_stop(void);
 extern void hakios_wifi_quiesce(void);
 extern void hakios_adsp_stop(void);
 extern void hakios_adsp_quiesce(void);
+extern void hakios_nfc_quiesce(void);
 extern void hakios_mpss_stop(void);
 extern void hakios_mpss_quiesce(void);
 extern void hakios_ddr_quiesce(void);
@@ -60,6 +62,7 @@ extern void hakios_imu_quiesce(void);
 extern void hakios_goodix_quiesce(void);
 extern void hakios_fts_quiesce(void);
 extern void hakios_ft5x06_quiesce(void);
+extern void hakios_goodix_i2c_quiesce(void);
 extern void hakios_torch_quiesce(void);
 extern void hakios_bt_wcn6750_quiesce(void);
 extern void hakios_backlight_quiesce(void);
@@ -463,16 +466,21 @@ loader_jump(uint64_t reason, uint64_t code)
 	uint64_t tcr, t0sz;
 	uint32_t own_core = 0;
 
+	printf("[HAKIOS] LR: jump enter stub=%llx entered=%d\n", stub, loader_return_entered);
 	if (stub == 0 || loader_return_entered) {
+		printf("[HAKIOS] LR: jump skipped\n");
 		return;
 	}
 
 	tcr = __builtin_arm_rsr64("TCR_EL1");
 	t0sz = tcr & 0x3f;
+	printf("[HAKIOS] LR: tcr=%llx t0sz=%llu\n", tcr, t0sz);
 	/* The TTBR0 walk must start at L1 (1 GB per entry) and reach the stub. */
 	if (t0sz < 25 || t0sz > 33 || (stub >> (64 - t0sz)) != 0) {
+		printf("[HAKIOS] LR: jump refused (t0sz)\n");
 		return;
 	}
+	printf("[HAKIOS] LR: jump go\n");
 	loader_return_entered = true;
 #if defined(GENERIC_GIC_V3_IRQ)
 	gic_v3_irq_quiesce();
@@ -592,7 +600,9 @@ loader_return(void)
 {
 	static bool quiescing;
 
+	printf("[HAKIOS] LR: enter\n");
 	hakios_ufs_close();             /* no read of the storage in flight from here on */
+	printf("[HAKIOS] LR: ufs_close done\n");
 #if defined(GENERIC_PSCI_SMP)
 	/*
 	 * With more than one processor: the others switch themselves off first, and the rest of
@@ -600,6 +610,7 @@ loader_return(void)
 	 * on that processor only (on another one it has it call loader_return() in its turn).
 	 */
 	psci_smp_stop_others();
+	printf("[HAKIOS] LR: psci_stop done\n");
 #endif
 	/*
 	 * The quiesces are written for one processor, its interrupts off, nobody else running: with more than one that is
@@ -608,36 +619,42 @@ loader_return(void)
 	 * the hardware half put away under it.
 	 */
 	(void) ml_set_interrupts_enabled(FALSE);
+	printf("[HAKIOS] LR: irq off\n");
 	/* (a panic in one of them comes back here: the rest is not tried again, the loader is gone back to) */
 	if (quiescing) {
 		loader_jump(0, 0);
 		return;
 	}
 	quiescing = true;
-	hakios_bt_uart_quiesce();     /* Bluetooth enable low and its power/clock votes dropped */
-	hakios_ufs_quiesce();          /* this kernel's requests to the storage done, UEFI's list as it was, for the log */
-	hakios_adreno_quiesce();       /* the GPU block, if it was started, has tables in memory that is about to be reused */
-	hakios_wifi_quiesce();         /* the Wi-Fi DSP, if it still runs (a panic), is not left to itself */
-	hakios_bt_wcn6750_quiesce();   /* the WCN6750 (board/bt_wcn6750.c) held in reset, its UART stopped */
-	hakios_adsp_quiesce();         /* nor the audio DSP */
-	hakios_mpss_quiesce();         /* nor the modem */
-	hakios_ddr_quiesce();          /* and the vote for the memory's bandwidth taken away */
-	hakios_haptic_quiesce();       /* the vibration motor's chip back into reset, if it was let out */
-	hakios_imu_quiesce();          /* the motion sensor's chip powered down, if it was switched on */
-	hakios_goodix_quiesce();       /* the Goodix touch controller's polling stopped, the chip powered down, if it was powered up */
-	hakios_fts_quiesce();          /* the FocalTech touch controller's polling stopped and the chip powered off, likewise */
-	hakios_ft5x06_quiesce();       /* ... and the one on I2C, its bus's pins given back as they were found */
-	hakios_torch_quiesce();        /* the flashlight off, if it was lit */
-	hakios_backlight_quiesce();     /* the panel's light back where the loader expects it */
-	hakios_display_quiesce();       /* the panel back on the firmware's framebuffer, the frame on it copied there (flipping) */
-	hakios_thermal_quiesce();       /* the processors' groups back at the rows they were found at */
-	hakios_scmi_perf_quiesce();     /* ... and, where the firmware sets them (SCMI), at the levels they were found at */
-	hakios_camera_quiesce();       /* the camera powered down, if it was powered up */
-	hakios_mic_quiesce();          /* (what the microphones' path did, said again: it happens in the log's middle) */
-	hakios_virtio_net_quiesce();   /* (the emulator's devices reset: they write no more into memory about to be reused) */
-	hakios_virtio_input_quiesce();
-	hakios_virtio_sound_quiesce();
-	hakios_virtio_blk_quiesce();
+#define Q(fn) do { printf("[HAKIOS] LR: " #fn "\n"); fn(); } while (0)
+	Q(hakios_bt_uart_quiesce);
+	Q(hakios_ufs_quiesce);
+	Q(hakios_adreno_quiesce);
+	Q(hakios_wifi_quiesce);
+	Q(hakios_bt_wcn6750_quiesce);
+	Q(hakios_adsp_quiesce);
+	Q(hakios_mpss_quiesce);
+	Q(hakios_ddr_quiesce);
+	Q(hakios_haptic_quiesce);
+	Q(hakios_imu_quiesce);
+	Q(hakios_goodix_quiesce);
+	Q(hakios_fts_quiesce);
+	Q(hakios_ft5x06_quiesce);
+	Q(hakios_goodix_i2c_quiesce);
+	Q(hakios_nfc_quiesce);
+	Q(hakios_torch_quiesce);
+	Q(hakios_backlight_quiesce);
+	Q(hakios_display_quiesce);
+	Q(hakios_thermal_quiesce);
+	Q(hakios_scmi_perf_quiesce);
+	Q(hakios_camera_quiesce);
+	Q(hakios_mic_quiesce);
+	Q(hakios_virtio_net_quiesce);
+	Q(hakios_virtio_input_quiesce);
+	Q(hakios_virtio_sound_quiesce);
+	Q(hakios_virtio_blk_quiesce);
+#undef Q
+	printf("[HAKIOS] LR: all quiesce done\n");
 	/*
 	 * A panic's text is first collected in the panic buffer and only later
 	 * flushed to the console; if the console itself is what failed, that
@@ -651,7 +668,7 @@ loader_return(void)
 		}
 	}
 	if (!loader_return_entered) {
-		loader_log_append_msgbuf();
+		/* (already written live by log_putc) */;
 	}
 	if (!loader_return_entered && debug_buf_base != NULL && debug_buf_ptr > debug_buf_base &&
 	    (size_t)(debug_buf_ptr - debug_buf_base) < 256 * 1024) {
@@ -660,7 +677,9 @@ loader_return(void)
 			loader_log_putc(*c);
 		}
 	}
+	printf("[HAKIOS] LR: calling loader_jump\n");
 	loader_jump(0, 0);
+	printf("[HAKIOS] LR: loader_jump returned\n");
 }
 
 /* Bring-up aid: stop here if the loader asked for checkpoint n. */
@@ -735,10 +754,20 @@ loader_return_timer(__unused thread_call_param_t p0, __unused thread_call_param_
 	static const char banner[] = "\n--- loader_return_after expired ---\n";
 	uint32_t cpu = 0, as_panic = 0;
 
+	printf("\n[HAKIOS] return timer fired (cpu %d)\n", cpu_number());
 	for (const char *c = banner; *c; c++) {
 		loader_log_putc(*c);
 	}
 	PE_parse_boot_argn("return_panic", &as_panic, sizeof(as_panic));
+	printf("[HAKIOS] return_panic=%u\n", as_panic);
+	{
+		uint32_t do_reset = 0;
+		if (PE_parse_boot_argn("return_reset", &do_reset, sizeof(do_reset)) && do_reset) {
+			extern void psci_system_reset(void);
+			printf("[HAKIOS] return_reset: rebooting\n");
+			psci_system_reset();
+		}
+	}
 	/* the watched processes once more, as the run ends: what is written now reaches the host in the
 	 * log the loader stages after the return, and the one of ten seconds ago may have been pushed out
 	 * of the ring by then (a megabyte of the window server's lines in ten seconds) */
@@ -746,11 +775,17 @@ loader_return_timer(__unused thread_call_param_t p0, __unused thread_call_param_
 		hk_stack_snapshot();
 	}
 	if (!as_panic) {
+		printf("[HAKIOS] stop: var save\n");
 		hakios_var_save_on_return();   /* the data volume kept, while the system is still whole */
+		printf("[HAKIOS] stop: adreno\n");
 		hakios_adreno_stop();          /* a GPU kept for the system is given back while there is a thread to wait in */
+		printf("[HAKIOS] stop: wifi\n");
 		hakios_wifi_stop();            /* and the Wi-Fi DSP, if it runs, shut down */
+		printf("[HAKIOS] stop: adsp\n");
 		hakios_adsp_stop();            /* and the audio DSP */
+		printf("[HAKIOS] stop: mpss\n");
 		hakios_mpss_stop();            /* and the modem */
+		printf("[HAKIOS] stop: done\n");
 	}
 	/*
 	 * The return is the boot processor's to make (it is the core the loader gave the kernel; the others
@@ -775,7 +810,14 @@ loader_return_timer(__unused thread_call_param_t p0, __unused thread_call_param_
 			delay_for_interval(1000, NSEC_PER_MSEC);        /* that processor ends it */
 		}
 	}
+	printf("[HAKIOS] calling loader_return_test(%d)\n", as_panic ? 2 : 1);
 	loader_return_test((void *)(uintptr_t)(as_panic ? 2 : 1));
+}
+
+static void
+loader_probe_immediate(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
+{
+	printf("\n[HAKIOS] immediate thread_call ran\n");
 }
 
 __startup_func
@@ -785,10 +827,20 @@ loader_return_timer_init(void)
 	uint32_t seconds = 0;
 	uint64_t deadline;
 
-	if (!PE_parse_boot_argn("loader_return_after", &seconds, sizeof(seconds)) || seconds == 0) {
+	bool got = PE_parse_boot_argn("loader_return_after", &seconds, sizeof(seconds));
+	printf("[HAKIOS] loader_return_after init: parse=%d seconds=%u\n", got, seconds);
+	if (!got || seconds == 0) {
 		return;
 	}
 	thread_call_t call = thread_call_allocate(loader_return_timer, NULL);
+	printf("[HAKIOS] return timer call=%p\n", call);
+	if (call == NULL) {
+		return;
+	}
+	thread_call_t probe = thread_call_allocate(loader_probe_immediate, NULL);
+	if (probe != NULL) {
+		thread_call_enter(probe);
+	}
 	clock_interval_to_deadline(seconds, NSEC_PER_SEC, &deadline);
 	thread_call_enter_delayed(call, deadline);
 	/* the snapshot of the watched processes ten seconds before: the host's last look at the live log has it */

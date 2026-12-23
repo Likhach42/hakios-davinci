@@ -12,6 +12,7 @@
 #include <sys/attr.h>
 #include <sys/dirent.h>
 #include <sys/errno.h>
+#include <sys/fsctl.h>
 #include <sys/namei.h>
 #include <sys/stat.h>
 #include <sys/systm.h>
@@ -1203,9 +1204,44 @@ apfs_vnop_reclaim(struct vnop_reclaim_args *ap)
  * does not have that"; the default, ENOTSUP, is not -- the Darwin dyld, probing the root
  * volume for APFS features, gives up on it.
  */
+/*
+ * fsctl 0xc1044a50: APFS volume path by role (what Darwin 27's launchd asks of the root volume to find its
+ * Preboot device). The RAM boot has no device-tree fstab: the boot volume (the small image md1) is the Preboot
+ * mount, and this returns its device node.
+ */
+#define APFSIOC_VOLUME_BY_ROLE  0xc1044a50u
+struct apfs_volume_role_req {
+	uint16_t version;
+	uint16_t role;
+	char path[256];
+};
+
 static int
-apfs_vnop_ioctl(__unused struct vnop_ioctl_args *ap)
+apfs_vnop_ioctl(struct vnop_ioctl_args *ap)
 {
+	/*
+	 * Cryptex grafting: the RAM boot's system image already has the unpacked OS and App cryptexes
+	 * under /System/Cryptexes; libignition's graftdmg call has nothing to attach, so report success.
+	 */
+	if (ap->a_command == FSIOC_GRAFT_FS || ap->a_command == FSIOC_UNGRAFT_FS) {
+		return 0;
+	}
+	if (ap->a_command == APFSIOC_VOLUME_BY_ROLE && ap->a_data != NULL) {
+		struct apfs_volume_role_req *req = (struct apfs_volume_role_req *)(void *)ap->a_data;
+
+		if (req->version != 2) {
+			return EINVAL;
+		}
+		memset(req->path, 0, sizeof(req->path));
+		if (req->role == 0x10) {                /* APFS_VOL_ROLE_PREBOOT */
+			strlcpy(req->path, "/dev/md1", sizeof(req->path));
+			return 0;
+		}
+		if (req->role == 0x100) {               /* APFS_VOL_ROLE_XART: none here */
+			return ENOENT;
+		}
+		return ENOTSUP;
+	}
 	return ENOTTY;
 }
 

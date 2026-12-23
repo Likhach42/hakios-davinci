@@ -1255,7 +1255,17 @@ apfs_mount(mount_t mp, vnode_t devvp, user_addr_t data, vfs_context_t ctx)
 		error = (strlcpy(path, CAST_DOWN(char *, data), MAXPATHLEN) < MAXPATHLEN)
 		    ? 0 : ENAMETOOLONG;
 	} else {
+		/*
+		 * mount() hands the device path itself; fmount() from Darwin 27's launchd hands a mount-argument
+		 * structure whose first word points at the path ("/dev/md1"). Accept both: a user-range first
+		 * word whose string starts with '/' is the structure's pointer, anything else is the path.
+		 */
+		user_addr_t devp = 0;
 		error = copyinstr(data, path, MAXPATHLEN, &len);
+		if (error == 0 && path[0] != '/' && copyin(data, &devp, sizeof(devp)) == 0 &&
+		    devp >= 0x10000ULL && devp < 0x0000800000000000ULL && copyinstr(devp, path, MAXPATHLEN, &len) == 0) {
+			error = 0;
+		}
 	}
 	/* "DEVICE[,c=N][,v=M]": the container (from 0) and the volume (by index) */
 	if (error == 0) {
@@ -1277,6 +1287,7 @@ apfs_mount(mount_t mp, vnode_t devvp, user_addr_t data, vfs_context_t ctx)
 			opt = next;
 		}
 	}
+	printf("apfs: mount '%s' (container %u, volume %d)\n", path, container, volume);
 	if (error == 0) {
 		error = vnode_lookup(path, 0, &vp, ctx);
 	}
@@ -1336,6 +1347,9 @@ apfs_mount(mount_t mp, vnode_t devvp, user_addr_t data, vfs_context_t ctx)
 		}
 	} else if (vp != NULLVP) {
 		vnode_put(vp);
+	}
+	if (error != 0) {
+		printf("apfs: mount '%s' failed: %d\n", path, error);
 	}
 	kfree_data(path, MAXPATHLEN);
 	return error;

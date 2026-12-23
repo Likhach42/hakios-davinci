@@ -2159,21 +2159,20 @@ diff --git a/osfmk/console/video_console.c b/osfmk/console/video_console.c
  			kprintf("initialize_screen: b=%08llX, w=%08X, h=%08X, r=%08X, d=%08X\n",                  /* (BRINGUP) */
  			    new_vinfo.v_physaddr, new_vinfo.v_width, new_vinfo.v_height, new_vinfo.v_rowbytes, new_vinfo.v_type);       /* (BRINGUP) */
  		}
-@@ -2860,8 +2908,12 @@ initialize_screen(PE_Video * boot_vinfo, unsigned int op)
+@@ -2860,8 +2908,11 @@ initialize_screen(PE_Video * boot_vinfo, unsigned int op)
  			gc_acquired = TRUE;
  		} else {
  			if (makeMapping) {
 -#if HAS_UCNORMAL_MEM || APPLEVIRTUALPLATFORM
 +#if HAS_UCNORMAL_MEM || APPLEVIRTUALPLATFORM || defined(BCM2837)
  				/*
-+				 * (Generic ARM boards too: scrolling reads the framebuffer
-+				 * back, and as device memory that is one bus access per
-+				 * word - seconds per line on a phone-sized screen.)
++				 * (Generic ARM boards too: the console writes glyphs into
++				 * it directly, and writes to device memory are uncached.)
 +				 *
  				 * Framebuffers would normally use VM_WIMG_RT, which
  				 * io_map doesn't support.  However this buffer is set up
  				 * by the bootloader and doesn't require D$ cleaning, so
-@@ -2877,7 +2929,9 @@ initialize_screen(PE_Video * boot_vinfo, unsigned int op)
+@@ -2877,7 +2928,9 @@ initialize_screen(PE_Video * boot_vinfo, unsigned int op)
  				} else {
  					newMapSize = (unsigned int) round_page(new_vinfo.v_height * new_vinfo.v_rowbytes);                      /* Remember size */
  				}
@@ -2183,7 +2182,7 @@ diff --git a/osfmk/console/video_console.c b/osfmk/console/video_console.c
  			}
  			new_vinfo.v_baseaddr = newVideoVirt + boot_vinfo->v_offset;                     /* Set the new framebuffer address */
  		}
-@@ -2927,6 +2981,7 @@ initialize_screen(PE_Video * boot_vinfo, unsigned int op)
+@@ -2927,6 +2980,7 @@ initialize_screen(PE_Video * boot_vinfo, unsigned int op)
  			gc_ops.show_cursor  = vc_reverse_cursor;
  			gc_ops.update_color = vc_update_color;
  			gc_initialize(&vinfo);
@@ -2191,7 +2190,21 @@ diff --git a/osfmk/console/video_console.c b/osfmk/console/video_console.c
  		}
  	}
  
-@@ -3004,6 +3059,7 @@ initialize_screen(PE_Video * boot_vinfo, unsigned int op)
+@@ -2945,6 +2999,13 @@ initialize_screen(PE_Video * boot_vinfo, unsigned int op)
+ 		if (gc_acquired) {
+ 			break;
+ 		}
++		{
++			bool screen_logs = false;
++			/* console_screen=1: the XNU log itself on the panel, not only the progress meter */
++			if (PE_parse_boot_argn("console_screen", &screen_logs, sizeof(screen_logs)) && screen_logs) {
++				graphics_now = FALSE;
++			}
++		}
+ 
+ 		vc_progress_options = vc_user_options;
+ 		bzero(&vc_user_options, sizeof(vc_user_options));
+@@ -3004,6 +3065,7 @@ initialize_screen(PE_Video * boot_vinfo, unsigned int op)
  		break;
  
  	case kPEReleaseScreen:

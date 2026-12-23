@@ -117,6 +117,14 @@ miniamfi_policy_syscall(struct proc *p, int call, user_addr_t arg)
 	uint64_t state = AMFI_BOOTARG_STATE_NOT_ENFORCING;
 	int error;
 
+	/*
+	 * Request 0x65, "load trust cache": Darwin 27's libignition hands the path of a trust cache
+	 * (os.dmg.trustcache in the Preboot cryptex objects) to AMFI to load. Nothing is validated here
+	 * (every ad hoc signed binary is taken for a platform binary), so there is nothing to load.
+	 */
+	if (call == 0x65) {
+		return 0;
+	}
 	if (call == AMFI_SYSCALL_QUERY_BOOTARG_STATE) {
 		return copyout(&state, arg, sizeof(state));
 	}

@@ -531,6 +531,7 @@ extern volatile bool hakios_buttons_woke;
 extern bool hakios_sleep_alive(bool feed);
 extern void gic_v3_irq_sleep_enter(void);
 extern void gic_v3_irq_sleep_exit(void);
+extern uint32_t gic_v3_timer_intid(void);
 extern uint64_t wake_abstime;
 extern void arm_init_cpu(cpu_data_t *cpu_data_ptr, uint64_t hib_header_phys);
 
@@ -621,7 +622,7 @@ psci_smp_sleep_boot_cpu(void)
 		if ((iar & 0xffffff) < 1020) {
 			__builtin_arm_wsr64("ICC_EOIR1_EL1", iar);
 			__builtin_arm_isb(ISB_SY);
-			if ((iar & 0xffffff) != 27) {
+			if ((iar & 0xffffff) != gic_v3_timer_intid()) {
 				others++;
 				other = iar & 0xffffff;
 			}

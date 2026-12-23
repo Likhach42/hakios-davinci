@@ -29,6 +29,7 @@ extern char *proc_name_address(void *p);
 extern lck_mtx_t tasks_threads_lock;
 extern void hakios_tl(const char *format, ...) __printflike(1, 2);
 extern kern_return_t cpu_xcall(int cpu_number, broadcastFunc func, void *param);
+extern void hakios_ustacks_dump(const char *name);
 
 #define PROF_CPUS       8
 #define PROF_SLOTS      8192u           /* distinct PCs a period */
@@ -44,6 +45,9 @@ static task_t prof_task;
 static uint32_t prof_main_only;
 static thread_t prof_main;
 static char prof_name[17];
+static char prof_ustacks[32];
+static uint32_t prof_ustacks_at;
+static uint32_t prof_ustacks_every;
 static int prof_param = 1;
 static LCK_GRP_DECLARE(prof_grp, "hakios_prof");
 static LCK_SPIN_DECLARE(prof_lock, &prof_grp);
@@ -336,6 +340,9 @@ prof_thread(__unused void *arg, __unused wait_result_t wr)
 	secs = MAX(secs, 1);    /* (0 would be a division by zero below, as a product that wrapped to 0 in 32 bits) */
 	PE_parse_boot_argn("hakios_pmu", &pmu_set, sizeof(pmu_set));
 	PE_parse_boot_argn("hakios_prof_main", &prof_main_only, sizeof(prof_main_only));
+	PE_parse_boot_arg_str("hakios_ustacks", prof_ustacks, sizeof(prof_ustacks));
+	PE_parse_boot_argn("hakios_ustacks_at", &prof_ustacks_at, sizeof(prof_ustacks_at));
+	PE_parse_boot_argn("hakios_ustacks_every", &prof_ustacks_every, sizeof(prof_ustacks_every));
 	for (uint64_t tick = 1;; tick++) {
 		delay(1000);
 		if (prof_task == TASK_NULL || !prof_task->active) {
@@ -355,6 +362,11 @@ prof_thread(__unused void *arg, __unused wait_result_t wr)
 				continue;
 			}
 			(void)cpu_xcall(cpu, prof_sample_cpu, &prof_param);
+		}
+		if (prof_ustacks[0] != 0 && tick >= (uint64_t)prof_ustacks_at * 1000ull &&
+		    (prof_ustacks_every == 0 ? tick == (uint64_t)prof_ustacks_at * 1000ull :
+		    (tick - (uint64_t)prof_ustacks_at * 1000ull) % ((uint64_t)prof_ustacks_every * 1000ull) == 0)) {
+			hakios_ustacks_dump(prof_ustacks);
 		}
 		if (tick % (secs * 1000ull) == 0) {
 			prof_images(prof_task);
