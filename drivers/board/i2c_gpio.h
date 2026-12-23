@@ -212,4 +212,39 @@ i2c_gpio_write_regs(const struct i2c_gpio *bus, uint8_t addr, uint8_t reg, const
 	return answered;
 }
 
+/* The same with a 16-bit register number, high byte first (Goodix's controllers: board/goodix_i2c.c). */
+static inline bool __attribute__((unused))
+i2c_gpio_read_regs16(const struct i2c_gpio *bus, uint8_t addr, uint16_t reg, uint8_t *values, unsigned count)
+{
+	bool answered;
+
+	i2c_gpio_start(bus);
+	answered = i2c_gpio_write(bus, (uint8_t)(addr << 1)) && i2c_gpio_write(bus, (uint8_t)(reg >> 8)) &&
+	    i2c_gpio_write(bus, (uint8_t)reg);
+	if (answered) {
+		i2c_gpio_start(bus);
+		answered = i2c_gpio_write(bus, (uint8_t)(addr << 1 | 1));
+	}
+	for (unsigned i = 0; answered && i < count; i++) {
+		values[i] = i2c_gpio_read(bus, i + 1 < count);
+	}
+	i2c_gpio_stop(bus);
+	return answered;
+}
+
+static inline bool __attribute__((unused))
+i2c_gpio_write_regs16(const struct i2c_gpio *bus, uint8_t addr, uint16_t reg, const uint8_t *values, unsigned count)
+{
+	bool answered;
+
+	i2c_gpio_start(bus);
+	answered = i2c_gpio_write(bus, (uint8_t)(addr << 1)) && i2c_gpio_write(bus, (uint8_t)(reg >> 8)) &&
+	    i2c_gpio_write(bus, (uint8_t)reg);
+	for (unsigned i = 0; answered && i < count; i++) {
+		answered = i2c_gpio_write(bus, values[i]);
+	}
+	i2c_gpio_stop(bus);
+	return answered;
+}
+
 #endif /* HAKIOS_I2C_GPIO_H */

@@ -60,6 +60,7 @@ struct hakios_hid_record {
 void hakios_touch_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y);
 void hakios_drivers_init(void);         /* every driver started, in order: bsd_init() calls it (bsd/dev/board/drivers.c) */
 void hakios_input_init(void);          /* /dev/hakios-touch */
+void hakios_input_set_exit_fingers(uint32_t fingers);  /* the run ends when this many of a driver's fingers are held */
 void hakios_hid_init(void);            /* /dev/hakios-hid */
 void hakios_hid_post(uint32_t type, uint32_t device, uint64_t time, const void *data, uint32_t length);
 void hakios_virtio_input_init(void);   /* boot-arg virtio_input=1: QEMU's virtio pointer and keyboard */
@@ -68,6 +69,8 @@ void hakios_rpmh_unlock(void);
 void hakios_fts_init(void);             /* touchscreen=1: FocalTech FT3658U (feature touch-ft3658u) */
 void hakios_ft5x06_init(void);          /* touchscreen=1: a FocalTech FT5x06-family controller on I2C (feature touch-ft5x06) */
 void hakios_ft5x06_quiesce(void);       /* its polling stopped, the chip powered off: at the run's end and on a panic's way out */
+void hakios_goodix_i2c_init(void);      /* touchscreen=1: a Goodix GT9886-family controller on I2C (feature touch-goodix-i2c) */
+void hakios_goodix_i2c_quiesce(void);   /* its polling stopped, the chip powered off: at the run's end and on a panic's way out */
 void hakios_goodix_init(void);         /* boot-arg touchscreen=1: the phone's Goodix or FocalTech touch screen */
 void hakios_goodix_quiesce(void);      /* its polling stopped, the chip powered down: at the run's end and on a panic's way out */
 void hakios_buttons_init(void);        /* boot-arg buttons=1: the phone's power and volume keys */
