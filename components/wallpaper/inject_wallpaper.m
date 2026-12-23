@@ -21,6 +21,7 @@
 #include <fcntl.h>
 #include <mach-o/getsect.h>
 #include <math.h>
+#include <notify.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/sysctl.h>
@@ -318,6 +319,7 @@ off(void)
 __attribute__((constructor)) static void
 start(void)
 {
+	notify_post("com.hakios.wallpaper.started");
 	if (off()) {
 		say(@"hakios: wallpaper: left as it is (wallpaper_raster=0)");
 		return;

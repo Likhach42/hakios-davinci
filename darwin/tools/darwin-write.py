@@ -48,7 +48,7 @@ import boards  # noqa: E402
 
 NAME = 'darwin'
 BS = 4096
-SYSTEM_END = 2042368            # where the kernel's part begins: UFS_WRITE_FIRST of bsd/dev/board/ufs.c
+SYSTEM_END = 1179648            # where the kernel's part begins: UFS_WRITE_FIRST of bsd/dev/board/ufs.c
 DEV = '/dev/block/by-name/darwin'
 TMP = '/data/local/tmp/darwin-write.img'
 LOG = os.path.join(ROOT, 'logs', 'darwin-write.log')

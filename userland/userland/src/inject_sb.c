@@ -51,6 +51,7 @@
 #include <string.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
+#include <time.h>
 
 /* where what is said goes: the standard error, which is the console's for SpringBoard (an application's is nowhere) */
 static int say_fd = 2;
@@ -242,6 +243,25 @@ replace_method(const char *class_name, const char *selector, uintptr_t expected,
 	return replace_method_of_kind('-', class_name, selector, expected, replacement, original_out);
 }
 
+/* replace a method by name alone, for classes whose addresses are not pinned to one Darwin build */
+static bool
+replace_method_by_name(char kind, const char *class_name, const char *selector, IMP replacement, IMP *original_out)
+{
+	Class cls = objc_getClass(class_name);
+	Method method = cls == NULL ? NULL : kind == '+' ? class_getClassMethod(cls, sel_registerName(selector)) :
+	    class_getInstanceMethod(cls, sel_registerName(selector));
+	IMP original = method != NULL ? method_getImplementation(method) : NULL;
+
+	if (original == NULL) {
+		return false;
+	}
+	if (original_out != NULL) {
+		*original_out = original;
+	}
+	method_setImplementation(method, replacement);
+	return true;
+}
+
 /* UIKitCore 24B119 (iOS 27.2); the values below are unslid IMPs from its dyld shared cache. */
 #if defined(HAKIOS_IOS27)
 #define UIDeviceBatteryLevelIMP             0x1855c6becUL
@@ -259,6 +279,17 @@ replace_method(const char *class_name, const char *selector, uintptr_t expected,
 #define UIBatteryViewShouldShowBoltIMP      0x189203e28UL
 #define UIBatteryViewChargePercentIMP       0x189a935d8UL
 #define UIBatteryViewSetChargePercentIMP    0x18928d310UL
+#endif
+
+/* SpringBoard's methods kept behind their build's IMP check; 24B119's addresses as found in its cache. */
+#if defined(HAKIOS_IOS27)
+#define SB_SWITCHER_WALLPAPER_OVERLAY_IMP   0x2272a7ef8UL
+#define CS_BATTERY_RING_LEVEL_IMP           0x226d6d274UL
+#define SIRI_PREWARM_ORB_IMP                0x226749a6cUL
+#else
+#define SB_SWITCHER_WALLPAPER_OVERLAY_IMP   0x1c4af7860UL
+#define CS_BATTERY_RING_LEVEL_IMP           0x1c48c2cf4UL
+#define SIRI_PREWARM_ORB_IMP                0x1f0144c30UL
 #endif
 
 /*
@@ -319,8 +350,8 @@ snapshot_output_format(__unused id self, __unused SEL selector, id snapshot)
  * Darwin reads battery level through UIDevice.batteryLevel and UIDevice.batteryState; SpringBoard's
  * status bar reads it the same way via SBBatteryController. Where the battery has no power source
  * of its own in the kernel (battery=1, the loader's way through Qualcomm's UEFI charger protocols),
- * we hook the UIDevice accessors to return what XNU publishes as kern.redwood.battery_soc (0..100)
- * and kern.redwood.battery_charging.
+ * we hook the UIDevice accessors to return what XNU publishes as kern.hakios.battery_soc (0..100)
+ * and kern.hakios.battery_charging.
  * When the sysctl is missing (battery=1 not in boot-args, or the driver never started) we hand
  * back the value the real implementation computed; the status bar then shows whatever Darwin last
  * knew, which is better than crashing.
@@ -365,7 +396,7 @@ battery_power_source(void)
 static float
 battery_level(id self, SEL sel)
 {
-	int soc = sysctl_int("kern.redwood.battery_soc");
+	int soc = sysctl_int("kern.hakios.battery_soc");
 
 	if (soc < 0 || soc > 100 || battery_power_source()) {
 		return original_battery_level ? original_battery_level(self, sel) : -1.0f;
@@ -377,10 +408,10 @@ battery_level(id self, SEL sel)
 static long
 battery_state(id self, SEL sel)
 {
-	int charging = sysctl_int("kern.redwood.battery_charging");
-	int present = sysctl_int("kern.redwood.battery_present");
-	int plugged = sysctl_int("kern.redwood.battery_charger_present");
-	int soc = sysctl_int("kern.redwood.battery_soc");
+	int charging = sysctl_int("kern.hakios.battery_charging");
+	int present = sysctl_int("kern.hakios.battery_present");
+	int plugged = sysctl_int("kern.hakios.battery_charger_present");
+	int soc = sysctl_int("kern.hakios.battery_soc");
 
 	if (charging == -1 || present == -1 || plugged == -1 || soc < 0 || soc > 100 || battery_power_source()) {
 		return original_battery_state ? original_battery_state(self, sel) : 0;
@@ -398,7 +429,7 @@ battery_state(id self, SEL sel)
 static BOOL
 battery_view_shows_percentage(id self, SEL sel)
 {
-	int soc = sysctl_int("kern.redwood.battery_soc");
+	int soc = sysctl_int("kern.hakios.battery_soc");
 
 	if (soc >= 0 && soc <= 100 && !battery_power_source()) return YES;
 	return original_battery_view_shows_percentage ? original_battery_view_shows_percentage(self, sel) : NO;
@@ -407,7 +438,7 @@ battery_view_shows_percentage(id self, SEL sel)
 static void
 battery_view_set_shows_percentage(id self, SEL sel, BOOL shows)
 {
-	int soc = sysctl_int("kern.redwood.battery_soc");
+	int soc = sysctl_int("kern.hakios.battery_soc");
 
 	original_battery_view_set_shows_percentage(self, sel, (soc >= 0 && soc <= 100 && !battery_power_source()) ? YES : shows);
 }
@@ -415,9 +446,9 @@ battery_view_set_shows_percentage(id self, SEL sel, BOOL shows)
 static BOOL
 battery_view_should_show_bolt(id self, SEL sel)
 {
-	int charging = sysctl_int("kern.redwood.battery_charging");
-	int present = sysctl_int("kern.redwood.battery_present");
-	int plugged = sysctl_int("kern.redwood.battery_charger_present");
+	int charging = sysctl_int("kern.hakios.battery_charging");
+	int present = sysctl_int("kern.hakios.battery_present");
+	int plugged = sysctl_int("kern.hakios.battery_charger_present");
 
 	if (charging != -1 && present != -1 && plugged != -1 && !battery_power_source()) return charging && present && plugged;
 	return original_battery_view_should_show_bolt ? original_battery_view_should_show_bolt(self, sel) : NO;
@@ -433,7 +464,7 @@ battery_view_should_show_bolt(id self, SEL sel)
 static double
 battery_view_charge_percent(id self, SEL sel)
 {
-	int soc = sysctl_int("kern.redwood.battery_soc");
+	int soc = sysctl_int("kern.hakios.battery_soc");
 
 	if (soc >= 0 && soc <= 100 && !battery_power_source()) return (double)soc / 100.0;
 	return original_battery_view_charge_percent ? original_battery_view_charge_percent(self, sel) : 0.0;
@@ -442,7 +473,7 @@ battery_view_charge_percent(id self, SEL sel)
 static void
 battery_view_set_charge_percent(id self, SEL sel, double p)
 {
-	int soc = sysctl_int("kern.redwood.battery_soc");
+	int soc = sysctl_int("kern.hakios.battery_soc");
 
 	original_battery_view_set_charge_percent(self, sel, (soc >= 0 && soc <= 100 && !battery_power_source()) ? (double)soc / 100.0 : p);
 }
@@ -451,15 +482,19 @@ battery_view_set_charge_percent(id self, SEL sel, double p)
 static double
 ring_charging_level(id self, SEL sel)
 {
-	int soc = sysctl_int("kern.redwood.battery_soc");
+	int soc = sysctl_int("kern.hakios.battery_soc");
 
 	if (soc >= 0 && soc <= 100 && !battery_power_source()) return (double)soc / 100.0;
 	return original_ring_charging_level ? original_ring_charging_level(self, sel) : 0.0;
 }
 
-/* Keep SpringBoard's normal battery observers awake while the XNU cache changes. */
+/* Keep SpringBoard's normal battery observers awake while the XNU cache changes. Posted on the main queue, as
+ * UIDevice and its observers expect, but driven by a background timer so a busy main queue cannot stop it. */
+static bool battery_notify_pending;
+static void battery_notify_tick(void *context);
+
 static void
-battery_post_notifications(void)
+battery_post_notifications(void *context)
 {
 	Class uidev = objc_getClass("UIDevice");
 	Class notification_center = objc_getClass("NSNotificationCenter");
@@ -467,6 +502,7 @@ battery_post_notifications(void)
 	id center = notification_center ? ((id (*)(Class, SEL))objc_msgSend)(notification_center,
 	    sel_registerName("defaultCenter")) : nil;
 
+	(void)context;
 	if (center != nil && !battery_power_source()) {
 		SEL post = sel_registerName("postNotificationName:object:");
 		((void (*)(id, SEL, id, id))objc_msgSend)(center, post,
@@ -474,9 +510,28 @@ battery_post_notifications(void)
 		((void (*)(id, SEL, id, id))objc_msgSend)(center, post,
 		    (id)CFSTR("UIDeviceBatteryStateDidChangeNotification"), device);
 	}
-	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-		battery_post_notifications();
-	});
+	__atomic_store_n(&battery_notify_pending, false, __ATOMIC_RELAXED);
+}
+
+static void
+battery_notify_tick(void *context)
+{
+	(void)context;
+	if (!__atomic_exchange_n(&battery_notify_pending, true, __ATOMIC_RELAXED)) {
+		dispatch_async_f(dispatch_get_main_queue(), NULL, battery_post_notifications);
+	}
+	dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), dispatch_get_global_queue(0, 0), NULL,
+	    battery_notify_tick);
+}
+
+static void
+battery_notify_start(void)
+{
+	if (!__atomic_exchange_n(&battery_notify_pending, true, __ATOMIC_RELAXED)) {
+		dispatch_async_f(dispatch_get_main_queue(), NULL, battery_post_notifications);
+	}
+	dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), dispatch_get_global_queue(0, 0), NULL,
+	    battery_notify_tick);
 }
 
 /* ---- the lock screen's clock without a GPU ------------------------------------------------------- */
@@ -529,6 +584,88 @@ plain_vibrancy(void)
 	}
 	CFPreferencesSetAppValue(CFSTR("BSUIVibrancyEffectViewDisabled"), kCFBooleanTrue, kCFPreferencesCurrentApplication);
 	say("hakios: SpringBoard: no GPU draws, vibrant views are plain (the lock screen's clock is white)\n");
+}
+
+/*
+ * iOS 27 draws the large lock-screen clock through CoverSheetKit's glass title view (a SwiftUI
+ * TitleLabelView).  CoreAnimation's software renderer skips that path, so with gpu=0 the date
+ * appears but the time digits do not.  Ask CoverSheetKit for the non-glass title label when no
+ * GPU draws, and force usesGlassMaterial to NO on the time element as a belt-and-suspenders.
+ * Boot-arg clock_glass=1: leave CoverSheetKit's choice as it was.
+ */
+static bool boot_arg_is_set(const char *word);
+
+static BOOL (*original_prominent_allow_glass)(id, SEL);
+static void (*original_text_set_uses_glass)(id, SEL, BOOL);
+static void (*original_time_set_uses_glass)(id, SEL, BOOL);
+static bool clock_glass_done;
+static unsigned clock_glass_logs;
+
+static BOOL
+prominent_allow_glass(id self, SEL selector)
+{
+	if (!boot_arg_is_set("clock_glass=1") && !gpu_draws()) {
+		if (clock_glass_logs++ < 4) {
+			say("hakios: clock glass: _shouldAllowGlassMaterials -> NO (no GPU draws)\n");
+		}
+		return NO;
+	}
+	return original_prominent_allow_glass != NULL ? original_prominent_allow_glass(self, selector) : NO;
+}
+
+static void
+text_set_uses_glass(id self, SEL selector, BOOL material)
+{
+	if (!boot_arg_is_set("clock_glass=1") && !gpu_draws()) {
+		if (clock_glass_logs++ < 12) {
+			say("hakios: clock glass: %s setUsesGlassMaterial:%d -> 0\n", object_getClassName(self), material);
+		}
+		material = NO;
+	}
+	if (original_text_set_uses_glass != NULL) {
+		original_text_set_uses_glass(self, selector, material);
+	}
+}
+
+static void
+time_set_uses_glass(id self, SEL selector, BOOL material)
+{
+	if (!boot_arg_is_set("clock_glass=1") && !gpu_draws()) {
+		if (clock_glass_logs++ < 12) {
+			say("hakios: clock glass: %s setUsesGlassMaterial:%d -> 0\n", object_getClassName(self), material);
+		}
+		material = NO;
+	}
+	if (original_time_set_uses_glass != NULL) {
+		original_time_set_uses_glass(self, selector, material);
+	}
+}
+
+static void
+clock_glass_hooks(void)
+{
+	bool allow = false, text = false, time = false;
+
+	if (clock_glass_done || objc_getClass("CSProminentDisplayViewController") == NULL) {
+		return;
+	}
+	clock_glass_done = true;
+	if (boot_arg_is_set("clock_glass=1")) {
+		say("hakios: clock glass: left as it was (clock_glass=1)\n");
+		return;
+	}
+	if (gpu_draws()) {
+		say("hakios: clock glass: GPU draws; CoverSheetKit glass left on\n");
+		return;
+	}
+	allow = replace_method_by_name('+', "CSProminentDisplayViewController", "_shouldAllowGlassMaterials",
+	    (IMP)prominent_allow_glass, (IMP *)&original_prominent_allow_glass);
+	text = replace_method_by_name('-', "CSProminentTextElementView", "setUsesGlassMaterial:",
+	    (IMP)text_set_uses_glass, (IMP *)&original_text_set_uses_glass);
+	time = replace_method_by_name('-', "CSProminentTimeView", "setUsesGlassMaterial:",
+	    (IMP)time_set_uses_glass, (IMP *)&original_time_set_uses_glass);
+	say("hakios: clock glass: non-glass lock-screen clock hooks: _shouldAllowGlassMaterials %s, text %s, time %s\n",
+	    allow ? "ok" : "NO", text ? "ok" : "NO", time ? "ok" : "NO");
 }
 
 /* ---- the side button's long press ---------------------------------------------------------------- */
@@ -586,6 +723,407 @@ lock_long_press(id self, SEL selector, id recognizer)
 		return;
 	}
 	original_lock_long_press(self, selector, recognizer);
+}
+
+/* ---- the wallpaper: PosterBoard's first poster and the default wallpaper ---------------------------- */
+
+/*
+ * Darwin 26/27 wallpaper is a poster of PosterBoard's, and the first one is made when the setup assistant
+ * finishes -- which never runs here (refused above). PosterBoard will not make a default one on an iPhone by
+ * itself, so the lock and home screens stay black. Ask PosterBoardServices' PRSService to prewarm (which
+ * starts PosterBoard and lets its role coordinators make the first posters), then ask SpringBoard's
+ * +[SBSUIWallpaperService restoreDefaultWallpaper], as Settings' "restore the default wallpaper" does.
+ * On a slow single core PosterBoard may start minutes after the first request, so the request is retried from a
+ * background timer (never the main queue, which can stay busy or blocked for a long time during startup).
+ * Boot-arg sb_wallpaper=0: do not.
+ */
+static bool sb_prewarm_answered, sb_poster_started;
+static unsigned sb_prewarm_tries, sb_restore_tries;
+static void sb_restore_wallpaper(void *context);
+static unsigned long long main_probes_answered;
+
+static void
+sb_prewarm_done(void *context)
+{
+	(void)context;
+	if (!__atomic_exchange_n(&sb_prewarm_answered, true, __ATOMIC_RELAXED)) {
+		say("hakios: SpringBoard: PosterBoard: prewarm answered\n");
+	}
+}
+
+static void
+sb_wake_posterboard(void *context)
+{
+	Class service_class = objc_getClass("PRSService");
+	SEL prewarm = sel_registerName("prewarmWithCompletion:");
+	id service;
+
+	(void)context;
+	if (service_class == Nil) {
+		if (sb_prewarm_tries++ == 0) say("hakios: SpringBoard: no PRSService\n");
+		return;
+	}
+	if (!class_respondsToSelector(service_class, prewarm)) {
+		if (sb_prewarm_tries++ == 0) {
+			say("hakios: SpringBoard: no -[PRSService prewarmWithCompletion:]; PosterBoard is not woken\n");
+		}
+		return;
+	}
+	service = ((id (*)(id, SEL))objc_msgSend)(((id (*)(Class, SEL))objc_msgSend)(service_class, sel_registerName("alloc")),
+	    sel_registerName("init"));
+	sb_prewarm_tries++;
+	say("hakios: SpringBoard: PosterBoard: prewarm asked #%u (%s)\n", sb_prewarm_tries,
+	    service != nil ? "service" : "no service");
+	if (service != nil) {
+		((void (*)(id, SEL, void (^)(void)))objc_msgSend)(service, prewarm, ^{
+			sb_prewarm_done(NULL);
+		});
+	}
+}
+
+static void
+sb_restore_wallpaper(void *context)
+{
+	Class service = objc_getClass("SBSUIWallpaperService");
+	SEL restore = sel_registerName("restoreDefaultWallpaper");
+
+	(void)context;
+	sb_restore_tries++;
+	if (service != Nil && class_getClassMethod(service, restore) != NULL) {
+		((void (*)(Class, SEL))objc_msgSend)(service, restore);
+		say("hakios: SpringBoard: default wallpaper: asked #%u (SBSUIWallpaperService)\n", sb_restore_tries);
+	} else {
+		say("hakios: SpringBoard: no +[SBSUIWallpaperService restoreDefaultWallpaper] (%s)\n",
+		    service != Nil ? "method missing" : "no service class");
+	}
+}
+
+/* Every 5 s on a global queue: wake PosterBoard (again every 30 s while it has not answered), then wait until
+ * SpringBoard's main queue is running and ask for the default wallpaper every 15 s. PosterBoard may take a long
+ * time to set up the first poster after the request, so earlier requests can find nothing to do yet. The retry
+ * timer stops as soon as libhakios-wallpaper (in CollectionsPoster) posts com.hakios.wallpaper.started, or after
+ * ten requests: libhakios-poster redirects every provider to CollectionsPoster, so no Aegir/Photos extension is
+ * started by the requests. */
+static void
+sb_wallpaper_tick(void *context)
+{
+	static unsigned ticks, ui_ticks, wake_ticks;
+
+	(void)context;
+	ticks++;
+	if (!__atomic_load_n(&sb_poster_started, __ATOMIC_RELAXED)) {
+		if (ticks == 2 || (sb_prewarm_tries > 0 && ticks >= wake_ticks + 6 && sb_prewarm_tries < 8)) {
+			wake_ticks = ticks;
+			sb_wake_posterboard(NULL);
+		}
+	}
+	if (__atomic_load_n(&sb_poster_started, __ATOMIC_RELAXED)) {
+		say("hakios: SpringBoard: wallpaper: CollectionsPoster is running; the retry timer stops after %u requests\n",
+		    sb_restore_tries);
+		return;
+	}
+	if (__atomic_load_n(&main_probes_answered, __ATOMIC_RELAXED) > 0) {
+		ui_ticks++;
+		if (ui_ticks >= 2 && ((ui_ticks - 2) % 3) == 0 && sb_restore_tries < 6) {
+			sb_restore_wallpaper(NULL);
+		}
+		if (sb_restore_tries >= 6) {
+			say("hakios: SpringBoard: wallpaper: %u default requests made; the retry timer stops\n", sb_restore_tries);
+			return;
+		}
+	} else if (ticks >= 120) {
+		say("hakios: SpringBoard: wallpaper: the UI never started; the timer stops\n");
+		return;
+	}
+	dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), dispatch_get_global_queue(0, 0), NULL,
+	    sb_wallpaper_tick);
+}
+
+/* ---- the lock screen's clock: diagnostics, and a timer if CoreAnimation's display link never fires -- */
+
+/*
+ * SBFLockScreenDateViewController asks SBUIPreciseClockTimer (SpringBoardUIServices) for minute updates. That
+ * timer drives a CADisplayLink on the main run loop; on this port the callbacks have been seen not to arrive,
+ * leaving the clock frozen at the minute it first appeared. Here the methods are watched by name (no build
+ * addresses), and if no display link tick is seen for half a second a main-queue timer calls _handleTimePassed
+ * and updateTimeNow on the date view controllers seen, so the minute changes as on a phone.
+ */
+static unsigned clock_dl_ticks, clock_dl_said, clock_handle_said, clock_update_said, clock_logs;
+static void *clock_controllers[4];
+static unsigned clock_controllers_n;
+static bool clock_hooks_done;
+
+static void (*original_clock_on_display_link)(id, SEL, id);
+static void (*original_clock_handle_time_passed)(id, SEL);
+static void (*original_clock_update_display_link)(id, SEL);
+static void (*original_clock_view_will_appear)(id, SEL, BOOL);
+static void (*original_clock_view_did_disappear)(id, SEL, BOOL);
+static void (*original_clock_start_update_timer)(id, SEL);
+static void (*original_clock_stop_update_timer)(id, SEL);
+static void (*original_clock_update_time_now)(id, SEL);
+static void (*original_clock_set_date_provider)(id, SEL, id);
+
+static void
+clock_capture(id self)
+{
+	for (unsigned i = 0; i < clock_controllers_n; i++) {
+		if (clock_controllers[i] == (void *)self) {
+			return;
+		}
+	}
+	if (clock_controllers_n < sizeof(clock_controllers) / sizeof(clock_controllers[0])) {
+		clock_controllers[clock_controllers_n++] = (void *)self;
+	}
+}
+
+static void
+clock_on_display_link(id self, SEL selector, id link)
+{
+	clock_dl_ticks++;
+	if (clock_dl_said++ < 6) {
+		say("hakios: clock: _onDisplayLink: tick %u (%s)\n", clock_dl_ticks, object_getClassName(self));
+	}
+	if (original_clock_on_display_link != NULL) {
+		original_clock_on_display_link(self, selector, link);
+	}
+}
+
+static void
+clock_handle_time_passed(id self, SEL selector)
+{
+	if (clock_handle_said++ < 6) {
+		say("hakios: clock: _handleTimePassed called\n");
+	}
+	if (original_clock_handle_time_passed != NULL) {
+		original_clock_handle_time_passed(self, selector);
+	}
+}
+
+static void
+clock_update_display_link(id self, SEL selector)
+{
+	if (clock_handle_said++ < 6) {
+		say("hakios: clock: _updateDisplayLink called\n");
+	}
+	if (original_clock_update_display_link != NULL) {
+		original_clock_update_display_link(self, selector);
+	}
+}
+
+static void
+clock_view_will_appear(id self, SEL selector, BOOL appear)
+{
+	clock_capture(self);
+	if (clock_logs++ < 12) {
+		say("hakios: clock: date view controller %p viewWillAppear:%d\n", (void *)self, appear);
+	}
+	if (original_clock_view_will_appear != NULL) {
+		original_clock_view_will_appear(self, selector, appear);
+	}
+}
+
+static void
+clock_view_did_disappear(id self, SEL selector, BOOL appear)
+{
+	if (clock_logs++ < 12) {
+		say("hakios: clock: date view controller %p viewDidDisappear:%d\n", (void *)self, appear);
+	}
+	if (original_clock_view_did_disappear != NULL) {
+		original_clock_view_did_disappear(self, selector, appear);
+	}
+}
+
+static void
+clock_start_update_timer(id self, SEL selector)
+{
+	clock_capture(self);
+	if (clock_logs++ < 12) {
+		say("hakios: clock: date view controller %p _startUpdateTimer\n", (void *)self);
+	}
+	if (original_clock_start_update_timer != NULL) {
+		original_clock_start_update_timer(self, selector);
+	}
+}
+
+static void
+clock_stop_update_timer(id self, SEL selector)
+{
+	if (clock_logs++ < 12) {
+		say("hakios: clock: date view controller %p _stopUpdateTimer\n", (void *)self);
+	}
+	if (original_clock_stop_update_timer != NULL) {
+		original_clock_stop_update_timer(self, selector);
+	}
+}
+
+static void
+clock_update_time_now(id self, SEL selector)
+{
+	clock_capture(self);
+	if (clock_update_said++ < 8) {
+		say("hakios: clock: updateTimeNow on %p\n", (void *)self);
+	}
+	if (original_clock_update_time_now != NULL) {
+		original_clock_update_time_now(self, selector);
+	}
+}
+
+static void
+clock_set_date_provider(id self, SEL selector, id provider)
+{
+	clock_capture(self);
+	if (clock_logs++ < 12) {
+		say("hakios: clock: date view controller %p setDateProvider:%s\n", (void *)self,
+		    provider != nil ? object_getClassName(provider) : "nil");
+	}
+	if (original_clock_set_date_provider != NULL) {
+		original_clock_set_date_provider(self, selector, provider);
+	}
+}
+
+static void
+clock_watch_install(void)
+{
+	if (clock_hooks_done) {
+		return;
+	}
+	Class date = objc_getClass("SBFLockScreenDateViewController");
+	Class timer = objc_getClass("SBUIPreciseClockTimer");
+
+	if (date == Nil || timer == Nil) {
+		return;
+	}
+	clock_hooks_done = true;
+	replace_method_by_name('-', "SBUIPreciseClockTimer", "_onDisplayLink:", (IMP)clock_on_display_link,
+	    (IMP *)&original_clock_on_display_link);
+	replace_method_by_name('-', "SBUIPreciseClockTimer", "_handleTimePassed", (IMP)clock_handle_time_passed,
+	    (IMP *)&original_clock_handle_time_passed);
+	replace_method_by_name('-', "SBUIPreciseClockTimer", "_updateDisplayLink", (IMP)clock_update_display_link,
+	    (IMP *)&original_clock_update_display_link);
+	replace_method_by_name('-', "SBFLockScreenDateViewController", "viewWillAppear:", (IMP)clock_view_will_appear,
+	    (IMP *)&original_clock_view_will_appear);
+	replace_method_by_name('-', "SBFLockScreenDateViewController", "viewDidDisappear:", (IMP)clock_view_did_disappear,
+	    (IMP *)&original_clock_view_did_disappear);
+	replace_method_by_name('-', "SBFLockScreenDateViewController", "_startUpdateTimer", (IMP)clock_start_update_timer,
+	    (IMP *)&original_clock_start_update_timer);
+	replace_method_by_name('-', "SBFLockScreenDateViewController", "_stopUpdateTimer", (IMP)clock_stop_update_timer,
+	    (IMP *)&original_clock_stop_update_timer);
+	replace_method_by_name('-', "SBFLockScreenDateViewController", "updateTimeNow", (IMP)clock_update_time_now,
+	    (IMP *)&original_clock_update_time_now);
+	replace_method_by_name('-', "SBFLockScreenDateViewController", "setDateProvider:", (IMP)clock_set_date_provider,
+	    (IMP *)&original_clock_set_date_provider);
+	say("hakios: clock: watching SBUIPreciseClockTimer and SBFLockScreenDateViewController (%s)\n", "by name");
+}
+
+static bool clock_main_pending;
+static void clock_fallback_tick(void *context);
+
+/* Runs on SpringBoard's main queue: UIKit and the date view controllers are only ever touched here. */
+static void
+clock_fallback_main(void *context)
+{
+	static unsigned last_ticks, quiet;
+	Class timer_class = objc_getClass("SBUIPreciseClockTimer");
+	id timer = nil;
+	time_t now = time(NULL);
+
+	(void)context;
+	clock_watch_install();
+	unsigned ticks = __atomic_load_n(&clock_dl_ticks, __ATOMIC_RELAXED);
+	if (ticks == last_ticks) {
+		quiet++;
+		if (timer_class != Nil && class_getClassMethod(timer_class, sel_registerName("sharedInstance")) != NULL) {
+			timer = ((id (*)(Class, SEL))objc_msgSend)(timer_class, sel_registerName("sharedInstance"));
+		}
+		if (timer != nil && class_getInstanceMethod(object_getClass(timer), sel_registerName("_handleTimePassed")) != NULL) {
+			((void (*)(id, SEL))objc_msgSend)(timer, sel_registerName("_handleTimePassed"));
+		}
+		for (unsigned i = 0; i < clock_controllers_n; i++) {
+			id controller = (id)clock_controllers[i];
+
+			if (controller != nil && class_getInstanceMethod(object_getClass(controller), sel_registerName("updateTimeNow")) != NULL) {
+				((void (*)(id, SEL))objc_msgSend)(controller, sel_registerName("updateTimeNow"));
+			}
+		}
+		if (quiet == 1 || quiet == 4 || quiet == 20) {
+			say("hakios: clock: display link silent (%u ticks seen), forcing minute updates (time %ld)\n", ticks, (long)now);
+		}
+	} else {
+		quiet = 0;
+	}
+	last_ticks = ticks;
+	if (clock_logs < 16 && (clock_logs == 0 || (now % 5) == 0)) {
+		clock_logs++;
+		say("hakios: clock: time %ld, display link ticks %u, handlers %u, date controllers %u, hooks %s\n", (long)now, ticks,
+		    original_clock_handle_time_passed != NULL ? 1u : 0u, clock_controllers_n, clock_hooks_done ? "installed" : "waiting");
+	}
+	__atomic_store_n(&clock_main_pending, false, __ATOMIC_RELAXED);
+}
+
+/* Driven from a global queue, so a stalled main queue is detected and logged rather than silently stopping
+ * the timer; the work itself is only posted to the main queue, one at a time. */
+static void
+clock_fallback_tick(void *context)
+{
+	(void)context;
+	if (!__atomic_exchange_n(&clock_main_pending, true, __ATOMIC_RELAXED)) {
+		dispatch_async_f(dispatch_get_main_queue(), NULL, clock_fallback_main);
+	}
+	dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 500 * NSEC_PER_MSEC), dispatch_get_global_queue(0, 0), NULL,
+	    clock_fallback_tick);
+}
+
+/* ---- main-queue watchdog: says whether SpringBoard's main queue is running ---------------------------------- */
+
+static unsigned long long main_probes_sent;
+static time_t main_stall_began;
+static unsigned main_stall_logged;
+static void main_queue_probe(void *context);
+
+static void
+main_watchdog_tick(void *context)
+{
+	static unsigned long long last_answered;
+	unsigned long long answered = __atomic_load_n(&main_probes_answered, __ATOMIC_RELAXED);
+	time_t now = time(NULL);
+
+	(void)context;
+	main_probes_sent++;
+	dispatch_async_f(dispatch_get_main_queue(), NULL, main_queue_probe);
+	if (answered == last_answered) {
+		if (main_stall_began == 0) {
+			main_stall_began = now;
+		}
+		if (main_stall_logged == 0 || (unsigned long)(now - main_stall_began) >= main_stall_logged + 30) {
+			unsigned stalled = main_stall_began != 0 ? (unsigned)(now - main_stall_began) : 0;
+			main_stall_logged = stalled + 1;
+			say("hakios: SpringBoard: main queue stalled %u s: probes %llu/%llu, clock ticks %u, handlers %u, date controllers %u\n",
+			    stalled, answered, main_probes_sent, __atomic_load_n(&clock_dl_ticks, __ATOMIC_RELAXED),
+			    original_clock_handle_time_passed != NULL ? 1u : 0u, clock_controllers_n);
+		}
+	} else if (main_stall_began != 0) {
+		say("hakios: SpringBoard: main queue recovered after %u s (%llu probes answered)\n",
+		    (unsigned)(now - main_stall_began), answered);
+		main_stall_began = 0;
+		main_stall_logged = 0;
+	}
+	last_answered = answered;
+	dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), dispatch_get_global_queue(0, 0), NULL,
+	    main_watchdog_tick);
+}
+
+static void
+main_queue_probe(void *context)
+{
+	(void)context;
+	__atomic_add_fetch(&main_probes_answered, 1, __ATOMIC_RELAXED);
+}
+
+static void
+main_watchdog_start(void)
+{
+	dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC), dispatch_get_global_queue(0, 0), NULL,
+	    main_watchdog_tick);
 }
 
 /* ---- remote control ------------------------------------------------------------------------------ */
@@ -802,16 +1340,19 @@ prewarm_orb_view_shaders(id self, SEL selector)
  * notifier runs once per image already loaded and once per image afterwards, and the first time the
  * class is there the replacement goes in.
  */
+static void clock_glass_hooks(void);
+
 static void
 image_added(__unused const struct mach_header *header, __unused intptr_t image_slide)
 {
 	static bool tried;      /* (once: an address that did not match the first time will not match on a later image) */
 
+	clock_glass_hooks();
 	if (tried || objc_getClass("SiriPresentationViewController") == NULL) {
 		return;
 	}
 	tried = true;
-	replace_method("SiriPresentationViewController", "prewarmOrbViewShaders", 0x1f0144c30UL, (IMP)prewarm_orb_view_shaders,
+	replace_method("SiriPresentationViewController", "prewarmOrbViewShaders", SIRI_PREWARM_ORB_IMP, (IMP)prewarm_orb_view_shaders,
 	    (IMP *)&original_prewarm_orb_view_shaders);
 	say("hakios: Siri's orb: the prewarm is %s\n",
 	    original_prewarm_orb_view_shaders ? "watched" : "NOT watched (the address moved)");
@@ -1735,6 +2276,304 @@ home_screen_pages(void)
 }
 
 /*
+ * Reachability: the bottom-edge swipe-down that moves the screen down. Its pan-to-deactivate gesture was a 286 ms
+ * SpringBoard turn here, 251 ms of it blocked in BKSDisplayServicesSetReachabilityBounds -> the window server's
+ * display IPC, and its recognizers sit on the same bottom edge as the home gesture. Without it the phone still has
+ * swipe-up-to-home and the app switcher; the identity's ui-reachability=1 was the only reason SpringBoard built the
+ * controller. Returning NO from its two class test methods makes -initWithWindowScene: return nil before it makes the
+ * window or installs any gesture recognizer. Boot-arg sb_reachability=1: as it was.
+ */
+static BOOL
+reachability_absent(__unused id self, __unused SEL selector)
+{
+	return NO;
+}
+
+static void
+reachability_off(void)
+{
+	bool supported, scene;
+
+	if (boot_arg_is_set("sb_reachability=1")) {
+		say("hakios: SpringBoard: reachability left on (sb_reachability=1)\n");
+		return;
+	}
+	supported = replace_method_by_name('+', "SBReachabilityController", "_reachabilitySupported", (IMP)reachability_absent, NULL);
+	scene = replace_method_by_name('+', "SBReachabilityController", "_reachabilitySupportedOnWindowScene:",
+	    (IMP)reachability_absent, NULL);
+	say("hakios: SpringBoard: reachability %s (+_reachabilitySupported %s, +_reachabilitySupportedOnWindowScene: %s; "
+	    "sb_reachability=1: as it was)\n", supported || scene ? "disabled" : "NOT disabled", supported ? "ok" : "NO",
+	    scene ? "ok" : "NO");
+}
+
+/*
+ * The fluid switcher's style update: _updateStyleWithCompletion: runs a block that updates the wallpaper style, home
+ * screen's content requirement and backdrop type, switcher backdrop, visible item containers, hidden windows pills,
+ * the plus and reopen buttons and the system aperture shadow, and then animates the changes. In the 1.5 s turn of
+ * bottom-edge swipes, 106 of 345 main-thread samples were in this path. The wrappers below time each step (with
+ * sb_style_log=1, or touch_lat=0 to keep the console quiet) and each can be left out with its own boot-arg while
+ * the visual cost is checked:
+ *   sb_style_skip_wallpaper=1   _updateWallpaperStyle
+ *   sb_style_skip_visible=1     _applyStyleToVisibleItemContainersWithCompletion:
+ *   sb_style_skip_pills=1       _applyStyleToHiddenWindowsPillsWithCompletion:
+ *   sb_style_skip_backdrop=1    _updateHomeScreenContentRequirement, _updateHomeScreenBackdropType, _updateSwitcherBackdropType
+ *   sb_style_skip_buttons=1     _updatePlusButtonStyleWithMode:completion:, _updateReopenClosedWindowsButtonWithMode:completion:
+ *   sb_style_skip_shadow=1      _updateSystemApertureShadowAssertion
+ * All are off by default. The methods' return values are ignored at their only call site in the style block, so a
+ * void wrapper keeps the ABI it needs.
+ */
+static bool style_log, style_skip_wallpaper, style_skip_visible, style_skip_pills, style_skip_backdrop, style_skip_buttons, style_skip_shadow;
+static void (*original_update_style_with_completion)(id, SEL, id);
+static void (*original_update_wallpaper_style)(id, SEL);
+static void (*original_update_home_screen_content_requirement)(id, SEL);
+static void (*original_update_home_screen_backdrop_type)(id, SEL);
+static void (*original_update_switcher_backdrop_type)(id, SEL);
+static void (*original_apply_style_to_visible)(id, SEL, id);
+static void (*original_apply_style_to_hidden_pills)(id, SEL, id);
+static void (*original_update_plus_button_style)(id, SEL, long, id);
+static void (*original_update_reopen_button_style)(id, SEL, long, id);
+static void (*original_update_system_aperture_shadow)(id, SEL);
+
+enum {
+	ST_UPDATE_STYLE,
+	ST_WALLPAPER,
+	ST_HS_CONTENT,
+	ST_HS_BACKDROP,
+	ST_SW_BACKDROP,
+	ST_VISIBLE,
+	ST_PILLS,
+	ST_PLUS,
+	ST_REOPEN,
+	ST_SHADOW,
+	ST_COUNT
+};
+static struct {
+	unsigned calls;
+	uint64_t us;
+} style_stats[ST_COUNT];
+static unsigned style_turn_depth, style_turns;
+
+static uint64_t
+style_now_us(void)
+{
+	if (timebase.denom == 0) {
+		mach_timebase_info(&timebase);
+	}
+	return now_us();
+}
+
+static uint64_t
+style_begin(void)
+{
+	return style_log ? style_now_us() : 0;
+}
+
+/* Record one wrapped method; a sub-step inside a full style update is summarised at its end, and
+ * one called on its own is said on its first five calls or whenever it takes half a millisecond. */
+static void
+style_end(unsigned step, uint64_t began)
+{
+	uint64_t elapsed;
+
+	if (!style_log || began == 0) {
+		return;
+	}
+	elapsed = style_now_us() - began;
+	style_stats[step].calls++;
+	style_stats[step].us += elapsed;
+	if (style_turn_depth == 0 && (style_stats[step].calls <= 5 || elapsed >= 500)) {
+		static const char *const names[ST_COUNT] = {
+			"_updateStyleWithCompletion:", "_updateWallpaperStyle", "_updateHomeScreenContentRequirement",
+			"_updateHomeScreenBackdropType", "_updateSwitcherBackdropType",
+			"_applyStyleToVisibleItemContainersWithCompletion:", "_applyStyleToHiddenWindowsPillsWithCompletion:",
+			"_updatePlusButtonStyleWithMode:completion:", "_updateReopenClosedWindowsButtonWithMode:completion:",
+			"_updateSystemApertureShadowAssertion"
+		};
+		say("hakios: style: %s %llu us (call %u)\n", names[step], (unsigned long long)elapsed, style_stats[step].calls);
+	}
+}
+
+static void
+style_summary(uint64_t elapsed)
+{
+	say("hakios: style: turn %u: _updateStyleWithCompletion: %llu us; wallpaper %u/%llu; vis %u/%llu; pills %u/%llu; "
+	    "hscontent %u/%llu; hsbackdrop %u/%llu; swbackdrop %u/%llu; plus %u/%llu; reopen %u/%llu; shadow %u/%llu us\n",
+	    ++style_turns, (unsigned long long)elapsed,
+	    style_stats[ST_WALLPAPER].calls, (unsigned long long)style_stats[ST_WALLPAPER].us,
+	    style_stats[ST_VISIBLE].calls, (unsigned long long)style_stats[ST_VISIBLE].us,
+	    style_stats[ST_PILLS].calls, (unsigned long long)style_stats[ST_PILLS].us,
+	    style_stats[ST_HS_CONTENT].calls, (unsigned long long)style_stats[ST_HS_CONTENT].us,
+	    style_stats[ST_HS_BACKDROP].calls, (unsigned long long)style_stats[ST_HS_BACKDROP].us,
+	    style_stats[ST_SW_BACKDROP].calls, (unsigned long long)style_stats[ST_SW_BACKDROP].us,
+	    style_stats[ST_PLUS].calls, (unsigned long long)style_stats[ST_PLUS].us,
+	    style_stats[ST_REOPEN].calls, (unsigned long long)style_stats[ST_REOPEN].us,
+	    style_stats[ST_SHADOW].calls, (unsigned long long)style_stats[ST_SHADOW].us);
+}
+
+static void
+update_style_with_completion(id self, SEL selector, id completion)
+{
+	uint64_t began;
+
+	if (style_log && style_turn_depth++ == 0) {
+		memset(style_stats, 0, sizeof(style_stats));
+	}
+	began = style_begin();
+	original_update_style_with_completion(self, selector, completion);
+	style_end(ST_UPDATE_STYLE, began);
+	if (style_log && --style_turn_depth == 0) {
+		style_summary(style_stats[ST_UPDATE_STYLE].us);
+	}
+}
+
+static void
+update_wallpaper_style(id self, SEL selector)
+{
+	uint64_t began = style_begin();
+
+	if (!style_skip_wallpaper) {
+		original_update_wallpaper_style(self, selector);
+	}
+	style_end(ST_WALLPAPER, began);
+}
+
+static void
+update_home_screen_content_requirement(id self, SEL selector)
+{
+	uint64_t began = style_begin();
+
+	if (!style_skip_backdrop) {
+		original_update_home_screen_content_requirement(self, selector);
+	}
+	style_end(ST_HS_CONTENT, began);
+}
+
+static void
+update_home_screen_backdrop_type(id self, SEL selector)
+{
+	uint64_t began = style_begin();
+
+	if (!style_skip_backdrop) {
+		original_update_home_screen_backdrop_type(self, selector);
+	}
+	style_end(ST_HS_BACKDROP, began);
+}
+
+static void
+update_switcher_backdrop_type(id self, SEL selector)
+{
+	uint64_t began = style_begin();
+
+	if (!style_skip_backdrop) {
+		original_update_switcher_backdrop_type(self, selector);
+	}
+	style_end(ST_SW_BACKDROP, began);
+}
+
+static void
+apply_style_to_visible(id self, SEL selector, id completion)
+{
+	uint64_t began = style_begin();
+
+	if (!style_skip_visible) {
+		original_apply_style_to_visible(self, selector, completion);
+	}
+	style_end(ST_VISIBLE, began);
+}
+
+static void
+apply_style_to_hidden_pills(id self, SEL selector, id completion)
+{
+	uint64_t began = style_begin();
+
+	if (!style_skip_pills) {
+		original_apply_style_to_hidden_pills(self, selector, completion);
+	}
+	style_end(ST_PILLS, began);
+}
+
+static void
+update_plus_button_style(id self, SEL selector, long mode, id completion)
+{
+	uint64_t began = style_begin();
+
+	if (!style_skip_buttons) {
+		original_update_plus_button_style(self, selector, mode, completion);
+	}
+	style_end(ST_PLUS, began);
+}
+
+static void
+update_reopen_button_style(id self, SEL selector, long mode, id completion)
+{
+	uint64_t began = style_begin();
+
+	if (!style_skip_buttons) {
+		original_update_reopen_button_style(self, selector, mode, completion);
+	}
+	style_end(ST_REOPEN, began);
+}
+
+static void
+update_system_aperture_shadow(id self, SEL selector)
+{
+	uint64_t began = style_begin();
+
+	if (!style_skip_shadow) {
+		original_update_system_aperture_shadow(self, selector);
+	}
+	style_end(ST_SHADOW, began);
+}
+
+static bool
+style_hook(const char *selector, IMP replacement, IMP *original_out)
+{
+	return replace_method_by_name('-', "SBFluidSwitcherViewController", selector, replacement, original_out);
+}
+
+static void
+fluid_switcher_style_hooks(void)
+{
+	char arguments[1024] = "";
+	size_t size = sizeof(arguments) - 1;
+	unsigned installed = 0;
+
+	if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) != 0) {
+		arguments[0] = 0;
+	}
+	style_log = boot_arg(arguments, "sb_style_log=1");
+	style_skip_wallpaper = boot_arg(arguments, "sb_style_skip_wallpaper=1");
+	style_skip_visible = boot_arg(arguments, "sb_style_skip_visible=1");
+	style_skip_pills = boot_arg(arguments, "sb_style_skip_pills=1");
+	style_skip_backdrop = boot_arg(arguments, "sb_style_skip_backdrop=1");
+	style_skip_buttons = boot_arg(arguments, "sb_style_skip_buttons=1");
+	style_skip_shadow = boot_arg(arguments, "sb_style_skip_shadow=1");
+	installed += style_hook("_updateStyleWithCompletion:", (IMP)update_style_with_completion,
+	    (IMP *)&original_update_style_with_completion);
+	installed += style_hook("_updateWallpaperStyle", (IMP)update_wallpaper_style, (IMP *)&original_update_wallpaper_style);
+	installed += style_hook("_updateHomeScreenContentRequirement", (IMP)update_home_screen_content_requirement,
+	    (IMP *)&original_update_home_screen_content_requirement);
+	installed += style_hook("_updateHomeScreenBackdropType", (IMP)update_home_screen_backdrop_type,
+	    (IMP *)&original_update_home_screen_backdrop_type);
+	installed += style_hook("_updateSwitcherBackdropType", (IMP)update_switcher_backdrop_type,
+	    (IMP *)&original_update_switcher_backdrop_type);
+	installed += style_hook("_applyStyleToVisibleItemContainersWithCompletion:", (IMP)apply_style_to_visible,
+	    (IMP *)&original_apply_style_to_visible);
+	installed += style_hook("_applyStyleToHiddenWindowsPillsWithCompletion:", (IMP)apply_style_to_hidden_pills,
+	    (IMP *)&original_apply_style_to_hidden_pills);
+	installed += style_hook("_updatePlusButtonStyleWithMode:completion:", (IMP)update_plus_button_style,
+	    (IMP *)&original_update_plus_button_style);
+	installed += style_hook("_updateReopenClosedWindowsButtonWithMode:completion:", (IMP)update_reopen_button_style,
+	    (IMP *)&original_update_reopen_button_style);
+	installed += style_hook("_updateSystemApertureShadowAssertion", (IMP)update_system_aperture_shadow,
+	    (IMP *)&original_update_system_aperture_shadow);
+	say("hakios: SpringBoard: fluid switcher style hooks %u of 10, timing %s%s%s%s%s%s%s\n", installed,
+	    style_log ? "on" : "off", style_skip_wallpaper ? " skip-wallpaper" : "", style_skip_visible ? " skip-visible" : "",
+	    style_skip_pills ? " skip-pills" : "", style_skip_backdrop ? " skip-backdrop" : "",
+	    style_skip_buttons ? " skip-buttons" : "", style_skip_shadow ? " skip-shadow" : "");
+}
+
+/*
  * The card's clip held through the close gesture's end. When the finger lets go of an app being closed, SpringBoard
  * lays the switcher out for the end of the close -- the card's clipping view (_SBFActualClippingView) goes to its final
  * bounds, 414x414 of the 896 points the card is tall -- and commits that (-[SBFluidSwitcherGestureWorkspaceTransaction
@@ -1930,6 +2769,8 @@ hakios_springboard_init(void)
 	/* (the rates SpringBoard's display links and animations ask the window server for: dl_max, anim_max) */
 	display_link_rates();
 	focus_updates_off();
+	reachability_off();
+	fluid_switcher_style_hooks();
 	home_screen_pages();
 	/*
 	 * Everything the Metal driver says, it says with printf, and SpringBoard's standard output
@@ -1971,11 +2812,12 @@ hakios_springboard_init(void)
 	snapshot_format = replace_method_of_kind('+', "XBApplicationSnapshotManifestImpl", "_outputFormatForSnapshot:",
 	    0x1f1c91480UL, (IMP)snapshot_output_format, NULL);
 	plain_vibrancy();
+	clock_glass_hooks();
 	replace_method("SBLockHardwareButton", "longPress:", 0x1c4f6ab44UL, (IMP)lock_long_press,
 	    (IMP *)&original_lock_long_press);
 	poster_switcher = replace_method("SBMainDisplayPolicyAggregator", "_allowsCapabilityPosterSwitcherWithExplanation:",
 	    0x1c507e0fcUL, (IMP)poster_switcher_allowed, (IMP *)&original_poster_switcher_allowed);
-	replace_method("SBAppSwitcherPageView", "_createOrDestroyWallpaperOverlayView", 0x1c4af7860UL,
+	replace_method("SBAppSwitcherPageView", "_createOrDestroyWallpaperOverlayView", SB_SWITCHER_WALLPAPER_OVERLAY_IMP,
 	    (IMP)switcher_wallpaper_overlay, (IMP *)&original_switcher_wallpaper_overlay);
 	/*
 	 * Battery hooks on UIDevice: these are the methods every app and SpringBoard itself calls, so
@@ -1994,7 +2836,7 @@ hakios_springboard_init(void)
 	    (IMP *)&original_battery_view_charge_percent);
 	replace_method("_UIBatteryView", "setChargePercent:", UIBatteryViewSetChargePercentIMP, (IMP)battery_view_set_charge_percent,
 	    (IMP *)&original_battery_view_set_charge_percent);
-	replace_method("CSBatteryChargingRingView", "batteryChargingLevel", 0x1c48c2cf4UL, (IMP)ring_charging_level,
+	replace_method("CSBatteryChargingRingView", "batteryChargingLevel", CS_BATTERY_RING_LEVEL_IMP, (IMP)ring_charging_level,
 	    (IMP *)&original_ring_charging_level);
 	battery_lvl = (IMP)original_battery_level;
 	battery_st  = (IMP)original_battery_state;
@@ -2047,10 +2889,31 @@ hakios_springboard_init(void)
 			}
 		}
 		say("hakios: battery: SOC=%d%% battery=%d charger=%d charging=%d\n",
-	    sysctl_int("kern.redwood.battery_soc"), sysctl_int("kern.redwood.battery_present"),
-	    sysctl_int("kern.redwood.battery_charger_present"), sysctl_int("kern.redwood.battery_charging"));
-		battery_post_notifications();
+	    sysctl_int("kern.hakios.battery_soc"), sysctl_int("kern.hakios.battery_present"),
+	    sysctl_int("kern.hakios.battery_charger_present"), sysctl_int("kern.hakios.battery_charging"));
 	});
+	battery_notify_start();
+	clock_watch_install();
+	clock_fallback_tick(NULL);
+	main_watchdog_start();
+	{
+		char arguments[1024] = "";
+		size_t size = sizeof(arguments) - 1;
+
+		if (!(sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) == 0 && boot_arg(arguments, "sb_wallpaper=0"))) {
+			int wallpaper_token;
+
+			notify_register_dispatch("com.hakios.wallpaper.started", &wallpaper_token,
+			    dispatch_get_global_queue(0, 0), ^(__unused int t) {
+				if (!__atomic_exchange_n(&sb_poster_started, true, __ATOMIC_RELAXED)) {
+					say("hakios: SpringBoard: CollectionsPoster started\n");
+				}
+			});
+			dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), dispatch_get_global_queue(0, 0), NULL,
+			    sb_wallpaper_tick);
+			say("hakios: SpringBoard: wallpaper: PosterBoard prewarm from 10 s, default wallpaper retries after the UI starts\n");
+		}
+	}
 	notify_register_dispatch("com.hakios.unlock", &token, dispatch_get_main_queue(), ^(__unused int t) {
 		unlock();
 	});

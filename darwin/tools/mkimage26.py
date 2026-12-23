@@ -82,6 +82,11 @@ MIN_FILES = ['usr/lib/dyld', 'sbin/launchd', 'bin/ps', 'bin/df', 'usr/bin/uname'
 # draws it: SpringBoard shows it with boot-arg setup=1 on a new data volume (userland/src/inject26.c).
 PRUNED_APPS = ('Bridge', 'SOSBuddy', 'Diagnostics', 'DiagnosticsService', 'SequoiaTranslator',
                'ContinuityCaptureShieldUI')
+# --prune without --metal: the large applications nothing at boot needs (Documentation/ram-budget.md,
+# scenario B/D), left out to keep the image within fastboot's 4 GiB - 1 download and the phone's 6 GB RAM.
+# --metal keeps them: that image goes to the flash, which has room for them.
+PRUNED_HEAVY_APPS = ('Podcasts', 'Freeform', 'Books', 'Journal', 'Fitness', 'Home', 'FindMy',
+                     'Maps', 'Music', 'Setup', 'Health')
 # What cannot work on this phone and is big (Darwin 27's image is 4.59 GB with the rules above, over the
 # 4 GiB - 1 that fastboot can send in one download): the RAW camera's neural networks, Metal portrait
 # filters, the A13 camera ISP's firmware, DriverKit
@@ -91,7 +96,10 @@ PRUNED_APPS = ('Bridge', 'SOSBuddy', 'Diagnostics', 'DiagnosticsService', 'Sequo
 PRUNED_PATHS = ('System/Library/CoreServices/RawCamera.bundle/RawSFD/',
                 'System/Library/CoreServices/RawCameraSupport.bundle/PlugIns.assets',
                 'System/Library/Isp/', 'System/Library/DriverExtensions/',
-                'System/Library/Messages/iMessageBalloons/ASMessagesProvider.bundle/')
+                'System/Library/Messages/iMessageBalloons/ASMessagesProvider.bundle/',
+                # Health's feed-item UI assets (the Health app itself is in PRUNED_HEAVY_APPS): 20 MB stored,
+                # room for the MPS/RenderBox shader libraries SpringBoard needs with Metal
+                'System/Library/Health/FeedItemPlugins/')
 PRUNED_METALLIB_DIRS = ('System/Library/CoreImage/PortraitFilters.cifilter/',)
 PRUNED_FRAMEWORK_RESOURCES = ('System/Library/PrivateFrameworks/iWorkImport.framework/',
                               'System/Library/PrivateFrameworks/IntelligenceFlowPlannerSupport.framework/',
@@ -103,6 +111,10 @@ EMOJI = 'System/Library/Fonts/CoreAddition/AppleColorEmoji-160px.ttc'
 # QuartzCore's shader resource stays beside its bundle, even with hardware graphics disabled.
 KEPT_FILES = ('System/Library/PrivateFrameworks/AppIntentSchemas.framework/AppIntentSchemas.sqlite',
               'System/Library/Frameworks/QuartzCore.framework/default.metallib')
+# ... and what is a whole bundle rather than one file. safetyalertsd makes its settings from the strings of
+# UserNotifications/Bundles/com.apple.safetyalerts.gen.bundle, and without the bundle a nil went into a dictionary
+# and it aborted at every start.
+KEPT_TREES = ('System/Library/UserNotifications/Bundles/com.apple.safetyalerts.gen.bundle/',)
 LOCTABLE_KEEP = ('en', 'Base', 'English', 'en_US', 'en_GB')
 # METAL=1: what the Metal driver (components/metal/src/metal_driver.m) needs that the rules above leave out. SpringBoard
 # makes an MPSImageGaussianBlur (Siri's orb) as soon as Metal has a device, and MetalPerformanceShaders asserts
@@ -160,7 +172,9 @@ def flash_resource(sel, rel):
 def pruned(rel):
     if rel.startswith('Applications/'):
         app = rel.split('/')[1]
-        return app.endswith('PosterApp.app') or app[:-len('.app')] in PRUNED_APPS
+        if app.endswith('PosterApp.app') or app[:-len('.app')] in PRUNED_APPS:
+            return True
+        return not METAL and app[:-len('.app')] in PRUNED_HEAVY_APPS
     if rel.startswith(PRUNED_PATHS):
         return True
     if rel.startswith(PRUNED_METALLIB_DIRS) and rel.endswith('.metallib'):
@@ -244,6 +258,9 @@ def selection(minimal):
     # A launchd job is not usable without its executable. Framework-hosted daemons and large
     # /usr programs otherwise fall through the 16.5 resource-size limits and leave clients waiting.
     kept_files = set(KEPT_FILES)
+    # SpringBoard's MPSImageGaussianBlur and RenderBox draw with Metal and abort without these five libraries
+    # (13.98 MB stored); the rest of --metal's 0.3 GB is left out of the RAM-disk --prune image.
+    kept_files.update(METAL_FILES)
     if os.environ.get('METAL'):
         kept_files.update(METAL_FILES)
     jobs = os.environ.get('LAUNCHDAEMONS')
@@ -267,7 +284,7 @@ def selection(minimal):
                 rel = 'Applications/' + rel[len(sel.STAGED_APPS):]
             elif rel.startswith('private/var/'):
                 continue
-            if sel.wanted_file(rel, os.path.getsize(full)) or rel in kept_files or \
+            if sel.wanted_file(rel, os.path.getsize(full)) or rel in kept_files or rel.startswith(KEPT_TREES) or \
                     (METAL and rel.endswith('.metallib') and not rel.startswith(METAL_LEFT_OUT)) or \
                     (METAL and flash_resource(sel, rel)):
                 chosen.append((rel, full))
@@ -676,6 +693,23 @@ def main():
             print(f'mkimage26: SAPD_DIR={sapd_dir} has no sapd-ios/sap-cache; sapd left out', file=sys.stderr)
     print(f'mkimage26: {len(chosen)} files ({stripped} arm64e Mach-Os rewritten by pacstrip), {lprojs} empty English '
           f'.lproj directories, cache from {CACHE}')
+    # EXTRA_APPS=DIR: application bundles of ours for /Applications (already signed as an iOS system app's are)
+    extra_apps = os.environ.get('EXTRA_APPS')
+    if extra_apps and os.path.isdir(extra_apps):
+        copied = 0
+        for name in sorted(os.listdir(extra_apps)):
+            if not name.endswith('.app'):
+                continue
+            src = os.path.join(extra_apps, name)
+            if not os.path.isdir(src):
+                continue
+            dst = os.path.join(WORK, 'Applications', name)
+            if os.path.exists(dst):
+                shutil.rmtree(dst)
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            shutil.copytree(src, dst, symlinks=True)
+            copied += 1
+        print(f'mkimage26: {copied} extra application(s) in /Applications (from {extra_apps})')
     subprocess.run([sys.executable, APFS, '-z', '-o', out[0], 'System=' + WORK], check=True)
     if os.path.getsize(out[0]) > 0xffffffff:
         if not METAL:

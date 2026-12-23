@@ -381,9 +381,13 @@ if [ -d $DARWIN_FW/rootfs/usr/lib ]; then
 				AIR=1 ../../components/metal/tools/mk-mesa.sh
 			}
 			./mkeagl.py src/eagl_slots.txt $M/gl.xml $M/exported-gl.txt src/eagl.c > obj/eagl_gen.h
-			$DYN -dynamiclib -install_name /hakios/lib/libhakios-gl.dylib -Iobj -framework CoreFoundation \
+			./mkglhook.py src/eagl_slots.txt $M/gl.xml $M/exported-gl.txt obj
+			$DYN -dynamiclib -install_name /hakios/lib/libhakios-gl.dylib -Iobj -framework CoreFoundation -framework CoreGraphics \
 				-framework IOKit -framework IOSurface -lobjc $M/libOSMesa.8.dylib -o obj/libhakios-gl.dylib \
 				src/eagl.c src/gl_osmesa.c
+			# direct gl* calls of applications (OpenGLES.framework interposed onto the Mesa context)
+			$DYN -dynamiclib -install_name /hakios/lib/libhakios-gl-hook.dylib -Iobj -framework OpenGLES \
+				obj/libhakios-gl.dylib -o obj/libhakios-gl-hook.dylib src/gl_hook.c
 			$DYN -framework CoreFoundation -framework IOKit $M/libOSMesa.8.dylib -o obj/gl_test src/gl_test.c
 			# ... and what this GPU makes of an unsigned integer turned into a float (src/u2f_test.c)
 			$DYN $M/libOSMesa.8.dylib -o obj/u2f_test src/u2f_test.c

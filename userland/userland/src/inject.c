@@ -645,6 +645,108 @@ window_server_keeps_opengl_es(Method method)
 }
 
 /*
+ * The boot UI's Apple logo: backboardd's BKBootUIPresenter shows a render overlay
+ * (BKDisplayBootUIRenderOverlay / BKDisplayRenderOverlayAppleLogo) over the window server's frames until it is
+ * told not to. On a stock phone SpringBoard dismisses it; here it stayed up on the panel and hid every frame.
+ * BKSDefaults' local defaults (a BKSLocalDefaults, its properties resolved by BSAbstractDefaultDomain) carry the
+ * setting the NoReboot work uses: setHideAppleLogoOnLaunch:1 makes backboardd skip the overlay from the start.
+ *
+ * The setting has to be there before _queue_addOverlayForReason: asks for it. A constructor cannot ask for the
+ * defaults directly (Foundation is not initialised while dyld runs the inserted library's constructors: it
+ * recursed and crashed), so the two methods that add/update the overlay are replaced and set it before calling
+ * the original. A short delayed thread is a second try for any other path into the presenter.
+ */
+static int hide_apple_logo_done;
+
+static void
+apply_hide_apple_logo(void)
+{
+	Class cls;
+	id defaults;
+	BOOL before, after;
+
+	if (hide_apple_logo_done) {
+		return;
+	}
+	cls = objc_getClass("BKSDefaults");
+	if (cls == Nil) {
+		say("hakios: BKSDefaults: no class, boot logo left alone\n");
+		return;
+	}
+	defaults = ((id (*)(Class, SEL))objc_msgSend)(cls, sel_registerName("localDefaults"));
+	if (defaults == nil) {
+		say("hakios: BKSDefaults: no localDefaults, boot logo left alone\n");
+		return;
+	}
+	before = ((BOOL (*)(id, SEL))objc_msgSend)(defaults, sel_registerName("hideAppleLogoOnLaunch"));
+	((void (*)(id, SEL, BOOL))objc_msgSend)(defaults, sel_registerName("setHideAppleLogoOnLaunch:"), YES);
+	after = ((BOOL (*)(id, SEL))objc_msgSend)(defaults, sel_registerName("hideAppleLogoOnLaunch"));
+	hide_apple_logo_done = after != NO;
+	say("hakios: BKSDefaults: hideAppleLogoOnLaunch on %s was %d, now %d\n", object_getClassName(defaults), before, after);
+}
+
+static void (*orig_bootui_add_overlay)(id, SEL, id);
+
+static void
+bootui_add_overlay(id self, SEL sel, id reason)
+{
+	static int told;
+
+	apply_hide_apple_logo();
+	if (!told) {
+		told = 1;
+		say("hakios: BKBootUIPresenter _queue_addOverlayForReason: called\n");
+	}
+	orig_bootui_add_overlay(self, sel, reason);
+}
+
+static void (*orig_bootui_update_overlay)(id, SEL, id);
+
+static void
+bootui_update_overlay(id self, SEL sel, id reason)
+{
+	static int told;
+
+	apply_hide_apple_logo();
+	if (!told) {
+		told = 1;
+		say("hakios: BKBootUIPresenter _queue_updateOverlayForReason: called\n");
+	}
+	orig_bootui_update_overlay(self, sel, reason);
+}
+
+static void *
+hide_apple_logo_thread(void *unused __attribute__((unused)))
+{
+	usleep(200000);         /* let dyld finish the process's initialisers (Foundation is not ready in a constructor) */
+	apply_hide_apple_logo();
+	return NULL;
+}
+
+static void
+hide_apple_logo_overlay(void)
+{
+	Class cls = objc_getClass("BKBootUIPresenter");
+	Method add = cls != NULL ? class_getInstanceMethod(cls, sel_registerName("_queue_addOverlayForReason:")) : NULL;
+	Method update = cls != NULL ? class_getInstanceMethod(cls, sel_registerName("_queue_updateOverlayForReason:")) : NULL;
+	pthread_t thread;
+
+	if (add != NULL) {
+		orig_bootui_add_overlay = (void (*)(id, SEL, id))method_getImplementation(add);
+		method_setImplementation(add, (IMP)bootui_add_overlay);
+	}
+	if (update != NULL) {
+		orig_bootui_update_overlay = (void (*)(id, SEL, id))method_getImplementation(update);
+		method_setImplementation(update, (IMP)bootui_update_overlay);
+	}
+	if (pthread_create(&thread, NULL, hide_apple_logo_thread, NULL) == 0) {
+		pthread_detach(thread);
+	}
+	say("hakios: BKSDefaults: hideAppleLogoOnLaunch hooks %s (add %d, update %d)\n",
+	    add != NULL || update != NULL ? "installed" : "not found", add != NULL, update != NULL);
+}
+
+/*
  * libEDR's server, which tells CoreAnimation how far over SDR white the display can go (its headroom) and when that
  * changes. On an iPhone CoreBrightness starts it inside the window server (DisplayCreateWithCapabilitiesAndID:
  * CBEDRServerStartServer, CBEDRServerAddMainDisplay) once it has a display of its own; here it has none, so nothing
@@ -3133,6 +3235,45 @@ warmup_off_the_main_thread(uintptr_t cache, size_t cache_length)
 	vm_protect(mach_task_self(), page, vm_page_size, FALSE, VM_PROT_READ);
 }
 
+/*
+ * CoreAnimation's software renderer aborts backboardd when a surface handed to CA::OGL::Context::push_surface is
+ * not in the context's list of tracked surfaces ("found != slist->end ()", ogl-context.cpp:1309). That assertion
+ * is a debug check: the function still logs "surface %p not found" and would push the surface on the current
+ * surface stack. On this port it was hit once after startup, and backboardd's death made RunningBoard kill
+ * SpringBoard and every widget and respring. Skip only that assertion (the null and re-entrancy ones stay).
+ */
+#define CA27_PUSH_SURFACE_NOT_FOUND_CBZ 0x18434f8f8UL  /* cbz x8, 0x18434fa48 (assert) */
+#define CA27_PUSH_SURFACE_CBZ_WORD      0xb4000a88U
+#define ARM64_NOP                       0xd503201fU
+
+static void
+push_surface_assert_off(uintptr_t cache, size_t cache_length)
+{
+	uintptr_t at = CA27_PUSH_SURFACE_NOT_FOUND_CBZ + slide;
+	vm_address_t page;
+	uint32_t *instruction = (uint32_t *)at;
+
+	if (at < cache || at + sizeof(uint32_t) > cache + cache_length) {
+		say("hakios: CoreAnimation's push_surface: not in this cache; left alone\n");
+		return;
+	}
+	if (*instruction != CA27_PUSH_SURFACE_CBZ_WORD) {
+		say("hakios: CoreAnimation's push_surface: found %#x, expected %#x; left alone\n", *instruction,
+		    CA27_PUSH_SURFACE_CBZ_WORD);
+		return;
+	}
+	page = at & ~(vm_address_t)(vm_page_size - 1);
+	if (vm_protect(mach_task_self(), page, vm_page_size, FALSE,
+	    VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY) != KERN_SUCCESS) {
+		say("hakios: CoreAnimation's push_surface: cannot make the code writable; left alone\n");
+		return;
+	}
+	*instruction = ARM64_NOP;
+	sys_icache_invalidate((void *)at, sizeof(uint32_t));
+	vm_protect(mach_task_self(), page, vm_page_size, FALSE, VM_PROT_READ | VM_PROT_EXECUTE);
+	say("hakios: CoreAnimation's push_surface: an untracked surface no longer aborts the window server\n");
+}
+
 __attribute__((constructor))
 static void
 hakios_init(void)
@@ -3186,6 +3327,7 @@ hakios_init(void)
 		size_t size = sizeof(arguments) - 1;
 
 		coremotion_orientation_fix(slide, say);
+		hide_apple_logo_overlay();
 
 		/*
 		 * Boot-arg ca_vbl=1: CoreAnimation's frame clock from the display driver's refresh
@@ -3202,6 +3344,7 @@ hakios_init(void)
 		wait_stack_start(arguments);
 		edr_server_start();
 		warmup_off_the_main_thread((uintptr_t)cache, length);
+		push_surface_assert_off((uintptr_t)cache, length);
 		/*
 		 * No layer detached to the display: the window server hands an app's full-screen Metal layer (Maps' map) to the
 		 * display as a plane of its own under its frame, and this display has no planes -- MiniIOMobileFramebuffer puts

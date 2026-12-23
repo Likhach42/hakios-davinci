@@ -28,6 +28,7 @@ import hashlib
 import os
 import stat
 import struct
+import tempfile
 import unicodedata
 import zlib
 
@@ -329,10 +330,11 @@ class Volume:
             node.size = os.path.getsize(node.source)
         forks = iter(())
         if self.compress:
-            # compressed by as many processes as there are processors, taken in the files' order
-            pool = concurrent.futures.ProcessPoolExecutor()
+            # compressed in threads (zlib releases the GIL), taken in the files' order; capped workers and a
+            # bounded queue keep the compressed results of huge dyld-cache files from piling up in memory
+            pool = concurrent.futures.ThreadPoolExecutor(max_workers=3)
             forks = pool.map(compressed_fork, [n.source for n in files if n.size > 0 and not self.is_plain(n)],
-                             chunksize=16)
+                             chunksize=1, buffersize=6)
         for node in files:
             if node.size == 0:
                 continue
@@ -482,14 +484,91 @@ class Volume:
 
 def compressed_fork(path):
     """How a file is best kept: ('inline', its zlib stream) when that fits the decmpfs attribute,
-    ('rsrc', its resource fork) when that takes fewer blocks, else (None, None)."""
-    content = open(path, 'rb').read()
-    if len(content) <= PIECE:
+    ('rsrc', its resource fork) when that takes fewer blocks, else (None, None).
+
+    Pieces are read and compressed one at a time (never the whole file in memory); a piece table and,
+    past a few MB, a temporary file hold the fork until the end.  Returns a bytearray for a resource
+    fork, which the caller can write without another copy."""
+    size = os.path.getsize(path)
+    count = div_up(size, PIECE)
+    table_len = 4 + 8 * count
+    raw_blocks = div_up(size, BS)
+    fixed = 0x100 + 4 + table_len + 50     # resource fork bytes besides the compressed pieces
+    inline = False
+    content = None
+    z = None
+    if size <= PIECE:
+        content = open(path, 'rb').read()
         z = zlib.compress(content, 9)
         if 16 + len(z) <= XATTR_MAX_EMBEDDED:
             return 'inline', z
-    rsrc = zlib_rsrc(content)
-    return ('rsrc', rsrc) if div_up(len(rsrc), BS) < div_up(len(content), BS) else (None, None)
+    big = size > (16 << 20)
+    store = tempfile.TemporaryFile() if big else None
+    pieces = [] if not big else None
+    table = []
+    off = table_len
+    total = 0
+    try:
+        if size <= PIECE:
+            p = z if len(z) < len(content) else b'\xff' + content
+            table.append((off, len(p)))
+            total = len(p)
+            if div_up(fixed + total, BS) >= raw_blocks:
+                return None, None
+            pieces.append(p)
+        else:
+            with open(path, 'rb') as f:
+                while True:
+                    chunk = f.read(PIECE)
+                    if not chunk:
+                        break
+                    p = zlib.compress(chunk, 9)
+                    p = p if len(p) < len(chunk) else b'\xff' + chunk
+                    table.append((off, len(p)))
+                    off += len(p)
+                    total += len(p)
+                    if div_up(fixed + total, BS) >= raw_blocks:
+                        return None, None
+                    if big:
+                        store.write(p)
+                    else:
+                        pieces.append(p)
+        if div_up(fixed + total, BS) >= raw_blocks:
+            return None, None
+        body_len = table_len + total
+        data_len = 4 + body_len
+        out = bytearray(fixed + total)
+        rmap_off = 0x100 + data_len
+        struct.pack_into('>IIII', out, 0, 0x100, rmap_off, data_len, 50)
+        struct.pack_into('>I', out, 0x100, body_len)
+        struct.pack_into('<I', out, 0x104, count)
+        at = 0x108
+        for o, n in table:
+            struct.pack_into('<II', out, at, o, n)
+            at += 8
+        if big:
+            store.seek(0)
+            got = 0
+            while got < total:
+                chunk = store.read(min(1 << 20, total - got))
+                if not chunk:
+                    break
+                out[at + got:at + got + len(chunk)] = chunk
+                got += len(chunk)
+        else:
+            out[at:at + total] = b''.join(pieces)
+        rmap = bytearray(50)
+        struct.pack_into('>IIII', rmap, 0, 0x100, rmap_off, data_len, 50)
+        struct.pack_into('>HH', rmap, 24, 28, 50)
+        struct.pack_into('>H', rmap, 28, 0)
+        rmap[30:34] = b'cmpf'
+        struct.pack_into('>HH', rmap, 34, 0, 10)
+        struct.pack_into('>hHI', rmap, 38, 1, 0xffff, 0)
+        out[rmap_off:rmap_off + 50] = rmap
+        return 'rsrc', out
+    finally:
+        if store is not None:
+            store.close()
 
 
 def zlib_rsrc(content):

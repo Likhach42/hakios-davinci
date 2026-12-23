@@ -47,7 +47,11 @@ LD="-Wl,-e,_start -Wl,-pagezero_size,0x100000000"
 $CC -I"$RN/../lib/libmini" -c "$RN/../lib/libmini/mini.c" -o "$OBJ/mini.o"
 $CC -c "$RN/../lib/libmini/start.S" -o "$OBJ/start.o"
 for prog in init stage0 child var_store to_bench; do
-	$CC -I"$RN/../lib/libmini" $LD -o "$OBJ/$prog" "$RN/../init/$prog.c" "$OBJ/mini.o" "$OBJ/start.o"
+	# static, without dyld: ld64.lld has no -static yet, so link without chained fixups as a PIE and let
+	# lib/libmini/staticize.py turn LC_MAIN + LC_LOAD_DYLINKER into LC_UNIXTHREAD (the kernel then enters it directly)
+	$CC -I"$RN/../lib/libmini" $LD -Wl,-no_fixup_chains -o "$OBJ/$prog.linked" "$RN/../init/$prog.c" "$OBJ/mini.o" "$OBJ/start.o"
+	python3 "$RN/../lib/libmini/staticize.py" "$OBJ/$prog.linked" "$OBJ/$prog"
+	rm -f "$OBJ/$prog.linked"
 done
 # what the default job list asks the network (net_test waitaddr), as the libraries are: arm64e, pacstrip
 $DYN -fobjc-arc -framework Foundation -framework SystemConfiguration -framework Network -o "$OBJ/net_test" "$US/src/net_test.m"
@@ -75,6 +79,38 @@ pac_strip "$OBJ/torch_test"
 $DYN -framework CoreFoundation -framework Foundation -framework AVFAudio -lobjc -o "$OBJ/record_test" "$RN/../components/audio/record_test.c"
 pac_strip "$OBJ/record_test"
 "$LDID" -S"$RN/../components/audio/record_test.entitlements" "$OBJ/record_test"
+# NFC: a raw test of /dev/hakios-nfc, and the stand-in for nfcd's Core NFC service and its probe
+$DYN -o "$OBJ/nfc_test" "$RN/../components/nfc/nfc_test.c"
+pac_strip "$OBJ/nfc_test"
+$DYN -fobjc-arc -framework Foundation -o "$OBJ/corenfc_server" "$RN/../components/nfc/corenfc_server.m" "$RN/../components/nfc/ndef.c"
+pac_strip "$OBJ/corenfc_server"
+"$LDID" -S"$RN/../components/nfc/corenfc_server.entitlements" "$OBJ/corenfc_server"
+$DYN -fobjc-arc -framework Foundation -framework CoreNFC -sectcreate __TEXT __info_plist "$RN/../components/nfc/corenfc_probe-Info.plist" -o "$OBJ/corenfc_probe" "$RN/../components/nfc/corenfc_probe.m"
+pac_strip "$OBJ/corenfc_probe"
+"$LDID" -S"$RN/../components/nfc/corenfc_probe.entitlements" "$OBJ/corenfc_probe"
+# applications from IPAs (components/apps/ipainstall.m, the alioth port's): signed ad hoc as they are installed
+$DYN -fobjc-arc -framework Foundation -framework MobileCoreServices -lz \
+	-sectcreate __TEXT __info_plist "$RN/../components/apps/ipainstall-Info.plist" -o "$OBJ/ipainstall" \
+	"$RN/../components/apps/ipainstall.m" "$RN/../components/apps/adhoc_sign.c"
+pac_strip "$OBJ/ipainstall"
+"$LDID" -S"$RN/../components/apps/ipainstall.entitlements" "$OBJ/ipainstall"
+$DYN -fobjc-arc -framework Foundation -o "$OBJ/ls_probe" "$RN/../components/apps/ls_probe.m"
+pac_strip "$OBJ/ls_probe"
+$DYN -fobjc-arc -framework Foundation -o "$OBJ/nfc_iface_probe" "$RN/../components/nfc/nfc_iface_probe.m"
+pac_strip "$OBJ/nfc_iface_probe"
+$DYN -fobjc-arc -framework Foundation -framework MobileCoreServices -o "$OBJ/reg_probe" "$RN/../components/apps/reg_probe.m"
+pac_strip "$OBJ/reg_probe"
+$DYN -fobjc-arc -framework Foundation -framework MobileCoreServices -o "$OBJ/regtest" "$RN/../components/apps/regtest.m"
+pac_strip "$OBJ/regtest"
+$DYN -fobjc-arc -framework Foundation -framework MobileCoreServices -o "$OBJ/appmount" "$RN/../components/apps/appmount.m"
+pac_strip "$OBJ/appmount"
+$DYN -fobjc-arc -framework Foundation -framework MobileCoreServices -o "$OBJ/appcheck" "$RN/../components/apps/appcheck.m"
+pac_strip "$OBJ/appcheck"
+"$LDID" -S"$RN/../components/apps/appmount.entitlements" "$OBJ/appmount"
+$DYN -o "$OBJ/jobload" "$RN/../components/apps/jobload.c"
+pac_strip "$OBJ/jobload"
+$DYN -fobjc-arc -framework Foundation -o "$OBJ/lsdlog" "$RN/../components/apps/lsdlog.m"
+pac_strip "$OBJ/lsdlog"
 # the device's name as Settings > General > About sets it, through lockdownd, and read back from its keepers
 # (darwin/userland/devname_test.c: devname_test [NAME]), with the entitlements lockdownd asks of a client that sets it and
 # configd of one that reads it
@@ -95,6 +131,7 @@ pac_strip "$OBJ/oslog"
 # --- the tree ----------------------------------------------------------------------------------------
 rm -rf "$T"
 mkdir -p "$T/sbin" "$T/bin" "$T/etc" "$T/lib" "$T/share" "$T/LaunchDaemons"
+mkdir -p "$T/empty"
 cp "$OBJ/init" "$T/sbin/init"
 cp "$OBJ/child" "$T/bin/child"           # (init execs it and collects its exit status: one of its checks)
 # /private/var between boots (init/var_store.c): init unpacks the last one with boot-arg var_store=1, and the
@@ -120,6 +157,41 @@ cp "$OBJ/xtra_fetch" "$T/bin/xtra_fetch"
 cp "$OBJ/pm_test" "$T/bin/pm_test"
 "$LDID" -S "$T/bin/pm_test"
 cp "$OBJ/record_test" "$T/bin/record_test"
+cp "$OBJ/nfc_test" "$T/bin/nfc_test"
+cp "$OBJ/corenfc_server" "$T/bin/corenfc_server"
+cp "$OBJ/corenfc_probe" "$T/bin/corenfc_probe"
+cp "$OBJ/ipainstall" "$T/bin/ipainstall"
+cp "$OBJ/ls_probe" "$T/bin/ls_probe"
+cp "$OBJ/nfc_iface_probe" "$T/bin/nfc_iface_probe"
+cp "$OBJ/reg_probe" "$T/bin/reg_probe"
+cp "$OBJ/regtest" "$T/bin/regtest"
+cp "$OBJ/appmount" "$T/bin/appmount"
+cp "$OBJ/appcheck" "$T/bin/appcheck"
+# Framework resources the pruned system image lost: MPSMatrix's default.metallib (MPSMatrixMultiplication aborts in
+# MPSDevice::GetLibrary without it) and SpriteKit's (its default library is nil without it). They are bindfs'd over the
+# two framework directories by appmount, from /hakios/share/framework-overlay.
+mkdir -p "$T/share/framework-overlay/MPSMatrix.framework" "$T/share/framework-overlay/SpriteKit.framework"
+cp "$IOS/rootfs/System/Library/Frameworks/MetalPerformanceShaders.framework/Frameworks/MPSMatrix.framework/Info.plist" \
+   "$T/share/framework-overlay/MPSMatrix.framework/"
+cp -R "$IOS/rootfs/System/Library/Frameworks/MetalPerformanceShaders.framework/Frameworks/MPSMatrix.framework/_CodeSignature" \
+   "$T/share/framework-overlay/MPSMatrix.framework/"
+if [ -f "$IOS/MPSMatrix-default.metallib" ]; then
+	cp "$IOS/MPSMatrix-default.metallib" "$T/share/framework-overlay/MPSMatrix.framework/default.metallib"
+else
+	cp "$IOS/rootfs/System/Library/Frameworks/MetalPerformanceShaders.framework/Frameworks/MPSMatrix.framework/default.metallib" \
+	   "$T/share/framework-overlay/MPSMatrix.framework/default.metallib"
+fi
+cp -R "$IOS/rootfs/System/Library/Frameworks/SpriteKit.framework/." "$T/share/framework-overlay/SpriteKit.framework/"
+# CoreImage's Metal libraries, cut from the pruned system image: without them every Metal CIContext
+# answers "Failed to load 'ci_stdlib' Metal library" and CoreImage crashes building a program.
+mkdir -p "$T/share/framework-overlay/CoreImage.framework"
+cp -R "$IOS/image-tree-prune/System/Library/Frameworks/CoreImage.framework/." "$T/share/framework-overlay/CoreImage.framework/"
+for m in "$IOS/rootfs/System/Library/Frameworks/CoreImage.framework/"*.metallib; do
+	case "$m" in *_archive_bin.metallib|*_bin.metallib) continue ;; esac
+	cp "$m" "$T/share/framework-overlay/CoreImage.framework/"
+done
+cp "$OBJ/jobload" "$T/bin/jobload"
+cp "$OBJ/lsdlog" "$T/bin/lsdlog"
 # the SSH server and its shell, when darwin/userland/ssh.sh has built them (rc.jobs.ssh starts the server); the keys of
 # this machine's ../ssh/ with them, unless SHARE=1 (an image for somebody else: no host key of ours in it). dropbear
 # refuses keys whose file or directory anyone but their owner may write: 600 and 700
@@ -146,6 +218,8 @@ if [ -d "$SEED" ] && { [ -n "$(ls "$SEED"/*.stage 2> /dev/null)" ] || [ -n "$(ls
 	echo "  Arcturus: $(ls "$SEED"/*.stage "$SEED"/*.kernel 2>/dev/null | wc -l) compiled cache entries from an earlier boot ($(du -sh "$SEED" | cut -f1))"
 fi
 cp "$OBJ"/*.dylib "$T/lib/"
+# (the Mesa/freedreno test program, when built: gl_test [SECONDS])
+if [ -f "$OBJ/gl_test" ]; then cp "$OBJ/gl_test" "$T/bin/gl_test"; fi
 # (the test tweak's filter beside it: a scenario copies both into /var/jb/usr/lib/TweakInject, components/tweaks/tweak_test.c)
 cp "$RN/../components/tweaks/tweak_test.plist" "$T/lib/hakios-tweaktest.plist"
 cp "$US/rc.launchd" "$T/etc/rc"
@@ -183,7 +257,7 @@ board_dts="$IOS_REPO/arch/arm64/boot/dts/${BOARD:-none}/board.dts"
 if [ -z "${VAR_BLOCKS:-}" ] && [ -f "$board_dts" ]; then
 	first=$(sed -n 's/.*first-lba = <\([0-9]*\)>.*/\1/p' "$board_dts")
 	last=$(sed -n 's/.*last-lba = <\([0-9]*\)>.*/\1/p' "$board_dts")
-	[ -n "$first" ] && [ -n "$last" ] && VAR_BLOCKS=$((last - first + 1 - 3145728))
+	[ -n "$first" ] && [ -n "$last" ] && VAR_BLOCKS=$((last - first + 1 - 1180672))
 fi
 VAR_BLOCKS=${VAR_BLOCKS:-2097147}
 if [ -x "$MKAPFS" ]; then
@@ -240,11 +314,15 @@ cat > "$T/etc/inject.conf" <<'CONF'
 /hakios/lib/libhakios-app.dylib Sileo
 /hakios/lib/libhakios-mad.dylib mobileactivationd
 /hakios/lib/libhakios-setup.dylib Setup
+/hakios/lib/libhakios-cellular.dylib SpringBoard systemstatusd
 CONF
 # (libhakios-tweaks: the package manager's tweaks, in Settings, where a tweak's own pane belongs; SpringBoard's
 # library opens it by itself. libhakios-app: what killed Sileo, the prefix's application. As on 16.5.)
 # INJECT_MORE="LIBRARY NAME ...": one more line of etc/inject.conf, as it is (a library of $OBJ under /hakios/lib, for a probe)
 [ -z "${INJECT_MORE:-}" ] || echo "$INJECT_MORE" >> $T/etc/inject.conf
+# OpenGL ES for applications that call gl* directly (SystemCheck's GPU tests; the hook interposes
+# OpenGLES.framework onto the Mesa context behind EAGLContext, src/eagl.c)
+[ -f "$T/lib/libhakios-gl-hook.dylib" ] && echo "/hakios/lib/libhakios-gl-hook.dylib SystemCheck" >> "$T/etc/inject.conf"
 # LAYERS="NAME ...": these applications write down their layer tree on the notification com.hakios.layers
 [ -z "${LAYERS:-}" ] || echo "/hakios/lib/libhakios-layers.dylib $LAYERS" >> $T/etc/inject.conf
 # WAITSTACK_SB=1: libhakios.dylib in SpringBoard as well, for its thread sampler (boot-arg waitstack=sb, inject.c)
@@ -274,6 +352,14 @@ fi
 mkdir -p "$T/lib/HakiosAudio.driver"
 cp "$OBJ/HakiosAudio" "$T/lib/HakiosAudio.driver/HakiosAudio"
 cp "$RN/../components/audio/audio_plugin.plist" "$T/lib/HakiosAudio.driver/Info.plist"
+# Apple's Bluetooth audio HAL plug-in: the system image leaves it out (select-system.py AUDIO), and init puts this
+# copy into /System/Library/Audio/Plug-Ins/HAL/BTAudioHALPlugin.driver when it boots the flash root. Copied as Apple
+# signed it; the ad-hoc pass below does not touch it.
+if [ -d "$IOS/rootfs/System/Library/Audio/Plug-Ins/HAL/BTAudioHALPlugin.driver" ]; then
+	rm -rf "$T/lib/BTAudioHALPlugin.driver"
+	cp -a "$IOS/rootfs/System/Library/Audio/Plug-Ins/HAL/BTAudioHALPlugin.driver" "$T/lib/"
+	echo "  Bluetooth audio HAL plug-in: lib/BTAudioHALPlugin.driver"
+fi
 # Arcturus Engine plug-in (darwin/userland/arcturus.sh): installed as /hakios/lib/ArcturusEngine.bundle, with
 # HakiosMetal.bundle symlinked to it so flashed system images (/System/Library/Extensions/HakiosMetal.bundle)
 # resolve directly to ArcturusEngine.
@@ -314,6 +400,8 @@ for d, _, names in os.walk(sys.argv[1]):
         p = os.path.join(d, n)
         if os.path.islink(p) or not os.path.isfile(p):
             continue
+        if '/BTAudioHALPlugin.driver/' in p:
+            continue
         with open(p, 'rb') as f:
             h = f.read(4)
         if len(h) == 4 and struct.unpack('<I', h)[0] == 0xfeedfacf:
@@ -332,6 +420,7 @@ rm -f "$ENT"
 # Settings does nothing, no app gets a position), and mkimage26 only puts /usr/libexec/locationd (40 MB) in the
 # image when a job names it. Its Mach services stay on demand (--rest), so it runs only when an app asks.
 (cd "$US" && ALLOW="audio bluetooth locationd ${ALLOW:-}" ./mkjobs.py --rest "$S/rootfs" "$J" $JOBS)
+cp "$RN/../components/nfc/com.hakios.corenfc.plist" "$J/"    # Core NFC's stand-in for nfcd, on demand
 for job in "$J"/*audiomxd* "$J"/*bluetoothd*; do
 	if [ -e "$job" ]; then echo "  job $(basename "$job")"; fi
 done
@@ -462,7 +551,7 @@ echo "/hakios/lib/libhakios-backlight.dylib SpringBoard" >> $T/etc/inject.conf
 # The brightness slider (Control Center in SpringBoard, Settings) and Auto-Brightness, to the kernel's
 # hw.backlight; backboardd for CoreBrightness's own side (src: components/brightness/inject_brightness.c). It does
 # nothing where the kernel has no backlight (boot-arg backlight=0).
-echo "/hakios/lib/libhakios-brightness.dylib SpringBoard backboardd Preferences" >> $T/etc/inject.conf
+echo "/hakios/lib/libhakios-brightness.dylib SpringBoard backboardd Preferences DisplayAndBrightnessSettingsExtension" >> $T/etc/inject.conf
 # cameracaptured, iOS 27's camera daemon: the flashlight's server given the kernel's flashlight (src:
 # components/camera/src/inject_capture.c). It does nothing where the kernel has none (boot-arg torch=3).
 echo "/hakios/lib/libhakios-capture.dylib cameracaptured" >> $T/etc/inject.conf
@@ -643,7 +732,7 @@ fi
 #  sets its own HOME to /usr/local/sapd-home, since the runner forces HOME=/var/mobile. The system image places
 #  sapd on the flash with SAPD_DIR, so the line is harmless when it is absent: exec fails and the store falls back.
 #  xtra_fetch waits, at a minute's pace, for the modem's GNSS receiver, which is there with modem=1 alone.)
-{ echo "/hakios/bin/var_store watch &"; echo "/var/jb/bin/sh /var/jb/prep.sh &"; [ -n "${SAPD_RC:-}" ] && echo "/usr/local/sapd >> /var/sapd.log &"; echo "/hakios/bin/xtra_fetch >> /var/xtra.log &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
+{ echo "/hakios/bin/appmount >> /var/appmount.log 2>&1 &"; echo "/hakios/bin/var_store watch &"; echo "/var/jb/bin/sh /var/jb/prep.sh &"; [ -n "${SAPD_RC:-}" ] && echo "/usr/local/sapd >> /var/sapd.log &"; echo "/hakios/bin/xtra_fetch >> /var/xtra.log &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
 # The image is what somebody would be handed to run this on a second phone, and two of the things put in it
 # are secrets: the Wi-Fi network's name and passphrase, and this machine's ssh keys. One small file each in
 # an image of megabytes: said here, and the image is then readable by its owner alone.
@@ -667,8 +756,12 @@ ls -la "$IOS/root26-darwin.apfs"
 # flash_root), and it stays under that one's /private/preboot.
 F=$IOS/flashboot-tree
 rm -rf "$F"
-mkdir -p "$F/sbin" "$F/hakios" "$F/dev" "$F/flash"
+mkdir -p "$F/sbin" "$F/hakios" "$F/dev" "$F/flash" "$F/usr/lib" "$F/private/preboot" "$F/private/var" "$F/private/tmp"
 cp "$OBJ/stage0" "$F/sbin/launchd"
+# the dynamic linker the kernel loads for stage0 and init (their Mach-O has LC_LOAD_DYLINKER /usr/lib/dyld):
+# the full system image carried it when it was the RAM root; a boot off the flash starts from this small image
+cp "$IOS/rootfs/usr/lib/dyld" "$F/usr/lib/dyld"
+chmod 755 "$F/usr/lib/dyld"
 python3 "$IOS_REPO/tools/apfs/mkapfs.py" -o "$IOS/flashboot.apfs" Boot="$F" | tail -1
 # (said again last: the warning above scrolls by in the middle of the build, and an image without the GPU's firmware
 # boots to the software renderer, a run's worth of measurements of nothing)

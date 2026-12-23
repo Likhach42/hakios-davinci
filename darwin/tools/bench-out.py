@@ -5,7 +5,7 @@
 
 RAW is what "bench out" fetched: "RWOUT001", then records of "RWF1", the name's length (32 bits), the file's
 (64 bits), the name, the bytes. A record cut short at the end (the device was full) is dropped. With --stages only
-the shader stages (*.stage) of the newest compiler build among them are kept, and older builds' stages in DIR go:
+the shader stages (*.stage) and kernels (*.kernel) of the newest compiler build among them are kept, and older builds' stages in DIR go:
 DIR is then $OBJ/metal-cache-seed, which root26-darwin.sh puts into the next small image.
 """
 import os
@@ -34,7 +34,7 @@ def main():
         files[os.path.basename(name)] = data[at + 16 + nl:end]
         at = end
     if stages:
-        files = {n: b for n, b in files.items() if n.endswith(".stage")}
+        files = {n: b for n, b in files.items() if n.endswith(".stage") or n.endswith(".kernel")}
         gens = {}
         for n in files:
             m = re.match(r"([0-9a-f]{8})-", n)
@@ -45,7 +45,7 @@ def main():
             files = {n: b for n, b in files.items() if n.startswith(gen + "-")}
             os.makedirs(out, exist_ok=True)
             for old in os.listdir(out):
-                if old.endswith(".stage") and not old.startswith(gen + "-"):
+                if (old.endswith(".stage") or old.endswith(".kernel")) and not old.startswith(gen + "-"):
                     os.remove(os.path.join(out, old))
     os.makedirs(out, exist_ok=True)
     for n, b in files.items():

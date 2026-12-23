@@ -68,6 +68,88 @@ same(id object, CFTypeRef value)
 	return object != nil && value != NULL && CFEqual((CFTypeRef)object, value);
 }
 
+/*
+ * PosterBoard's extension provider ({ PFPosterExtensionProvider } / { PFPosterExtensionInstanceProvider })
+ * starts a process for every poster provider when it refreshes descriptors or gallery snapshots: Mercury,
+ * Aegir (ClockUI's Metal starfield), Photos, Clock, Gradient, ... Without a GPU, AegirPoster aborts six times
+ * in a row. The poster used here is always the collections poster; deny an extension instance for any other
+ * provider with an error instead of starting it. The provider list itself is left alone, so PosterBoard's
+ * bookkeeping still sees the installed extensions.
+ */
+static bool extension_refused_said;
+static id (*original_provider_acquire)(id, SEL, id, id, id *);
+static id (*original_instance_acquire)(id, SEL, id, id, id *);
+
+static bool
+extension_is_collections(id extension)
+{
+	SEL bundle_sel = sel_registerName("posterExtensionBundleIdentifier");
+
+	if (extension == nil || !class_respondsToSelector(object_getClass(extension), bundle_sel)) {
+		return true;
+	}
+	id identifier = ((id (*)(id, SEL))objc_msgSend)(extension, bundle_sel);
+
+	return identifier == nil || CFGetTypeID((CFTypeRef)identifier) != CFStringGetTypeID() ||
+	    CFEqual((CFTypeRef)identifier, COLLECTIONS);
+}
+
+static bool
+identifier_is_collections(id identifier)
+{
+	char name[128] = "?";
+
+	if (identifier == nil || CFGetTypeID((CFTypeRef)identifier) != CFStringGetTypeID()) {
+		return true;
+	}
+	CFStringGetCString((CFStringRef)identifier, name, sizeof(name), kCFStringEncodingUTF8);
+	if (CFEqual((CFTypeRef)identifier, COLLECTIONS)) {
+		return true;
+	}
+	if (!extension_refused_said) {
+		extension_refused_said = true;
+		say("hakios: PosterBoard: no extension instance for ");
+		say(name);
+		say(" (only the collections poster runs here)\n");
+	}
+	return false;
+}
+
+static void
+refuse_extension(id *error)
+{
+	Class cls;
+
+	if (error == NULL) {
+		return;
+	}
+	cls = objc_getClass("NSError");
+	if (cls != Nil) {
+		*error = ((id (*)(Class, SEL, id, long, id))objc_msgSend)(cls,
+		    sel_registerName("errorWithDomain:code:userInfo:"), (id)CFSTR("com.hakios.poster"), 1, nil);
+	}
+}
+
+static id
+provider_acquire(id self, SEL selector, id identifier, id reason, id *error)
+{
+	if (!identifier_is_collections(identifier)) {
+		refuse_extension(error);
+		return nil;
+	}
+	return original_provider_acquire(self, selector, identifier, reason, error);
+}
+
+static id
+instance_provider_acquire(id self, SEL selector, id extension, id reason, id *error)
+{
+	if (!extension_is_collections(extension)) {
+		refuse_extension(error);
+		return nil;
+	}
+	return original_instance_acquire(self, selector, extension, reason, error);
+}
+
 /* nil where the receiver has not got the method in this build: an unrecognized selector would end PosterBoard */
 static id
 send(id receiver, const char *selector)
@@ -95,25 +177,31 @@ initial_posters(id self, SEL selector, id provider, id role)
 static id
 coordinator_for(id self, SEL selector, id extension, id *error)
 {
-	if (setting_up && same(extension, MERCURY)) {
+	if (setting_up && extension != nil && !same(extension, COLLECTIONS)) {
 		id bridge = send((id)objc_getClass("PBFWallpaperKitBridge"), "defaultBridge");
 		id wallpaper = bridge ? send(bridge, "defaultWallpaperIdentifier") : nil;
+		char name[128] = "?";
 
+		if (CFGetTypeID((CFTypeRef)extension) == CFStringGetTypeID()) {
+			CFStringGetCString((CFStringRef)extension, name, sizeof(name), kCFStringEncodingUTF8);
+		}
 		if (wallpaper != nil) {
 			if (default_wallpaper == nil) {
 				default_wallpaper = (id)CFRetain((CFTypeRef)wallpaper);
 			}
 			replacing = true;
 			extension = (id)COLLECTIONS;
-			say("hakios: PosterBoard: the collections poster with the default wallpaper, not Mercury (Metal)\n");
+			say("hakios: PosterBoard: a poster of ");
+			say(name);
+			say(" becomes the collections poster with the default wallpaper (Metal is not here)\n");
 		} else {
-			say("hakios: PosterBoard: no default wallpaper identifier; Mercury left as it was\n");
+			say("hakios: PosterBoard: no default wallpaper identifier; poster left as it was\n");
 		}
 	}
 	return original_coordinator(self, selector, extension, error);
 }
 
-/* Mercury's descriptor identifier, met right after its coordinator was asked for: the default wallpaper's */
+/* the descriptor identifier met right after a coordinator was asked for: the default wallpaper's */
 static id
 replaced_descriptor(id descriptor)
 {
@@ -123,7 +211,7 @@ replaced_descriptor(id descriptor)
 	if (mercury_descriptor == nil) {
 		mercury_descriptor = (id)CFRetain((CFTypeRef)descriptor);
 	}
-	return same(descriptor, (CFTypeRef)mercury_descriptor) ? default_wallpaper : descriptor;
+	return default_wallpaper;
 }
 
 static id
@@ -150,9 +238,9 @@ incoming_poster(id self, SEL selector, id role, id template_path, id user_info)
 {
 	CFStringRef *key = (CFStringRef *)dlsym(RTLD_DEFAULT, "PBFWallpaperKitBridgeWallpaperRepresentingIdentifierUserInfoKey");
 
-	if (mercury_descriptor != nil && key != NULL && *key != NULL && user_info != nil &&
+	if (default_wallpaper != nil && key != NULL && *key != NULL && user_info != nil &&
 	    CFGetTypeID((CFTypeRef)user_info) == CFDictionaryGetTypeID() &&
-	    same((id)CFDictionaryGetValue((CFDictionaryRef)user_info, *key), (CFTypeRef)mercury_descriptor)) {
+	    !same((id)CFDictionaryGetValue((CFDictionaryRef)user_info, *key), (CFTypeRef)default_wallpaper)) {
 		CFMutableDictionaryRef info = CFDictionaryCreateMutableCopy(NULL, 0, (CFDictionaryRef)user_info);
 		id result;
 
@@ -666,6 +754,23 @@ poster_init(void)
 		return;
 	}
 
+	{
+		Method provider = method_of("PFPosterExtensionProvider", false,
+		    "acquireInstanceForExtensionWithIdentifier:reason:error:", "@@:@^@");
+		Method instance = method_of("PFPosterExtensionInstanceProvider", false,
+		    "acquireInstanceForExtension:reason:error:", "@@:@@^@");
+
+		if (provider != NULL) {
+			original_provider_acquire = (id (*)(id, SEL, id, id, id *))method_setImplementation(provider,
+			    (IMP)provider_acquire);
+			say("hakios: PosterBoard: only the collections poster extension may start (provider)\n");
+		}
+		if (instance != NULL) {
+			original_instance_acquire = (id (*)(id, SEL, id, id, id *))method_setImplementation(instance,
+			    (IMP)instance_provider_acquire);
+			say("hakios: PosterBoard: only the collections poster extension may start (instance)\n");
+		}
+	}
 	Method initial = method_of("PBFInitialPosterHelper", true, "initialPosterConfigurationsWithModelCoordinatorProvider:role:", "@@:@@");
 	Method incoming = method_of("PBFInitialPosterHelper", true, "incomingPosterConfigurationForRole:templatePath:userInfo:", "@@:@@@");
 	Method coordinator = method_of("PBFPosterExtensionDataStore", false, "pbf_posterExtensionStoreCoordinatorForProviderIdentifier:error:", "@@:@^@");
