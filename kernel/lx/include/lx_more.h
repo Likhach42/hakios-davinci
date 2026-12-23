@@ -15,6 +15,10 @@
 /* --- interrupts: how the line is triggered is the kernel's knowledge, not the driver's */
 #define IRQF_TRIGGER_RISING	0x0001
 #define IRQ_NOAUTOEN		(1 << 12)	/* request_irq() leaves the interrupt disabled */
+#define IRQF_NO_AUTOEN		IRQ_NOAUTOEN	/* Linux 7.0's spelling */
+#ifndef netif_threaded_enable
+#define netif_threaded_enable(_dev) do { (void)(_dev); } while (0)
+#endif
 #define IRQ_DISABLE_UNLAZY	(1 << 19)	/* disable_irq() masks at once: it always does here */
 int enable_irq_wake(unsigned int irq);
 int disable_irq_wake(unsigned int irq);
@@ -27,6 +31,7 @@ void *dma_alloc_noncoherent(struct device *dev, size_t size, dma_addr_t *handle,
     enum dma_data_direction dir, gfp_t gfp);
 void dma_free_noncoherent(struct device *dev, size_t size, void *vaddr, dma_addr_t handle,
     enum dma_data_direction dir);
+void *devm_memremap(struct device *dev, resource_size_t offset, size_t size, unsigned long flags);
 #define dma_rmb()	rmb()
 #define dma_wmb()	wmb()
 #define dma_mb()	mb()

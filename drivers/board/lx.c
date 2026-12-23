@@ -36,6 +36,8 @@
 #include "cache.h"
 #include "board.h"
 
+extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+
 #define say hakios_wifi_say
 
 static LCK_GRP_DECLARE(lx_lock_group, "hakios-lx");
@@ -141,6 +143,31 @@ lx_os_map_registers(unsigned long long physical, unsigned long size)
 		return NULL;
 	}
 	mapped = ml_io_map_unmappable(page, round_page(physical + size) - page, VM_WIMG_IO);
+	return mapped == 0 ? NULL : (void *)(mapped + (physical - page));
+}
+
+/* The SCM assign-memory hook used by the WCN3990 QMI code (board/mpss.c). */
+extern int hakios_mpss_assign_mem(uint64_t address, uint64_t size, uint32_t source_vmids, const uint32_t *vmids,
+    const uint32_t *permissions, unsigned count);
+
+int
+lx_os_assign_mem(unsigned long long address, unsigned long long size, unsigned int source_vmids,
+    const unsigned int *vmids, const unsigned int *permissions, unsigned count)
+{
+	return hakios_mpss_assign_mem(address, size, source_vmids, vmids, permissions, count);
+}
+
+/* Physical DDR outside the Darwin RAM window that a device needs mapped (the WCN3990's MSA). */
+void *
+lx_os_map_memory(unsigned long long physical, unsigned long size)
+{
+	unsigned long long page = trunc_page(physical);
+	vm_offset_t mapped;
+
+	if (size == 0 || round_page(physical + size) <= page) {
+		return NULL;
+	}
+	mapped = ml_io_map((vm_offset_t)page, (vm_size_t)(round_page(physical + size) - page));
 	return mapped == 0 ? NULL : (void *)(mapped + (physical - page));
 }
 
@@ -446,8 +473,11 @@ static struct {
 	void (*function)(void *);
 	void *argument;
 	bool attached;
+	bool enabled;
 } lx_vector[LX_VECTORS];
 static uint32_t lx_irq_first;                   /* the GIC's number of vector 0; 0: no interrupts */
+static bool lx_irq_edge = true;                 /* whether the lines are edge-triggered */
+static bool lx_irq_auto_unmask;                 /* level platform lines: the GIC line is unmasked again after its function */
 static uint32_t lx_irq_pending;                 /* the vectors that have fired and are not dealt with yet */
 static uint32_t lx_irq_running;                 /* the vectors whose function the thread is in */
 static thread_t lx_irq_thread;
@@ -490,6 +520,9 @@ lx_irq_runs(__unused void *parameter, __unused wait_result_t result)
 			lx_vector[v].function(lx_vector[v].argument);
 			lck_mtx_lock(&lx_irq_lock);
 			lx_irq_running &= ~(1u << v);
+			if (lx_vector[v].attached && lx_vector[v].enabled && lx_irq_auto_unmask) {
+				gic_v3_spi_unmask(lx_irq_first + v);
+			}
 			lck_mtx_unlock(&lx_irq_lock);
 			thread_wakeup((event_t)&lx_irq_running);
 		}
@@ -505,7 +538,22 @@ lx_os_irq_msi(unsigned long long *address, unsigned *data)
 		return 0;
 	}
 	lx_irq_first = first;
+	lx_irq_edge = true;
+	lx_irq_auto_unmask = false;
 	return 1;
+}
+
+int
+lx_os_irq_platform(unsigned first_spi, int edge)
+{
+	if (first_spi == 0 || first_spi + LX_VECTORS <= first_spi) {
+		return EINVAL;
+	}
+	/* (the GIC's API takes intids: SPIs begin at 32, as bt_wcn6750's 32 + SPI does) */
+	lx_irq_first = 32 + first_spi;
+	lx_irq_edge = edge != 0;
+	lx_irq_auto_unmask = true;
+	return 0;
 }
 
 int
@@ -517,8 +565,8 @@ lx_os_irq_attach(unsigned vector, void (*function)(void *), void *argument)
 		return EINVAL;
 	}
 	if (lx_irq_thread == THREAD_NULL) {
-		hakios_wifi_tell("lx: wifi_irq: THE GIC'S DISTRIBUTOR IS WRITTEN for the radio's interrupts: each vector's SPI (%u + v) edge-"
-		    "triggered, group 1, routed to this processor, then enabled\n", lx_irq_first);
+		hakios_wifi_tell("lx: wifi_irq: THE GIC'S DISTRIBUTOR IS WRITTEN for the radio's interrupts: each vector's SPI (%u + v) %s-"
+		    "triggered, group 1, routed to this processor, then enabled\n", lx_irq_first - 32, lx_irq_edge ? "edge" : "level");
 		if (kernel_thread_start(lx_irq_runs, NULL, &lx_irq_thread) != KERN_SUCCESS) {
 			lx_irq_thread = THREAD_NULL;
 			return ENOMEM;
@@ -529,8 +577,9 @@ lx_os_irq_attach(unsigned vector, void (*function)(void *), void *argument)
 	lx_vector[vector].function = function;
 	lx_vector[vector].argument = argument;
 	lx_vector[vector].attached = true;
+	lx_vector[vector].enabled = false;
 	lck_mtx_unlock(&lx_irq_lock);
-	if ((kr = gic_v3_spi_attach(lx_irq_first + vector, true, lx_irq_arrived, NULL)) != KERN_SUCCESS) {
+	if ((kr = gic_v3_spi_attach(lx_irq_first + vector, lx_irq_edge, lx_irq_arrived, NULL)) != KERN_SUCCESS) {
 		lck_mtx_lock(&lx_irq_lock);
 		lx_vector[vector].attached = false;
 		lck_mtx_unlock(&lx_irq_lock);
@@ -549,6 +598,7 @@ lx_os_irq_enable(unsigned vector)
 	/* (looked at under the lock: a vector being let go of is not unmasked again by a function that finishes meanwhile) */
 	lck_mtx_lock(&lx_irq_lock);
 	if (lx_vector[vector].attached) {
+		lx_vector[vector].enabled = true;
 		gic_v3_spi_unmask(lx_irq_first + vector);
 	}
 	lck_mtx_unlock(&lx_irq_lock);
@@ -560,7 +610,10 @@ lx_os_irq_disable(unsigned vector)
 	if (vector >= LX_VECTORS || !lx_vector[vector].attached) {
 		return;
 	}
+	lck_mtx_lock(&lx_irq_lock);
+	lx_vector[vector].enabled = false;
 	gic_v3_spi_mask(lx_irq_first + vector);
+	lck_mtx_unlock(&lx_irq_lock);
 	if (current_thread() == lx_irq_thread) {
 		return;                         /* (from the vector's own function, or another's: nothing to wait for) */
 	}
@@ -616,6 +669,12 @@ void
 lx_os_station_lost(int error)
 {
 	hakios_sta_lost(error);
+}
+
+bool
+lx_os_join_wanted(void)
+{
+	return (hakios_sta_join_wanted());
 }
 
 /* ---- the driver ---------------------------------------------------------------------------------------- */

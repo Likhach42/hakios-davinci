@@ -669,26 +669,6 @@ static const struct ath11k_hif_ops bus_ops_irq = {
 	.get_ce_msi_idx = bus_get_ce_msi_idx,
 };
 
-/* ---- the device tree, of which there is none ------------------------------------------------------ */
-
-int
-of_property_read_string(const struct device_node *np, const char *name, const char **out)
-{
-	return (-EINVAL);
-}
-
-bool
-of_machine_is_compatible(const char *compatible)
-{
-	return (false);
-}
-
-int
-of_reserved_mem_region_to_resource(const struct device_node *np, unsigned int index, struct resource *res)
-{
-	return (-ENODEV);
-}
-
 /*
  * The radio's own address, which the driver asks its device for before it falls back on what the
  * firmware says (mac.c: ath11k_mac_register()); this radio's firmware says none. The kernel has
@@ -911,6 +891,10 @@ lx_start(void)
 	bool stop;
 	int ret;
 
+	if (lx_os_radio_model() == 2) {
+		return lx_ath10k_start();
+	}
+
 	lx_os_lock();
 	if (life.starting || driver != NULL) {
 		lx_os_unlock();
@@ -940,6 +924,9 @@ lx_start(void)
 int
 lx_prepare(void)
 {
+	if (lx_os_radio_model() == 2) {
+		return lx_ath10k_prepare();
+	}
 	return (lx_base_init() != 0 || lx_pool_init() != 0 ? ENOMEM : 0);
 }
 
@@ -987,6 +974,10 @@ lx_stop(void)
 {
 	bool starting;
 
+	if (lx_os_radio_model() == 2) {
+		lx_ath10k_stop();
+		return;
+	}
 	lx_os_lock();
 	if (life.starting) {
 		life.stop = true;
@@ -1011,6 +1002,9 @@ lx_transmit(const unsigned char *frame, unsigned long length)
 {
 	int ret = ENETDOWN;
 
+	if (lx_os_radio_model() == 2) {
+		return lx_ath10k_transmit(frame, length);
+	}
 	__sync_fetch_and_add(&life.sending, 1);
 	if (driver != NULL) {
 		ret = lx_station_send(frame, length);

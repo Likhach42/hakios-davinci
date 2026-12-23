@@ -190,7 +190,10 @@ int (*lkpi_alloc_current)(struct thread *, int) = alloc_current;
 u_char kdb_active;
 bool scheduler_stopped;
 _Bool lse_supported;				/* (atomics the plain way) */
-uintptr_t *__start_set_pcpu, *__stop_set_pcpu;	/* (the bounds of a section of per-processor data: there is none) */
+/* The Mach-O symbols the driver's code refers to are __start_set_pcpu/__stop_set_pcpu: give the
+ * definitions those exact assembler names (a C name with two underscores would get a third). */
+uintptr_t *__start_set_pcpu __asm__("__start_set_pcpu"), *__stop_set_pcpu __asm__("__stop_set_pcpu");
+						/* (the bounds of a section of per-processor data: there is none) */
 
 void
 local_bh_disable(void)

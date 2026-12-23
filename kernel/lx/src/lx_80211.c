@@ -53,6 +53,7 @@ struct lx_heard {
 	uint16_t capability, interval;
 	bool protected;				/* it announces WPA2 or later (an RSN element) */
 	unsigned times;
+	unsigned scan_no;			/* the scan it was last heard in (its signal is that scan's strongest) */
 	unsigned long long last;		/* when it was last heard: nanoseconds */
 	uint16_t elements_length;		/* all it says of itself, as last heard (nothing, if that was too much to keep) */
 	uint8_t elements[ELEMENTS_MOST];
@@ -89,6 +90,7 @@ struct lx_radio {
 	/* a scan */
 	volatile int scan;			/* 0: none, 1: running, 2: over, 3: given up by the driver */
 	unsigned frames, others;		/* received in all, and of them neither beacon nor probe response */
+	unsigned scan_no;			/* the scan under way: a network's strength is kept for one scan */
 	unsigned heard_count, heard_lost;
 	struct lx_heard heard[HEARD_MOST];
 	uint8_t want[32], want_length;		/* the name of the network that is wanted ... */
@@ -628,6 +630,12 @@ heard(struct lx_radio *radio, const uint8_t *frame, unsigned length, unsigned fr
 		memcpy(network->sender, frame + 16, ETH_ALEN);
 		network->signal = -128;
 	}
+	if (network->scan_no != radio->scan_no) {
+		network->scan_no = radio->scan_no;
+		network->signal = -128;
+		network->frequency = (uint16_t)frequency;
+		network->times = 0;
+	}
 	network->times++;
 	network->last = lx_os_nanoseconds();
 	network->interval = (uint16_t)(frame[32] | frame[33] << 8);
@@ -661,8 +669,11 @@ linuxkpi_ieee80211_scan_completed(struct ieee80211_hw *hw, struct cfg80211_scan_
 	struct lx_radio *radio = radio_of(hw);
 
 	lx_os_lock();
-	radio->scan = info != NULL && info->aborted ? 3 : 2;
-	lx_os_wakeup(&radio->scan);
+	/* (4: the scan was stopped here and its word is waited for; a late word for an older scan is not taken) */
+	if (radio->scan == 1 || radio->scan == 4) {
+		radio->scan = info != NULL && info->aborted ? 3 : 2;
+		lx_os_wakeup(&radio->scan);
+	}
 	lx_os_unlock();
 }
 
@@ -831,18 +842,20 @@ handshake_message(struct lx_radio *radio, const uint8_t *frame, unsigned length)
 		return;
 	}
 	said = lx_wpa_message(&radio->wpa, frame + 14, length - 14, reply + 14, &reply_length, &why);
+	bool sent = false;
 	if (reply_length != 0) {
 		memcpy(reply, radio->target.address, ETH_ALEN);
 		memcpy(reply + 6, radio->vif->addr, ETH_ALEN);
 		reply[12] = 0x88;
 		reply[13] = 0x8e;
-		ethernet_send(radio, reply, 14 + reply_length);
+		sent = ethernet_send(radio, reply, 14 + reply_length);
 	}
-	printf("lx: the handshake: a message of %u bytes from the access point: %s%s\n", length - 14, said == LX_WPA_ANSWER ?
+	lx_tell("lx: the handshake: a message of %u bytes from the access point: %s%s%s\n", length - 14, said == LX_WPA_ANSWER ?
 	    "its first; answered with ours (message 2)" : said == LX_WPA_KEYS ? "its second, SIGNED WITH THE KEY WE HAVE TOO, and "
 	    "with the group's key; answered (message 4)" : said == LX_WPA_GROUP ? "a new key for the group; answered" :
 	    said == LX_WPA_AGAIN ? "one already taken, sent again; answered, nothing installed again" : said == LX_WPA_REFUSED ?
-	    "REFUSED, the network is left: " : said == LX_WPA_BAD ? "NOT GOOD: " : "not one to answer", why);
+	    "REFUSED, the network is left: " : said == LX_WPA_BAD ? "NOT GOOD: " : "not one to answer", why,
+	    reply_length != 0 ? (sent ? " (our reply was sent)" : " (OUR REPLY COULD NOT BE SENT)") : "");
 	if (said == LX_WPA_GROUP && radio->joined) {
 		lx_os_lock();
 		memcpy(radio->group_next, radio->wpa.group, sizeof(radio->group_next));
@@ -1261,30 +1274,106 @@ station_scan(struct lx_radio *radio, const uint8_t *name, unsigned name_length, 
 		request->req.duration = what->dwell_ms;
 	}
 	radio->scan = 1;
-	radio->frames = radio->others = radio->heard_count = radio->heard_lost = 0;
+	radio->frames = radio->others = radio->heard_lost = 0;
+	/*
+	 * Keep the networks heard by earlier scans: a scan updates an entry (by its address) instead of
+	 * emptying the list, so a join finds its access point without a scan of its own, and wifid's
+	 * list does not flicker between scans. Entries older than a minute are dropped.
+	 */
+	lx_os_lock();
+	{
+		unsigned long long now = lx_os_nanoseconds();
+		unsigned kept = 0;
+
+		radio->scan_no++;
+		for (unsigned i = 0; i < radio->heard_count; i++) {
+			if (now - radio->heard[i].last <= 60000000000ull) {
+				if (kept != i) {
+					radio->heard[kept] = radio->heard[i];
+				}
+				kept++;
+			}
+		}
+		radio->heard_count = kept;
+	}
+	lx_os_unlock();
 	began = lx_os_nanoseconds();
 	mutex_lock(&hw->wiphy->mtx);
 	ret = radio->ops->hw_scan(hw, radio->vif, request);
 	mutex_unlock(&hw->wiphy->mtx);
+	if (name_length != 0) {
+		lx_tell("lx: a directed scan of %d channels is asked for the wanted network: %d\n", request->req.n_channels, ret);
+	}
 	printf("lx: THE DRIVER IS ASKED TO SCAN %d channels, %s: %d\n", request->req.n_channels, quiet ? "listening only" :
 	    name_length != 0 ? "asking for one network by name where it may send" : "asking for any network where it may send", ret);
 	if (ret == 0) {
+		bool found = false, cancel = false;
+		int state;
+
 		lx_os_lock();
 		while (radio->scan == 1 && lx_os_nanoseconds() - began < 40000000000ull) {
 			lx_os_sleep(&radio->scan, 100 * 1000000ull);
+			/* a join or leave asked for while this scan runs must not wait seconds for it:
+			 * stop the driver's scan and let the station thread take the join now (popup fix) */
+			if (what != NULL && lx_os_join_wanted()) {
+				radio->scan = 4;
+				cancel = true;
+				break;
+			}
+			/* the join's directed scan has heard the network it asks for: the rest of the channels
+			 * (5 GHz in particular) are not waited for -- iOS gives up on a join after a few seconds */
+			if (what == NULL && name_length != 0 && radio->target.found) {
+				lx_tell("lx: the wanted network was heard %llu ms into the scan: stopping it\n",
+				    (lx_os_nanoseconds() - began) / 1000000ull);
+				radio->scan = 4;
+				cancel = true;
+				found = true;
+				break;
+			}
+		}
+		if (radio->scan == 1) {
+			radio->scan = 4;
+			cancel = true;
 		}
 		lx_os_unlock();
-		printf("lx: %llu ms later the scan is %s\n", (lx_os_nanoseconds() - began) / 1000000ull, radio->scan == 2 ? "OVER" :
-		    radio->scan == 3 ? "GIVEN UP by the driver" : "NOT OVER: the driver has not said so");
-		say_heard(radio);
-		if (radio->scan == 1 && radio->ops->cancel_hw_scan != NULL) {
+		if (cancel && radio->ops->cancel_hw_scan != NULL) {
+			unsigned long long stopped;
+
 			mutex_lock(&hw->wiphy->mtx);
 			radio->ops->cancel_hw_scan(hw, radio->vif);
 			mutex_unlock(&hw->wiphy->mtx);
+			/* the driver's scan_completed frees its scan request; without it the next hw_scan is EBUSY */
+			stopped = lx_os_nanoseconds();
+			lx_os_lock();
+			while (radio->scan == 4 && lx_os_nanoseconds() - stopped < 1000000000ull) {
+				lx_os_sleep(&radio->scan, 10 * 1000000ull);
+			}
+			if (radio->scan == 4) {
+				radio->scan = 3;
+			}
+			lx_os_unlock();
+		} else if (cancel) {
+			lx_os_lock();
+			if (radio->scan == 4) {
+				radio->scan = 3;
+			}
+			lx_os_unlock();
 		}
+		lx_os_lock();
+		state = radio->scan;
+		lx_os_unlock();
+		if (name_length != 0) {
+			lx_tell("lx: the directed scan is over after %llu ms: %s (state %d)\n", (lx_os_nanoseconds() - began) / 1000000ull,
+			    found ? "the network was heard" : "it was not", state);
+		}
+		printf("lx: %llu ms later the scan is %s\n", (lx_os_nanoseconds() - began) / 1000000ull, found ? "OVER (the network wanted was heard)" :
+		    state == 2 ? "OVER" : state == 3 ? "GIVEN UP by the driver" : "NOT OVER: the driver has not said so");
+		say_heard(radio);
+		kfree(request);
+		return (ret != 0 ? -ret : found || state == 2 ? 0 : ETIMEDOUT);
 	}
 	kfree(request);
-	return (ret != 0 ? -ret : radio->scan == 2 ? 0 : ETIMEDOUT);
+	return (-ret);
 }
 
 /* An interface, a scan that only listens, and down again: what the radio hears is said. 0, or an errno. */
@@ -1874,6 +1963,7 @@ station_join(struct lx_radio *radio, const struct hakios_sta_join *what)
 		return (ret);
 	}
 	vif = radio->vif;
+	lx_tell("lx: join: the radio is up after %llu ms\n", (lx_os_nanoseconds() - began) / 1000000ull);
 	lx_os_lock();
 	for (unsigned i = 0; i < radio->heard_count; i++) {
 		const struct lx_heard *network = &radio->heard[i];
@@ -1892,8 +1982,18 @@ station_join(struct lx_radio *radio, const struct hakios_sta_join *what)
 		}
 	}
 	lx_os_unlock();
+	if (target->found) {
+		lx_tell("lx: join: the wanted access point was known from the last scan (%llu ms)\n",
+		    (lx_os_nanoseconds() - began) / 1000000ull);
+	}
 	for (unsigned attempt = 0; attempt < 3 && !target->found; attempt++) {
-		station_scan(radio, name, name_length, false, NULL);
+		int ret_scan = station_scan(radio, name, name_length, false, NULL);
+
+		lx_tell("lx: join: directed scan %u returned %d, target %s (%llu ms)\n", attempt + 1, ret_scan,
+		    target->found ? "found" : "not found", (lx_os_nanoseconds() - began) / 1000000ull);
+		if (target->found) {
+			break;
+		}
 	}
 	/* the choice is made: a beacon heard from here on does not change it (the join goes on with this one's address and elements) */
 	lx_os_lock();
@@ -1930,6 +2030,20 @@ station_join(struct lx_radio *radio, const struct hakios_sta_join *what)
 	} else {
 		memcpy(radio->wpa.pmk, what->pmk, sizeof(radio->wpa.pmk));
 	}
+	{
+		static uint64_t last_pmk_hash;
+		static bool last_pmk_hash_known;
+		uint64_t hash = 14695981039346656037ull;
+
+		for (unsigned i = 0; i < sizeof(radio->wpa.pmk); i++) {
+			hash ^= radio->wpa.pmk[i];
+			hash *= 1099511628211ull;
+		}
+		lx_tell("lx: join: the key is %s; %s the key of the previous join\n", what->passphrase_length != 0 ? "a passphrase" :
+		    "a 32-byte PMK", last_pmk_hash_known ? (hash == last_pmk_hash ? "THE SAME AS" : "DIFFERENT FROM") : "the first seen;");
+		last_pmk_hash = hash;
+		last_pmk_hash_known = true;
+	}
 	memcpy(radio->wpa.own, vif->addr, ETH_ALEN);
 	memcpy(radio->wpa.peer, target->address, ETH_ALEN);
 	get_random_bytes(radio->wpa.own_nonce, sizeof(radio->wpa.own_nonce));
@@ -1940,7 +2054,7 @@ station_join(struct lx_radio *radio, const struct hakios_sta_join *what)
 	radio->wpa.target_rsn = e;
 	radio->wpa.target_rsn_length = e != NULL ? 2u + e[1] : 0;
 	radio->handshake = LX_WPA_NOTHING;
-	printf("lx: the key of the name (%u bytes) and the passphrase (%u bytes; 0: the key itself was given) is there: %llu ms\n",
+	lx_tell("lx: the key of the name (%u bytes) and the passphrase (%u bytes; 0: the key itself was given) is there: %llu ms\n",
 	    name_length, what->passphrase_length, (lx_os_nanoseconds() - began) / 1000000ull);
 
 	/* the access point's address, and its channel, 20 MHz wide */

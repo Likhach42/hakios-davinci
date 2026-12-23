@@ -10,7 +10,16 @@
 #ifdef LX_HAKIOS_QMI_H
 #include <linux/jiffies.h>
 #define HAKIOS_QMI_JIFFIES_TO_MS(j)	jiffies_to_msecs(j)
+/* FreeBSD's linux/socket.h declares kernel_connect(int sd, ...); the QMI handle's sock is the
+ * kernel's own port (include/board/qmi.h), so use its connect through a macro instead. */
+#define HAKIOS_QMI_NO_KERNEL_CONNECT	1
 #include LX_HAKIOS_QMI_H
+#ifndef LX_QMI_AS_IT_IS
+#undef kernel_connect
+#define kernel_connect(sock, addr, len, flags) \
+	({ const struct sockaddr_qrtr *_lx_sq = (const void *)(addr); \
+	   (void)(len); (void)(flags); hakios_qmi_connect((sock), _lx_sq->sq_node, _lx_sq->sq_port); })
+#endif
 /*
  * What the driver sends goes past the radio's bus first (src/lx_bus.c), which has to know of one
  * request: the mode the firmware is asked for. The radio's registers answer in mission mode only.

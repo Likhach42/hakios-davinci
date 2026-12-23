@@ -93,6 +93,12 @@ void gic_v3_spi_mask(uint32_t intid __unused) { }
 void gic_v3_spi_unmask(uint32_t intid __unused) { }
 void gic_v3_spi_detach(uint32_t intid __unused) { }
 uint64_t gic_v3_spi_count(uint32_t intid __unused) { return 0; }
+int hakios_mpss_assign_mem(uint64_t address __unused, uint64_t size __unused, uint32_t source_vmids __unused,
+    const uint32_t *vmids __unused, const uint32_t *permissions __unused, unsigned count __unused)
+{
+	return 0;
+}
+vm_offset_t ml_io_map(vm_offset_t phys __unused, vm_size_t size __unused) { return 0; }
 
 /* (what lx.c has of XNU's that the fake kernel has not: the interrupts' part, which no scenario reaches) */
 #define VM_WIMG_IO                      2
