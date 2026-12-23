@@ -86,6 +86,17 @@ static vm_offset_t tlmm, gcc, cmd_db;
 static uint32_t probe_level;
 static bool leaving;                    /* on a panic's way out: nothing sleeps, nothing is said but to the loader */
 
+static bool
+tfa_speaker(void)
+{
+	return hakios_board_has(HAKIOS_HAS_SPEAKER_TFA9874);
+}
+
+/* davinci's I2C (gpio53/54), MI2S (49-52) and interrupt (56) are in the WEST TLMM tile; reset gpio12 is SOUTH. */
+static vm_offset_t tfa_reset_tlmm;
+#define TFA_TLMM_PHYS   (hakios_board()->pins.tlmm_west != 0 ? hakios_board()->pins.tlmm_west : TLMM_PHYS)
+#define TFA_RESET_PHYS  (hakios_board()->pins.tlmm_south != 0 ? hakios_board()->pins.tlmm_south : TFA_TLMM_PHYS)
+
 /* Every line to the loader's log as well: what is written to the amplifiers should be known even if the kernel dies. */
 HAKIOS_DEFINE_SAY(!leaving)
 
@@ -108,12 +119,18 @@ static struct i2c_gpio i2c_bus;
 #define PIN_SCL                 (i2c_bus.scl)
 
 static void
-show_pin(unsigned pin, const char *what)
+show_pin_at(vm_offset_t base, unsigned pin, const char *what)
 {
-	uint32_t cfg = rd(GPIO_CFG(pin)), io = rd(GPIO_IO(pin));
+	uint32_t cfg = rd(base + 0x1000u * pin), io = rd(base + 0x1000u * pin + 4);
 
 	say("speaker: gpio%u (%s): function %u, pull %u, %u mA, %s, reads %u\n", pin, what, (cfg >> 2) & 15, cfg & 3,
 	    (((cfg >> 6) & 7) + 1) * 2, (cfg & CFG_OUTPUT) ? (io & 2 ? "drives high" : "drives low") : "input", io & 1);
+}
+
+static void
+show_pin(unsigned pin, const char *what)
+{
+	show_pin_at(tlmm, pin, what);
 }
 
 static void
@@ -121,13 +138,20 @@ show_pins(void)
 {
 	/* the sound's own pins, as the board has them (board/sound.c sets them up) */
 	static const char *const sound[4] = { "the sound's bit clock", "the sound's frame sync", "the sound's data in", "the sound's data out" };
+	unsigned amps = tfa_speaker() ? 1 : 2;
 
 	show_pin(PIN_SDA, "I2C data");
 	show_pin(PIN_SCL, "I2C clock");
 	for (unsigned i = 0; i < 4; i++) {
 		show_pin(hakios_board()->speaker.sound_pin[i], sound[i]);
 	}
-	for (unsigned i = 0; i < 2; i++) {
+	if (tfa_speaker()) {
+		if (tfa_reset_tlmm == 0) {
+			tfa_reset_tlmm = ml_io_map(TFA_RESET_PHYS, TLMM_SIZE);
+		}
+		show_pin_at(tfa_reset_tlmm, hakios_board()->speaker.reset, "the TFA9874's reset");
+	}
+	for (unsigned i = 0; i < amps; i++) {
 		char what[40];
 
 		snprintf(what, sizeof(what), "the amplifier %#x's interrupt", hakios_board()->speaker.address[i]);
@@ -686,9 +710,244 @@ faulty(struct amplifier *a, uint16_t *status)
 	return (*status & SYSST_FAULTS) != 0;
 }
 
+/* ---- TFA9874 (speaker-tfa9874): the NXP amplifier on the primary MI2S ------------------------------ */
+
+/*
+ * Set up as Linux's sound/soc/codecs/tfa9872.c sets a TFA9874 up, without a profile blob (the chip's own
+ * defaults and the register values that driver writes): REV at 0x03 (0x0c74 on this chip), a soft reset
+ * (0x00 <- 0x0002), the DC-DC on (0x00 bit 4), DPSA off (0x51 bit 7), the 16-bit stereo TDM/I2S format
+ * (0x20..0x26), power-down off (0x00 bit 0), MANSCONF on (0x01 bit 2). Unmuting sets AMPE (0x00 bit 3).
+ */
+#define TFA_REG_SYS_CTRL0       0x00
+#define TFA_REG_SYS_CTRL1       0x01
+#define TFA_REG_REV             0x03
+#define TFA_REG_TDM_CFG0        0x20
+#define TFA_REG_TDM_CFG1        0x21
+#define TFA_REG_TDM_CFG2        0x22
+#define TFA_REG_TDM_CFG3        0x23
+#define TFA_REG_TDM_CFG6        0x26
+#define TFA_REG_AUDIO_CTRL      0x51
+#define TFA_REG_MODE1_DET1      0x64
+
+#define TFA_SYS_CTRL0_PWDN      (1u << 0)
+#define TFA_SYS_CTRL0_I2CR      (1u << 1)
+#define TFA_SYS_CTRL0_AMPE      (1u << 3)
+#define TFA_SYS_CTRL0_DCDC      (1u << 4)
+#define TFA_SYS_CTRL1_MANSCONF  (1u << 2)
+#define TFA_AUDIO_CTRL_DPSA     (1u << 7)
+
+static bool tfa_prepared, tfa_started, tfa_broken;
+static uint16_t tfa_rev;
+static bool tfa_reset_saved;
+static uint32_t tfa_reset_cfg, tfa_reset_io;
+
+static uint8_t
+tfa_address(void)
+{
+	return amplifiers[0].address ? amplifiers[0].address : 0x34;
+}
+
+static bool
+tfa_write_verified(uint8_t reg, uint16_t value)
+{
+	uint8_t address = tfa_address();
+	uint16_t back = 0;
+
+	if (!register_write(address, reg, value)) {
+		say("speaker: TFA9874 at %#x: writing 0x%04x to 0x%02x was not acknowledged\n", address, value, reg);
+		tfa_broken = true;
+		return false;
+	}
+	if (!register_read(address, reg, &back) || back != value) {
+		say("speaker: TFA9874: 0x%02x <- 0x%04x, but it reads 0x%04x\n", reg, value, back);
+		tfa_broken = true;
+		return false;
+	}
+	say("speaker: TFA9874: 0x%02x <- 0x%04x\n", reg, value);
+	return true;
+}
+
+static bool
+tfa_update(uint8_t reg, uint16_t mask, uint16_t value)
+{
+	uint16_t now = 0, want;
+
+	if (!register_read(tfa_address(), reg, &now)) {
+		say("speaker: TFA9874: reading 0x%02x failed\n", reg);
+		tfa_broken = true;
+		return false;
+	}
+	want = (uint16_t)((now & ~mask) | (value & mask));
+	return want == now || tfa_write_verified(reg, want);
+}
+
+static void
+tfa_reset_line(bool high)
+{
+	unsigned pin = hakios_board()->speaker.reset;
+	vm_offset_t base = tfa_reset_tlmm;
+
+	if (base == 0) {
+		base = ml_io_map(TFA_RESET_PHYS, TLMM_SIZE);
+		tfa_reset_tlmm = base;
+	}
+	if (!tfa_reset_saved) {
+		tfa_reset_cfg = rd(base + 0x1000u * pin);
+		tfa_reset_io = rd(base + 0x1000u * pin + 4);
+		tfa_reset_saved = true;
+	}
+	wr(base + 0x1000u * pin + 4, high ? 2 : 0);
+	wr(base + 0x1000u * pin, CFG_OUTPUT);          /* gpio function, 2 mA, no pull */
+}
+
+static bool
+tfa_prepare(void)
+{
+	const struct hakios_board *b = hakios_board();
+	uint8_t address;
+	uint16_t rev = 0, back = 0;
+
+	if (b->pins.tlmm == 0) {
+		say("speaker: TFA9874: the SoC file does not say where the pins are (pins { })\n");
+		return false;
+	}
+	if (!wired()) {
+		say("speaker: the board file does not say which pins TFA9874's I2C bus is on (speaker { })\n");
+		return false;
+	}
+	if (b->speaker.reset == 0 || b->speaker.reset == b->speaker.sda || b->speaker.reset == b->speaker.scl) {
+		say("speaker: the board file does not say which pin TFA9874's reset is on (speaker { reset })\n");
+		return false;
+	}
+	if (tlmm == 0 || tfa_speaker()) {
+		tlmm = ml_io_map(TFA_TLMM_PHYS, TLMM_SIZE);
+	}
+	address = tfa_address();
+	tfa_broken = false;
+	tfa_prepared = false;
+	tfa_started = false;
+	say("speaker: TFA9874 at %#x: reset gpio%u high 1 ms, then low 1 ms (reset is active high)\n", address,
+	    b->speaker.reset);
+	tfa_reset_line(true);
+	wait_ms(1);
+	tfa_reset_line(false);
+	wait_ms(1);
+	if (!register_read(address, TFA_REG_REV, &rev)) {
+		say("speaker: nobody answers at %#x (TFA9874 REV not read): not powered, held in reset, or not there\n", address);
+		return false;
+	}
+	say("speaker: TFA9874 at %#x: REV 0x%04x\n", address, rev);
+	if (rev != 0x1b72 && rev != 0x2b72 && rev != 0x3b72 && rev != 0x0c74) {
+		say("speaker: TFA9874: unsupported chip revision 0x%04x\n", rev);
+		return false;
+	}
+	tfa_rev = rev;
+	if (!register_write(address, TFA_REG_SYS_CTRL0, TFA_SYS_CTRL0_I2CR)) {
+		say("speaker: TFA9874: the soft reset was not acknowledged\n");
+		return false;
+	}
+	wait_ms(2);
+	say("speaker: TFA9874: soft reset (0x00 <- 0x0002, self-clearing)\n");
+	if (!tfa_update(TFA_REG_SYS_CTRL0, TFA_SYS_CTRL0_DCDC, TFA_SYS_CTRL0_DCDC) ||
+	    !tfa_update(TFA_REG_AUDIO_CTRL, TFA_AUDIO_CTRL_DPSA, 0) ||
+	    !tfa_update(TFA_REG_TDM_CFG0, 0xf000, 0) ||
+	    !tfa_update(TFA_REG_TDM_CFG1, 0x01ff, (uint16_t)((15u << 4) | 1u)) ||
+	    !tfa_update(TFA_REG_TDM_CFG2, 0x007c, (uint16_t)(15u << 2)) ||
+	    !tfa_update(TFA_REG_TDM_CFG3, 0x001b, 1u) ||
+	    !tfa_update(TFA_REG_TDM_CFG6, 0x000f, 0)) {
+		return false;
+	}
+	if ((rev & 0xff) == 0x72 && !tfa_update(TFA_REG_MODE1_DET1, 0xc000, (uint16_t)(1u << 14))) {
+		return false;
+	}
+	if (!tfa_update(TFA_REG_SYS_CTRL0, TFA_SYS_CTRL0_PWDN, 0) ||
+	    !tfa_update(TFA_REG_SYS_CTRL1, TFA_SYS_CTRL1_MANSCONF, TFA_SYS_CTRL1_MANSCONF)) {
+		return false;
+	}
+	wait_ms(2);
+	if (register_read(address, TFA_REG_SYS_CTRL0, &back)) {
+		say("speaker: TFA9874 prepared (muted; SYS_CTRL0 0x%04x, REV 0x%04x)\n", back, rev);
+	}
+	tfa_prepared = true;
+	return true;
+}
+
+static bool
+tfa_start(void)
+{
+	uint16_t back = 0;
+
+	if (tfa_broken || !tfa_prepared) {
+		return false;
+	}
+	if (!tfa_update(TFA_REG_SYS_CTRL0, TFA_SYS_CTRL0_PWDN, 0) ||
+	    !tfa_update(TFA_REG_SYS_CTRL0, TFA_SYS_CTRL0_AMPE, TFA_SYS_CTRL0_AMPE)) {
+		return false;
+	}
+	wait_ms(2);
+	tfa_started = true;
+	if (register_read(tfa_address(), TFA_REG_SYS_CTRL0, &back)) {
+		say("speaker: THE TFA9874 RUNS, unmuted (SYS_CTRL0 0x%04x)\n", back);
+	}
+	return true;
+}
+
+static bool
+tfa_volume(uint32_t below, uint32_t step_ms)
+{
+	/* The chip's own gain is left as Linux's driver leaves it; Darwin's volume is applied to the samples. */
+	(void)below;
+	(void)step_ms;
+	return !tfa_broken && tfa_prepared;
+}
+
+static bool
+tfa_healthy(void)
+{
+	return !tfa_broken && tfa_prepared;
+}
+
+static void
+tfa_stop(void)
+{
+	if (!tfa_prepared) {
+		return;
+	}
+	if (!tfa_broken) {
+		(void)tfa_update(TFA_REG_SYS_CTRL0, TFA_SYS_CTRL0_AMPE, 0);
+		(void)tfa_update(TFA_REG_SYS_CTRL0, TFA_SYS_CTRL0_PWDN, TFA_SYS_CTRL0_PWDN);
+	}
+	say("speaker: the TFA9874 is muted and powered down\n");
+	tfa_started = false;
+}
+
+static void
+tfa_quiesce(void)
+{
+	uint16_t now = 0;
+
+	if (!tfa_prepared) {
+		return;
+	}
+	leaving = true;
+	if (register_read(tfa_address(), TFA_REG_SYS_CTRL0, &now)) {
+		now = (uint16_t)((now & ~TFA_SYS_CTRL0_AMPE) | TFA_SYS_CTRL0_PWDN);
+		(void)register_write(tfa_address(), TFA_REG_SYS_CTRL0, now);
+	} else {
+		(void)register_write(tfa_address(), TFA_REG_SYS_CTRL0, TFA_SYS_CTRL0_PWDN);
+	}
+	tfa_started = false;
+	say("speaker: at the run's end: the TFA9874 is muted and powered down\n");
+}
+
 bool
 hakios_speaker_prepare(const uint8_t *acf, uint64_t size)
 {
+	if (tfa_speaker()) {
+		(void)acf;
+		(void)size;
+		return tfa_prepare();
+	}
 	if (!hakios_board_has(HAKIOS_HAS_SPEAKER_AW88261) || hakios_board()->pins.tlmm == 0) {
 		say("speaker: not on this board: its board.dts lists no \"speaker-aw88261\", or its SoC file has no pins { }\n");
 		return false;
@@ -787,6 +1046,9 @@ hakios_speaker_prepare(const uint8_t *acf, uint64_t size)
 bool
 hakios_speaker_start(void)
 {
+	if (tfa_speaker()) {
+		return tfa_start();
+	}
 	/*
 	 * Both prepared, before either is started. A preparing that stopped at the second (another chip there, its fuses
 	 * not read) leaves the first prepared and not broken: asked to start, the first would be powered up and unmuted,
@@ -869,6 +1131,10 @@ hakios_speaker_volume(uint32_t below, uint32_t step_ms)
 {
 	uint16_t status;
 
+	if (tfa_speaker()) {
+		return tfa_volume(below, step_ms);
+	}
+
 	for (unsigned i = 0; i < 2; i++) {
 		struct amplifier *a = &amplifiers[i];
 		uint32_t target = below > VOLUME_LOWEST ? VOLUME_LOWEST : a->volume_at + below;
@@ -922,6 +1188,9 @@ hakios_speaker_volume(uint32_t below, uint32_t step_ms)
 bool
 hakios_speaker_healthy(void)
 {
+	if (tfa_speaker()) {
+		return tfa_healthy();
+	}
 	for (unsigned i = 0; i < 2; i++) {
 		struct amplifier *a = &amplifiers[i];
 		uint16_t status;
@@ -966,6 +1235,10 @@ monitor_row(const struct amplifier *a, bool temperature, int value, int before)
 uint32_t
 hakios_speaker_monitor(bool tell)
 {
+	if (tfa_speaker()) {
+		(void)tell;
+		return 0;
+	}
 	uint32_t wanted = 0;
 
 	for (unsigned i = 0; i < 2; i++) {
@@ -1012,6 +1285,10 @@ hakios_speaker_monitor(bool tell)
 void
 hakios_speaker_stop(void)
 {
+	if (tfa_speaker()) {
+		tfa_stop();
+		return;
+	}
 	if (broken) {
 		power_down_again();     /* (already powered down, but for one that was not read back so) */
 		return;
@@ -1049,6 +1326,11 @@ void
 hakios_speaker_quiesce(void)
 {
 	bool any = false, interrupted;
+
+	if (tfa_speaker()) {
+		tfa_quiesce();
+		return;
+	}
 	struct i2c_gpio as_found;
 
 	for (unsigned i = 0; i < 2; i++) {
@@ -1142,13 +1424,30 @@ show_power(void)
 static void
 probe_thread(__unused void *parameter, __unused wait_result_t result)
 {
-	if (tlmm == 0) {
-		tlmm = ml_io_map(TLMM_PHYS, TLMM_SIZE);
+	if (tlmm == 0 || tfa_speaker()) {
+		tlmm = ml_io_map(tfa_speaker() ? TFA_TLMM_PHYS : TLMM_PHYS, TLMM_SIZE);
+	}
+	if (tfa_speaker() && tfa_reset_tlmm == 0) {
+		tfa_reset_tlmm = ml_io_map(TFA_RESET_PHYS, TLMM_SIZE);
+	}
+	say("speaker: a look at the phone's sound hardware (level %u; nothing is switched on)\n", probe_level);
+	show_pins();
+	if (tfa_speaker()) {
+		if (probe_level >= 2) {
+			uint16_t rev = 0;
+
+			if (register_read(tfa_address(), TFA_REG_REV, &rev)) {
+				say("speaker: TFA9874 at %#x: REV 0x%04x\n", tfa_address(), rev);
+			} else {
+				say("speaker: nobody answers at %#x (TFA9874 REV not read)\n", tfa_address());
+			}
+		}
+		say("speaker: done\n");
+		thread_terminate(current_thread());
+		return;
 	}
 	gcc = ml_io_map(GCC_PHYS, GCC_SIZE);
 	cmd_db = ml_io_map_wcomb(CMD_DB_PHYS, CMD_DB_SIZE);      /* memory, not registers: no alignment rules */
-	say("speaker: a look at the phone's sound hardware (level %u; nothing is switched on)\n", probe_level);
-	show_pins();
 	show_power();
 	if (probe_level >= 2) {
 		show_amplifiers();
@@ -1165,13 +1464,19 @@ hakios_speaker_init(void)
 	if (!PE_parse_boot_argn("speaker_probe", &probe_level, sizeof(probe_level)) || probe_level == 0) {
 		return;
 	}
-	if (!hakios_board_has(HAKIOS_HAS_SPEAKER_AW88261)) {
+	if (!hakios_board_has(HAKIOS_HAS_SPEAKER_AW88261) && !tfa_speaker()) {
 		/* every address below is one phone's: not on a board that does not say it is wired the same */
-		say("speaker: disabled: this board's board.dts lists no \"speaker-aw88261\"\n");
+		say("speaker: disabled: this board's board.dts lists no \"speaker-aw88261\" or \"speaker-tfa9874\"\n");
 		probe_level = 0;
 		return;
 	}
-	if (hakios_board()->pins.tlmm == 0 || hakios_board()->clocks.gcc == 0 || hakios_board()->rpmh.cmd_db == 0) {
+	if (tfa_speaker()) {
+		if (hakios_board()->pins.tlmm == 0) {
+			say("speaker: disabled: the SoC file does not say where the pins are (pins { })\n");
+			probe_level = 0;
+			return;
+		}
+	} else if (hakios_board()->pins.tlmm == 0 || hakios_board()->clocks.gcc == 0 || hakios_board()->rpmh.cmd_db == 0) {
 		say("speaker: disabled: the SoC file does not say where the pins, the clock controller and RPMh are (pins { }, clocks { }, rpmh { })\n");
 		probe_level = 0;
 		return;

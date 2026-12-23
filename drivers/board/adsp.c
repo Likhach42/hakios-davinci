@@ -282,6 +282,9 @@ put(struct block *b, const char *name, uint32_t offset, uint32_t value)
 #define ITEM_SMP2P_OURS         429
 #define ITEM_SMP2P_THEIRS       443
 #define ITEM_CRASH_REASON       423
+#define ITEM_GLINK_DESCRIPTOR   478
+#define ITEM_GLINK_OUR_QUEUE    479
+#define ITEM_GLINK_THEIR_QUEUE  480
 
 static const volatile uint8_t *smem;
 
@@ -451,6 +454,7 @@ static struct block aoss = { "mailbox", 0, 0x400 };              /* where: the S
 #define IPCC_LPASS              3u              /* dt: mboxes of qcom,smp2p-adsp and qcom,glink/adsp */
 
 static struct block ipcc = { "ipcc", 0, 0x1000 };                /* where: the SoC file's ipc { }, at the start */
+static bool sm7150;                     /* SM7150: APCS shared mailbox bits instead of an IPCC received register */
 
 static struct {
 	uint32_t glink, smp2p, said;
@@ -465,6 +469,9 @@ static struct {
 static void
 doorbells(void)
 {
+	if (sm7150) {
+		return;                         /* (the APCS mailbox has no received register: the DSP's words and queue are polled) */
+	}
 	for (unsigned i = 0; i < 8; i++) {
 		uint32_t who = rd(ipcc.base + IPCC_RECEIVED);
 
@@ -498,10 +505,24 @@ mailbox_wait(uint32_t offset, uint32_t value, uint32_t ms)
 	return rd(aoss.base + offset) == value;
 }
 
+/* Ring a processor: SM7325's IPCC client and signal, or SM7150's APCS shared mailbox bit. */
+static void
+doorbell_send(unsigned client, unsigned signal)
+{
+	need(&ipcc);
+	if (sm7150) {
+		unsigned bit = client == IPCC_AOP ? 0u : signal == IPCC_GLINK ? 24u : 26u;
+
+		wr(ipcc.base + IPCC_SEND, 1u << bit);
+	} else {
+		wr(ipcc.base + IPCC_SEND, client << 16 | signal);
+	}
+}
+
 static void
 ring_aop(void)
 {
-	wr(ipcc.base + IPCC_SEND, IPCC_AOP << 16 | 0);
+	doorbell_send(IPCC_AOP, 0);
 }
 
 /* Linux's qmp_open(), as board/wifi.c does it; what is done already is found done. Under the mailbox's lock. */
@@ -768,7 +789,11 @@ step_survey(void)
 	    smem_item(479, &size) ? "there" : "NOT THERE", smem_item(480, &size) ? "there" : "not there (the DSP makes it)");
 	show_crash_reason();
 	need(&ipcc);
-	printf("adsp: %u: the doorbells say %#x\n", step, rd(ipcc.base + IPCC_RECEIVED));
+	if (sm7150) {
+		printf("adsp: %u: the audio DSP's signals are the APCS mailbox's bits (no received register here)\n", step);
+	} else {
+		printf("adsp: %u: the doorbells say %#x\n", step, rd(ipcc.base + IPCC_RECEIVED));
+	}
 	return smem_partition(SMEM_US, SMEM_ADSP, &size, &size) != 0;
 }
 
@@ -935,7 +960,8 @@ step_firmware(void)
 	struct elf_segment segment;
 	const uint8_t *header;
 	uint64_t size = 0, files = 0;
-	uint32_t count, hashes = 0, lowest = ~0u, highest = 0;
+	uint32_t count, hashes = 0, lowest = ~0u, highest = 0, mem_reloc = ADSP_MEMORY;
+	bool relocate = false;
 
 	announce("find the audio DSP's image in the small image or on the root, and check it against its own header");
 	image_forget();
@@ -951,6 +977,27 @@ step_firmware(void)
 		printf("adsp: %u: adsp.mdt is not such a header (%llu bytes)\n", step, size);
 		goto fail;
 	}
+	/* like Linux's mdt_loader: a segment marked relocatable moves to the start of our memory region */
+	for (uint32_t i = 0; i < count; i++) {
+		mdt_segment(header, i, &segment);
+		if (!mdt_loaded(&segment)) {
+			continue;
+		}
+		if (segment.flags & (1u << 27)) {
+			relocate = true;
+		}
+		if (segment.paddr < lowest) {
+			lowest = segment.paddr;
+		}
+	}
+	if (lowest == ~0u) {
+		printf("adsp: %u: adsp.mdt has no segment to load\n", step);
+		goto fail;
+	}
+	if (relocate) {
+		mem_reloc = lowest;
+	}
+	lowest = ~0u;
 	for (uint32_t i = 0; i < count; i++) {
 		char name[16];
 
@@ -958,19 +1005,31 @@ step_firmware(void)
 		if (!mdt_loaded(&segment)) {
 			continue;
 		}
-		if (!mdt_within(&segment, ADSP_MEMORY, ADSP_MEMORY_SIZE)) {
-			printf("adsp: %u: segment %u (%#x, %#x bytes) is not within the DSP's memory\n", step, i, segment.paddr,
-			    segment.memory_size);
-			goto fail;
-		}
-		for (uint32_t j = 0; j < image.segments; j++) {
-			if (!mdt_apart(segment.paddr - ADSP_MEMORY, segment.memory_size, image.segment[j].at, image.segment[j].memory_size)) {
-				printf("adsp: %u: segment %u (%#x, %#x bytes) is loaded over one before it\n", step, i, segment.paddr,
+		{
+			uint64_t offset = segment.paddr < mem_reloc ? ~0ull : (uint64_t)segment.paddr - mem_reloc;
+
+			if (offset == ~0ull || segment.file_size > segment.memory_size ||
+			    offset > ADSP_MEMORY_SIZE || segment.memory_size > ADSP_MEMORY_SIZE - offset) {
+				printf("adsp: %u: segment %u (%#x, %#x bytes) is not within the DSP's memory\n", step, i, segment.paddr,
 				    segment.memory_size);
 				goto fail;
 			}
+			for (uint32_t j = 0; j < image.segments; j++) {
+				if (!mdt_apart((uint32_t)offset, segment.memory_size, image.segment[j].at,
+				    image.segment[j].memory_size)) {
+					printf("adsp: %u: segment %u (%#x, %#x bytes) is loaded over one before it\n", step, i,
+					    segment.paddr, segment.memory_size);
+					goto fail;
+				}
+			}
+			image.segment[image.segments].at = (uint32_t)offset;
+			if ((uint32_t)offset < lowest) {
+				lowest = (uint32_t)offset;
+			}
+			if ((uint64_t)offset + segment.memory_size > highest) {
+				highest = (uint32_t)((uint64_t)offset + segment.memory_size);
+			}
 		}
-		image.segment[image.segments].at = segment.paddr - ADSP_MEMORY;
 		image.segment[image.segments].file_size = segment.file_size;
 		image.segment[image.segments].memory_size = segment.memory_size;
 		image.segment[image.segments].file = NULL;
@@ -992,21 +1051,19 @@ step_firmware(void)
 			}
 			files += file_size;
 		}
-		lowest = segment.paddr < lowest ? segment.paddr : lowest;
-		highest = segment.paddr + segment.memory_size > highest ? segment.paddr + segment.memory_size : highest;
 		image.segments++;
 	}
-	if (image.segments == 0 || lowest != ADSP_MEMORY || !mdt_header_whole(header, count, size, &hashes)) {
+	if (image.segments == 0 || !mdt_header_whole(header, count, size, &hashes)) {
 		printf("adsp: %u: not what TrustZone takes: %u segments to load, the lowest at %#x; the header file has %llu bytes, "
 		    "the header %u and the hashes %u\n", step, image.segments, lowest, size, 52 + 32 * count, hashes);
 		goto fail;
 	}
 	image.header = header;
 	image.header_size = size;
-	image.size = ((highest + 0xfff) & ~0xfffu) - ADSP_MEMORY;
-	printf("adsp: %u: the image is whole (%s): a header of %llu bytes (%u of hashes), %u segments, %llu bytes of files, %#x "
-	    "bytes of the DSP's %#x from %#x\n", step, from_root ? "from /fw on the root" : "from the small image", size, hashes,
-	    image.segments, files, image.size, ADSP_MEMORY_SIZE, ADSP_MEMORY);
+	image.size = (highest + 0xfffu) & ~0xfffu;
+	printf("adsp: %u: the image is whole (%s%s): a header of %llu bytes (%u of hashes), %u segments, %llu bytes of files, %#x "
+	    "bytes of the DSP's %#x from %#x\n", step, from_root ? "from /fw on the root" : "from the small image",
+	    relocate ? ", relocatable" : "", size, hashes, image.segments, files, image.size, ADSP_MEMORY_SIZE, ADSP_MEMORY);
 	return true;
 fail:
 	image_forget();
@@ -1091,7 +1148,7 @@ dsp_listen(const struct smp2p *theirs)
 		    step, theirs->flags, smp2p_restart_acked);
 		smem_poke(our_item + SMP2P_AT_FLAGS, (ours.flags & ~SMP2P_RESTART_ACK) | (smp2p_restart_acked ? SMP2P_RESTART_ACK : 0));
 		hakios_barrier();
-		wr(ipcc.base + IPCC_SEND, IPCC_LPASS << 16 | IPCC_SMP2P);
+		doorbell_send(IPCC_LPASS, IPCC_SMP2P);
 	}
 }
 
@@ -1129,7 +1186,7 @@ dsp_ask_to_stop(uint32_t bound_ms)
 	snprintf(last_write, sizeof(last_write), "step %u asked the audio DSP to stop", step);
 	smem_poke(value_at, ours.entry[entry].value | DSP_STOP);
 	hakios_barrier();
-	wr(ipcc.base + IPCC_SEND, IPCC_LPASS << 16 | IPCC_SMP2P);
+	doorbell_send(IPCC_LPASS, IPCC_SMP2P);
 	asked = now = now_us();
 	while (now - asked < bound_ms * 1000ull) {
 		if (dsp_words(&theirs) && (dsp_state(&theirs) & (DSP_STOP_ACK | DSP_FATAL))) {
@@ -1144,7 +1201,7 @@ dsp_ask_to_stop(uint32_t bound_ms)
 	    (now - asked) % 1000, state);
 	smem_poke(value_at, ours.entry[entry].value & ~DSP_STOP);
 	hakios_barrier();
-	wr(ipcc.base + IPCC_SEND, IPCC_LPASS << 16 | IPCC_SMP2P);
+	doorbell_send(IPCC_LPASS, IPCC_SMP2P);
 	return (state & DSP_STOP_ACK) != 0;
 }
 
@@ -1169,9 +1226,11 @@ dsp_shutdown(const char *why)
 		return false;
 	}
 	printf("adsp: %u: THE AUDIO DSP IS SHUT DOWN\n", step);
-	need(&ipcc);
-	wr(ipcc.base + IPCC_DISABLE, IPCC_LPASS << 16 | IPCC_SMP2P);
-	wr(ipcc.base + IPCC_DISABLE, IPCC_LPASS << 16 | IPCC_GLINK);   /* (both of the two step 7 listened for) */
+	if (!sm7150) {
+		need(&ipcc);
+		wr(ipcc.base + IPCC_DISABLE, IPCC_LPASS << 16 | IPCC_SMP2P);
+		wr(ipcc.base + IPCC_DISABLE, IPCC_LPASS << 16 | IPCC_GLINK);   /* (both of the two step 7 listened for) */
+	}
 	doorbells();
 	dsp_started = false;
 	mailbox_send("{class: image, res: load_state, name: adsp, val: off}");
@@ -1252,45 +1311,78 @@ segment_word(unsigned s, uint32_t at)
 	return word;
 }
 
+/* A segment written at its place: words of eight where it begins on one, bytes where it does not or at its end. */
+static void
+segment_put(volatile uint8_t *dsp_memory, unsigned s)
+{
+	uint32_t at = image.segment[s].at, size = image.segment[s].memory_size, i = 0;
+
+	if ((at & 7) == 0) {
+		volatile uint64_t *to = (volatile uint64_t *)(dsp_memory + at);
+
+		for (; i + 8 <= size; i += 8) {
+			to[i / 8] = segment_word(s, i);
+		}
+	}
+	for (; i < size; i++) {
+		dsp_memory[at + i] = i < image.segment[s].file_size ? image.segment[s].file[i] : 0;
+	}
+}
+
+/* ... and read back: how many words of eight (or bytes, where it is not written by words) differ. */
+static uint64_t
+segment_check(volatile uint8_t *dsp_memory, unsigned s)
+{
+	uint32_t at = image.segment[s].at, size = image.segment[s].memory_size, i = 0;
+	uint64_t wrong = 0;
+
+	if ((at & 7) == 0) {
+		volatile uint64_t *from = (volatile uint64_t *)(dsp_memory + at);
+
+		for (; i + 8 <= size; i += 8) {
+			wrong += from[i / 8] != segment_word(s, i);
+		}
+	}
+	for (; i < size; i++) {
+		wrong += dsp_memory[at + i] != (i < image.segment[s].file_size ? image.segment[s].file[i] : 0);
+	}
+	return wrong;
+}
+
 static bool
 step_image(void)
 {
-	volatile uint64_t *dsp_memory;
-	uint64_t written = 0, cleared = 0, wrong = 0;
+	volatile uint8_t *dsp_memory;
+	uint64_t written = 0, cleared = 0, wrong = 0, began;
 
 	if (image.segments == 0) {
 		return false;
 	}
 	announce("put the image's segments into the audio DSP's memory (memory of nobody's until TrustZone starts the DSP), "
 	    "with zeroes where a segment is longer than its file, and read them back");
-	dsp_memory = (volatile uint64_t *)ml_io_map_unmappable(ADSP_MEMORY, ADSP_MEMORY_SIZE, VM_WIMG_WCOMB);
+	dsp_memory = (volatile uint8_t *)ml_io_map_unmappable(ADSP_MEMORY, image.size, VM_WIMG_WCOMB);
+	if (dsp_memory == NULL) {
+		printf("adsp: %u: the audio DSP's memory cannot be mapped (%#x bytes at %#x)\n", step, image.size, ADSP_MEMORY);
+		return false;
+	}
 	snprintf(last_write, sizeof(last_write), "step %u wrote the image at %#x", step, ADSP_MEMORY);
+	printf("adsp: %u: the image is mapped at %#llx (%#x bytes)\n", step, (uint64_t)(uintptr_t)dsp_memory, image.size);
+	began = now_us();
 	for (unsigned s = 0; s < image.segments; s++) {
-		volatile uint64_t *to = dsp_memory + image.segment[s].at / 8;
-
-		if ((image.segment[s].at | image.segment[s].memory_size) & 7) {
-			printf("adsp: %u: a segment that does not begin and end at a multiple of eight bytes: not written\n", step);
-			ml_io_unmap((vm_offset_t)dsp_memory, ADSP_MEMORY_SIZE);
-			return false;
-		}
-		for (uint32_t i = 0; i < image.segment[s].memory_size; i += 8) {
-			to[i / 8] = segment_word(s, i);
-		}
+		printf("adsp: %u: segment %u of %u at %#x: %#x bytes of file, %#x of memory\n", step, s + 1, image.segments,
+		    ADSP_MEMORY + image.segment[s].at, image.segment[s].file_size, image.segment[s].memory_size);
+		segment_put(dsp_memory, s);
 		written += image.segment[s].file_size;
 		cleared += image.segment[s].memory_size - image.segment[s].file_size;
 	}
 	hakios_barrier();
 	for (unsigned s = 0; s < image.segments; s++) {
-		volatile uint64_t *from = dsp_memory + image.segment[s].at / 8;
-
-		for (uint32_t i = 0; i < image.segment[s].memory_size; i += 8) {
-			wrong += from[i / 8] != segment_word(s, i);
-		}
+		wrong += segment_check(dsp_memory, s);
 	}
-	printf("adsp: %u: %u segments, %llu bytes written and %llu cleared; read back, %llu words of eight bytes differ\n", step,
-	    image.segments, written, cleared, wrong);
+	printf("adsp: %u: %u segments, %llu bytes written and %llu cleared in %llu ms; read back, %llu words or bytes differ\n", step,
+	    image.segments, written, cleared, (now_us() - began) / 1000, wrong);
 	hakios_barrier();
-	ml_io_unmap((vm_offset_t)dsp_memory, ADSP_MEMORY_SIZE);
+	ml_io_unmap((vm_offset_t)dsp_memory, image.size);
 	image_written = wrong == 0;
 	image_forget();                         /* (it is in the DSP's memory now: what was read of the root, given back) */
 	return image_written;
@@ -1302,20 +1394,23 @@ static struct block smem_lock = { "shared memory's lock", 0, 0x1000 }; /* where:
 #define LOCK_OWNER              0x000
 #define LOCK_US                 1u
 
-/* Our item made in the partition, as Linux's qcom_smem_alloc_private() makes one (board/wifi.c: our_item_make()). */
+/*
+ * An item made in the partition, as Linux's qcom_smem_alloc_private() makes one (board/wifi.c: our_item_make()).
+ * Returns true when the item is there afterwards (whether made here or already present with at least `bytes').
+ */
 static bool
-our_item_make(uint32_t partition)
+smem_item_make(uint32_t partition, uint32_t item, uint32_t bytes)
 {
 	struct smem_partition header;
 	struct smem_entry entry;
-	const uint32_t item_size = (sizeof(struct smp2p) + 7) & ~7u, need_bytes = sizeof(entry) + item_size;
+	const uint32_t item_size = (bytes + 7) & ~7u, padding = item_size - bytes, need_bytes = sizeof(entry) + item_size;
 	uint32_t owner = ~0u, at;
-	bool made = false;
+	bool made = false, found = false;
 
 	lck_mtx_lock(&hakios_smem_alloc_lock);         /* (the Wi-Fi's start allocates under the same hardware lock) */
 	need(&smem_lock);
 	printf("adsp: %u: about to take the lock (%#x), write an entry for item %u with %u bytes behind it at the partition's mark, "
-	    "move the mark by %u, and release the lock\n", step, smem_lock.phys + LOCK_OWNER, ITEM_SMP2P_OURS, item_size, need_bytes);
+	    "move the mark by %u, and release the lock\n", step, smem_lock.phys + LOCK_OWNER, item, item_size, need_bytes);
 	snprintf(last_write, sizeof(last_write), "step %u took the shared memory's lock", step);
 	for (uint32_t ms = 0; ms <= 1000; ms++) {
 		wr(smem_lock.base + LOCK_OWNER, LOCK_US);
@@ -1336,24 +1431,36 @@ our_item_make(uint32_t partition)
 		goto out;
 	}
 	for (at = sizeof(header); at < header.free_uncached;) {
-		if (!smem_peek(partition + at, &entry, sizeof(entry)) || entry.canary != SMEM_CANARY || entry.item == ITEM_SMP2P_OURS ||
-		    entry.size > header.size) {
+		if (!smem_peek(partition + at, &entry, sizeof(entry)) || entry.canary != SMEM_CANARY || entry.size > header.size) {
+			break;
+		}
+		if (entry.item == item) {
+			if (entry.size - entry.padding_data < bytes) {
+				printf("adsp: %u: item %u is there with %u bytes, %u wanted: not used\n", step, item,
+				    entry.size - entry.padding_data, bytes);
+				goto out;
+			}
+			found = made = true;
 			break;
 		}
 		at += sizeof(entry) + entry.padding_header + entry.size;
 	}
+	if (found) {
+		printf("adsp: %u: item %u is already there, at +%#x, %u bytes\n", step, item, at, entry.size - entry.padding_data);
+		goto out;
+	}
 	if (at != header.free_uncached) {
-		printf("adsp: %u: the partition's entries do not end at its mark (+%#x, the mark is +%#x), or the item has appeared: "
-		    "nothing is written\n", step, at, header.free_uncached);
+		printf("adsp: %u: the partition's entries do not end at its mark (+%#x, the mark is +%#x): nothing is written\n", step,
+		    at, header.free_uncached);
 		goto out;
 	}
 	if (at + need_bytes > header.free_cached) {
 		printf("adsp: %u: no room: %u bytes wanted, %u free: nothing is written\n", step, need_bytes, header.free_cached - at);
 		goto out;
 	}
-	smem_poke(partition + at, SMEM_CANARY | ITEM_SMP2P_OURS << 16);
+	smem_poke(partition + at, SMEM_CANARY | item << 16);
 	smem_poke(partition + at + 4, item_size);
-	smem_poke(partition + at + 8, item_size - (uint32_t)sizeof(struct smp2p));
+	smem_poke(partition + at + 8, padding);
 	smem_poke(partition + at + 12, 0);
 	hakios_barrier();
 	smem_poke(partition + __offsetof(struct smem_partition, free_uncached), at + need_bytes);
@@ -1365,6 +1472,8 @@ out:
 	lck_mtx_unlock(&hakios_smem_alloc_lock);
 	return made;
 }
+
+static bool glink_make(uint32_t partition);
 
 static void glink_reset(void);
 
@@ -1386,7 +1495,7 @@ step_our_item(void)
 		printf("adsp: %u: item %u is there, at %#lx: a kernel before this one made it, and it is used again\n", step,
 		    ITEM_SMP2P_OURS, SMEM_PHYS + our_item);
 	} else {
-		if (!our_item_make(partition)) {
+		if (!smem_item_make(partition, ITEM_SMP2P_OURS, sizeof(struct smp2p))) {
 			return false;
 		}
 		our_item = our_item_find();
@@ -1415,12 +1524,15 @@ step_our_item(void)
 	hakios_barrier();
 	smp2p_agreed = smp2p_restart_acks = smp2p_restart_acked = false;
 	need(&ipcc);
-	wr(ipcc.base + IPCC_SEND, IPCC_LPASS << 16 | IPCC_SMP2P);
+	doorbell_send(IPCC_LPASS, IPCC_SMP2P);
 	if (!smem_peek(our_item, &ours, sizeof(ours)) || ours.magic != SMP2P_MAGIC || smp2p_entry(&ours, OUR_ENTRY_STOP) < 0) {
 		printf("adsp: %u: OUR ITEM DOES NOT READ BACK AS WRITTEN\n", step);
 		return false;
 	}
 	show_words("our item reads back", &ours);
+	if (!glink_make(partition)) {
+		return false;
+	}
 	glink_reset();
 	return true;
 }
@@ -1453,12 +1565,14 @@ step_start(void)
 	have = dsp_words(&last);
 	announce("listen for the audio DSP's doorbells, ask RPMh for its rails, tell the always-on processor that its image is "
 	    "loaded, and ask TrustZone to authenticate the image and let the DSP out of reset");
-	need(&ipcc);
-	for (unsigned i = 0; i < 8 && (rang = rd(ipcc.base + IPCC_RECEIVED)) != IPCC_NOBODY && rang >> 16 == IPCC_LPASS; i++) {
-		put(&ipcc, "heard", IPCC_CLEAR, rang);
+	if (!sm7150) {
+		need(&ipcc);
+		for (unsigned i = 0; i < 8 && (rang = rd(ipcc.base + IPCC_RECEIVED)) != IPCC_NOBODY && rang >> 16 == IPCC_LPASS; i++) {
+			put(&ipcc, "heard", IPCC_CLEAR, rang);
+		}
+		put(&ipcc, "listened for", IPCC_ENABLE, IPCC_LPASS << 16 | IPCC_SMP2P);
+		put(&ipcc, "listened for", IPCC_ENABLE, IPCC_LPASS << 16 | IPCC_GLINK);
 	}
-	put(&ipcc, "listened for", IPCC_ENABLE, IPCC_LPASS << 16 | IPCC_SMP2P);
-	put(&ipcc, "listened for", IPCC_ENABLE, IPCC_LPASS << 16 | IPCC_GLINK);
 	bzero(&doorbell, sizeof(doorbell));
 	lck_mtx_lock(&dsp_lock);
 	if (!rails(384)) {
@@ -1573,9 +1687,6 @@ step_start(void)
 
 /* ---- GLINK (board/wifi.c; items 478 to 480 of our partition with the audio DSP) ------------------- */
 
-#define ITEM_GLINK_DESCRIPTOR   478
-#define ITEM_GLINK_OUR_QUEUE    479
-#define ITEM_GLINK_THEIR_QUEUE  480
 #include "glink_queue.h"             /* the descriptor's words, and the arithmetic of the two queues' marks */
 
 #define GLINK_INTENT_REUSE      1u
@@ -1684,6 +1795,47 @@ glink_reset(void)
 	}
 }
 
+/*
+ * The GLINK SMEM transport's items that are ours to make, before the DSP starts (Linux's qcom_glink_smem_register()):
+ * the descriptor (478, 32 bytes: four marks) and our queue (479, 16 KB). The DSP makes its own queue (480) and fills
+ * the descriptor's two marks for it when it starts.
+ */
+static bool
+glink_make(uint32_t partition)
+{
+	struct smem_item found;
+	uint32_t size = 0, at, cacheline = 0, part_size = 0;
+
+	if (smem_item(ITEM_GLINK_DESCRIPTOR, &size) == 0 && !smem_item_make(partition, ITEM_GLINK_DESCRIPTOR, 32)) {
+		return false;
+	}
+	if (smem_item(ITEM_GLINK_OUR_QUEUE, &size) == 0 && !smem_item_make(partition, ITEM_GLINK_OUR_QUEUE, 16384)) {
+		return false;
+	}
+	at = smem_item(ITEM_GLINK_DESCRIPTOR, &size);
+	if (at == 0 || size != 32) {
+		printf("adsp: %u: GLINK's descriptor is not 32 bytes after making it (at %#x, %u bytes)\n", step, at, size);
+		return false;
+	}
+	for (uint32_t i = 0; i < 32; i += 4) {
+		smem_poke(at + i, 0);
+	}
+	at = smem_item(ITEM_GLINK_OUR_QUEUE, &size);
+	if (at == 0 || size < GLINK_SMALLEST_QUEUE) {
+		printf("adsp: %u: our GLINK queue is not there or too small after making it (at %#x, %u bytes)\n", step, at, size);
+		return false;
+	}
+	for (uint32_t i = 0; i < size; i += 4) {
+		smem_poke(at + i, 0);
+	}
+	hakios_barrier();
+	(void)smem_partition(SMEM_US, SMEM_ADSP, &cacheline, &part_size);
+	(void)found;
+	printf("adsp: %u: GLINK's items are ready: descriptor %#x (32 bytes), our queue %#x (%u bytes)\n", step,
+	    smem_item(ITEM_GLINK_DESCRIPTOR, &size), smem_item(ITEM_GLINK_OUR_QUEUE, &size), size);
+	return true;
+}
+
 static uint32_t
 glink_waiting(void)
 {
@@ -1731,7 +1883,7 @@ glink_put(const void *first, uint32_t first_length, const void *second, uint32_t
 	hakios_barrier();
 	smem_poke(glink.descriptor + GLINK_OUR_HEAD, glink_queue_after(head, padded, glink.ours_size));
 	hakios_barrier();
-	wr(ipcc.base + IPCC_SEND, IPCC_LPASS << 16 | IPCC_GLINK);
+	doorbell_send(IPCC_LPASS, IPCC_GLINK);
 	glink.said++;
 	return true;
 }
@@ -2000,7 +2152,7 @@ glink_pump(void)
 		}
 		case GLINK_READ_NOTIFY:
 			glink_advance(length);
-			wr(ipcc.base + IPCC_SEND, IPCC_LPASS << 16 | IPCC_GLINK);
+			doorbell_send(IPCC_LPASS, IPCC_GLINK);
 			break;
 		case GLINK_CLOSE:
 			glink_advance(length);
@@ -3353,6 +3505,11 @@ hakios_adsp_init(void)
 	rsc.phys = board->rpmh.rsc;
 	aoss.phys = board->ipc.aoss;
 	ipcc.phys = board->ipc.ipcc;
+	if (hakios_board_has(HAKIOS_HAS_MODEM_SM7150) && !hakios_board_has(HAKIOS_HAS_MODEM_SM7325)) {
+		sm7150 = true;
+		ipcc.phys = 0x17c00000u;
+		ipcc.size = 0x1000u;
+	}
 	smem_lock.phys = board->ipc.smem_lock;
 	adsp_firmware = board->adsp.firmware;
 	adsp_memory = board->adsp.memory;

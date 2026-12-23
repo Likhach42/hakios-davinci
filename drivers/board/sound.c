@@ -99,6 +99,8 @@ extern lck_mtx_t hakios_smmu_lock;
 static LCK_GRP_DECLARE(sound_lock_group, "hakios-sound");
 static LCK_MTX_DECLARE(sound_lock, &sound_lock_group);  /* the path being set up or taken down */
 
+#define TFA_AMP                 (hakios_board_has(HAKIOS_HAS_SPEAKER_TFA9874))
+#define AW_AMP                  (hakios_board_has(HAKIOS_HAS_SPEAKER_AW88261))
 static uint32_t level, seconds = 3, below = 240, pause_ms = 1000, gain = HAKIOS_GUARD_MAX_GAIN;
 static uint32_t guard_as = UINT32_MAX;  /* boot-arg sound_guard_as=N: the guard reckons the amplifiers at most N under (a test) */
 static char last_write[96] = "nothing written";
@@ -194,6 +196,13 @@ static bool pins_taken;
 static void
 pins_on(void)
 {
+	if (TFA_AMP) {
+		/* the TFA9874's primary MI2S, as stock's active state has it: gpio51 (data out) output-high, gpio52 input */
+		tdm_pins[2].cfg = CFG_8MA;
+		tdm_pins[2].io = 0;
+		tdm_pins[3].cfg = CFG_8MA | CFG_OUTPUT;
+		tdm_pins[3].io = 2;
+	}
 	for (unsigned i = 0; i < TDM_PINS; i++) {
 		tdm_pins[i].pin = hakios_board()->speaker.sound_pin[i];
 		snprintf(tdm_pins[i].name, sizeof(tdm_pins[i].name), "gpio%u (%s)", tdm_pins[i].pin, tdm_pins[i].what);
@@ -298,6 +307,7 @@ command(const char *what, uint8_t service, uint16_t port, uint32_t opcode, const
 #define AFE_PORT_CMD_SET_PARAM_V2               0x000100efu
 #define AFE_SVC_CMD_SET_PARAM                   0x000100f3u
 #define AFE_MODULE_AUDIO_DEV_INTERFACE          0x0001020cu
+#define AFE_PARAM_ID_I2S_CONFIG                 0x0001020du
 #define AFE_PARAM_ID_TDM_CONFIG                 0x0001029du
 #define AFE_MODULE_TDM                          0x0001028au
 #define AFE_PARAM_ID_PORT_SLOT_MAPPING_CONFIG   0x00010297u
@@ -314,16 +324,26 @@ command(const char *what, uint8_t service, uint16_t port, uint32_t opcode, const
  * vendor's kernel has it, the port's number + 0x100).
  */
 #define TDM                     ((uint32_t)hakios_board()->speaker.tdm)
-#define PORT                    (0x9000u + 0x10u * TDM)         /* *_TDM_RX_0 */
+#define PORT                    (TFA_AMP ? 0x1000u : (0x9000u + 0x10u * TDM))     /* PRIMARY_MI2S_RX or *_TDM_RX_0 */
 #define GROUP                   (PORT + 0x100u)                 /* *_TDM_RX */
 #define GROUP_OTHER_PORT        (PORT + 2u)                     /* *_TDM_RX_1 */
 #define PORT_INVALID            0xffff
-#define CLOCK_TDM_IBIT          (0x200u + 2u * TDM)             /* Q6AFE_LPASS_CLK_ID_*_TDM_IBIT */
+#define CLOCK_IBIT              (TFA_AMP ? 0x100u : (0x200u + 2u * TDM))        /* PRI_MI2S_IBIT or *_TDM_IBIT */
+#define CLOCK_COUPLE_NO         1
 #define CLOCK_INVERT_COUPLE_NO  4
 #define RATE                    48000
 #define SLOTS                   2
 #define SLOT_BITS               32
 #define PORT_BITS               32              /* the mixer path's S32_LE */
+#define MI2S_BITS               16
+#define MI2S_BCLK               (RATE * MI2S_BITS * SLOTS)
+
+struct afe_i2s {
+	uint32_t version;
+	uint16_t bit_width, channel_mode, mono_stereo, ws_src;
+	uint32_t rate;
+	uint16_t data_format, reserved;
+} __attribute__((packed));
 
 struct afe_param {
 	uint32_t module, param;
@@ -401,15 +421,36 @@ static bool clock_on, group_on, port_on;
 static bool
 afe_clock(bool on)
 {
-	struct afe_clock_set clock = { 1, CLOCK_TDM_IBIT, RATE * SLOT_BITS * SLOTS, CLOCK_INVERT_COUPLE_NO, 0, on };
+	struct afe_clock_set clock = { 1, CLOCK_IBIT, TFA_AMP ? MI2S_BCLK : RATE * SLOT_BITS * SLOTS,
+		                       TFA_AMP ? CLOCK_COUPLE_NO : CLOCK_INVERT_COUPLE_NO, 0, on };
 
-	return afe_service_param(on ? "the TDM bit clock at 3.072 MHz, on" : "the TDM bit clock, off", AFE_MODULE_CLOCK_SET,
+	return afe_service_param(TFA_AMP ? (on ? "the MI2S bit clock at 1.536 MHz, on" : "the MI2S bit clock, off") :
+	           (on ? "the TDM bit clock at 3.072 MHz, on" : "the TDM bit clock, off"), AFE_MODULE_CLOCK_SET,
 	           AFE_PARAM_ID_CLOCK_SET, &clock, sizeof(clock));
 }
 
 static bool
 afe_on(void)
 {
+	uint16_t start[2] = { PORT, 0 };
+
+	if (TFA_AMP) {
+		struct afe_i2s i2s = { 1, MI2S_BITS, 1 /* AFE_PORT_I2S_SD0 */, 1 /* stereo */, 1 /* internal WS */, RATE, 0, 0 };
+
+		say("sound: the amplifier's MI2S interface: PRIMARY_MI2S_RX, port %#x, bit clock %#x at %u Hz, SD0, 16-bit stereo\n",
+		    PORT, CLOCK_IBIT, MI2S_BCLK);
+		announce("the DSP is asked for the MI2S bit clock, the I2S config of the port and its start (AFE)");
+		clock_on = afe_clock(true);
+		if (!clock_on) {
+			return false;
+		}
+		if (!afe_port_param("the MI2S port: 2 channels of 16 bits at 48 kHz, SD0, internal WS, linear PCM",
+		    AFE_MODULE_AUDIO_DEV_INTERFACE, AFE_PARAM_ID_I2S_CONFIG, &i2s, sizeof(i2s))) {
+			return false;
+		}
+		port_on = command("the MI2S port, started", APR_SVC_AFE, 0, AFE_PORT_CMD_DEVICE_START, start, sizeof(start), 0, NULL);
+		return port_on;
+	}
 	struct afe_group_tdm group = {
 		.version = 1, .group = GROUP, .ports = { PORT, GROUP_OTHER_PORT, PORT_INVALID, PORT_INVALID, PORT_INVALID,
 		                                         PORT_INVALID, PORT_INVALID, PORT_INVALID },
@@ -422,10 +463,9 @@ afe_on(void)
 	};
 	struct afe_slot_mapping mapping = { .version = 1, .channels = 2, .bits = PORT_BITS, .align = 0,
 		                            .offsets = { 0, 4, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff } };
-	uint16_t start[2] = { PORT, 0 };
 
 	say("sound: the amplifiers' TDM interface: %u (speaker { } tdm), its port %#x in group %#x (with %#x), its bit clock %#x\n", TDM,
-	    PORT, GROUP, GROUP_OTHER_PORT, CLOCK_TDM_IBIT);
+	    PORT, GROUP, GROUP_OTHER_PORT, CLOCK_IBIT);
 	announce("the DSP is asked for the TDM interface's bit clock, the group, the port and its start (AFE)");
 	clock_on = afe_clock(true);
 	if (!clock_on) {
@@ -731,6 +771,17 @@ hakios_audio_dsp_memory(uintptr_t *memory, uint64_t *dsp_address, uint32_t *byte
 {
 	bool ok;
 
+	/*
+	 * The sound's own start sets this; the microphones may start without it (sound=0), and the SMMU
+	 * block must be known before shared_get() looks at its registers.
+	 */
+	if (apps_smmu.phys == 0) {
+		apps_smmu.phys = hakios_board()->smmu.apps;
+	}
+	if (apps_smmu.phys == 0 || hakios_board()->smmu.audio_stream[0] == 0) {
+		say("sound: no SMMU or audio stream for the DSP's memory (smmu { })\n");
+		return false;
+	}
 	lck_mtx_lock(&hakios_smmu_lock);
 	ok = shared_get(1);
 	lck_mtx_unlock(&hakios_smmu_lock);
@@ -1428,13 +1479,15 @@ sound_thread(__unused void *parameter, __unused wait_result_t result)
 		    "the port and a stream with a test tone, the amplifiers off" :
 		    "the port, a stream with a test tone, and the amplifiers", seconds);
 	}
-	if (level >= 3) {
+	if (level >= 3 && AW_AMP) {
 		acf = hakios_adsp_fw_file("aw882xx_acf.bin", &acf_size);
 		if (acf == NULL) {
 			say("sound: no aw882xx_acf.bin in fw/ of the small image nor /fw of the root: put the phone's "
 			    "/vendor/firmware/aw882xx_acf.bin into firmware/BOARD/fw/ (iOS 26/27) or fw-audio/ (16.5)\n");
 			goto out;
 		}
+	} else if (level >= 3 && TFA_AMP) {
+		say("sound: the TFA9874 needs no ACF profile: its registers are set up by board/speaker.c\n");
 	}
 	if (level >= 2) {
 		lck_mtx_lock(&hakios_smmu_lock);
@@ -1537,18 +1590,18 @@ hakios_sound_dsp_up(void)
 	if (!PE_parse_boot_argn("sound", &level, sizeof(level)) || level == 0) {
 		return;
 	}
-	if (!hakios_board_has(HAKIOS_HAS_SPEAKER_AW88261)) {
+	if (!AW_AMP && !TFA_AMP) {
 		/* what the DSP is told here is for those amplifiers and their wiring */
-		say("sound: disabled: this board's board.dts lists no \"speaker-aw88261\"\n");
+		say("sound: disabled: this board's board.dts lists no \"speaker-aw88261\" or \"speaker-tfa9874\"\n");
 		level = 0;
 		return;
 	}
-	if (hakios_board()->pins.tlmm == 0 || hakios_board()->smmu.apps == 0) {
-		say("sound: disabled: the SoC file does not say where the pins and the SMMU are (pins { }, smmu { })\n");
+	if (hakios_board()->pins.tlmm == 0 || hakios_board()->smmu.apps == 0 || hakios_board()->smmu.audio_stream[0] == 0) {
+		say("sound: disabled: the SoC file does not say where the pins, the SMMU and its audio stream are (pins { }, smmu { })\n");
 		level = 0;
 		return;
 	}
-	tlmm.phys = hakios_board()->pins.tlmm;
+	tlmm.phys = TFA_AMP && hakios_board()->pins.tlmm_west != 0 ? hakios_board()->pins.tlmm_west : hakios_board()->pins.tlmm;
 	apps_smmu.phys = hakios_board()->smmu.apps;
 	if (level > 4) {
 		level = 4;

@@ -971,50 +971,55 @@ codec_close(void)
 	mic = -1;
 }
 
-static void
-codec_read_mono(int16_t *samples, UInt32 frames)
-{
-	ssize_t got = mic >= 0 ? read(mic, samples, (size_t)frames * 2) : -1;
-	UInt32 have = got > 0 ? (UInt32)got / 2 : 0;
-
-	/* (said when the input stops: this is the I/O thread, which must not wait on the log) */
-	if (have > 0 && mic_heard == 0) {
-		mic_first = mic_frames;
-	}
-	for (UInt32 i = 0; i < have; i++) {
-		int v = samples[i] < 0 ? -samples[i] : samples[i];
-
-		mic_peak = v > mic_peak ? v : mic_peak;
-	}
-	if (have < frames) {
-		memset(samples + have, 0, (size_t)(frames - have) * 2);
-		mic_short += mic_heard > 0;
-	}
-	mic_frames += frames;
-	mic_heard += have;
-}
-
-/* the codec's input: the microphone's samples in each of its CODEC_CHANNELS channels */
+/*
+ * the codec's input: /dev/hakios-mic gives 16-bit stereo frames at 48 kHz, left = the bottom
+ * microphone (ADC1/AMIC1), right = the top one (ADC2/AMIC3). On iOS 27 the codec has four input
+ * channels, the product's four microphones: imic (0) and lmic (3) are the bottom microphone,
+ * smic (1) and fmic (2) the top one.
+ */
 static void
 codec_read(int16_t *samples, UInt32 frames)
 {
-#if CODEC_CHANNELS > 1
-	static int16_t mono[4096];
+	static int16_t stereo[4096 * 2];
 
 	for (UInt32 done = 0; done < frames;) {
 		UInt32 n = frames - done < 4096 ? frames - done : 4096;
+		ssize_t got = mic >= 0 ? read(mic, stereo, (size_t)n * 4) : -1;
+		UInt32 have = got > 0 ? (UInt32)got / 4 : 0;
 
-		codec_read_mono(mono, n);
-		for (UInt32 i = 0; i < n; i++) {
-			for (UInt32 c = 0; c < CODEC_CHANNELS; c++) {
-				samples[(done + i) * CODEC_CHANNELS + c] = mono[i];
+		if (have > 0 && mic_heard == 0) {
+			mic_first = mic_frames;
+		}
+		for (UInt32 i = 0; i < have; i++) {
+			int b = stereo[2 * i] < 0 ? -stereo[2 * i] : stereo[2 * i];
+			int t = stereo[2 * i + 1] < 0 ? -stereo[2 * i + 1] : stereo[2 * i + 1];
+
+			if (b > mic_peak) {
+				mic_peak = b;
+			}
+			if (t > mic_peak) {
+				mic_peak = t;
 			}
 		}
+		for (UInt32 i = 0; i < have; i++) {
+			for (UInt32 c = 0; c < CODEC_CHANNELS; c++) {
+#if CODEC_CHANNELS > 1
+				int top = c == 1 || c == 2;     /* smic, fmic: the top microphone */
+
+				samples[(done + i) * CODEC_CHANNELS + c] = top ? stereo[2 * i + 1] : stereo[2 * i];
+#else
+				samples[(done + i) * CODEC_CHANNELS + c] = stereo[2 * i];
+#endif
+			}
+		}
+		if (have < n) {
+			memset(samples + (done + have) * CODEC_CHANNELS, 0, (size_t)(n - have) * CODEC_CHANNELS * 2);
+			mic_short += mic_heard > 0;
+		}
+		mic_frames += n;
+		mic_heard += have;
 		done += n;
 	}
-#else
-	codec_read_mono(samples, frames);
-#endif
 }
 
 static void haptic_open(void);

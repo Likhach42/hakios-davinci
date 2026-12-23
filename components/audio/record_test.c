@@ -85,7 +85,7 @@ ports(const char *what, id list)
 
 /* The audio session, set up for recording; false if it will not be. */
 static bool
-session_up(void)
+session_up(const char *mode_name)
 {
 	id session = send((id)objc_getClass("AVAudioSession"), "sharedInstance"), error = NULL;
 	id category = constant(AVFAUDIO, "AVAudioSessionCategoryPlayAndRecord");
@@ -106,6 +106,15 @@ session_up(void)
 	printf("record_test: the category play-and-record: %s%s\n", ok ? "set" : "NOT SET: ", ok ? "" : text(error));
 	if (!ok) {
 		return false;
+	}
+	if (mode_name != NULL) {
+		id mode = constant(AVFAUDIO, mode_name);
+
+		ok = mode != NULL && ((BOOL (*)(id, SEL, id, id *))objc_msgSend)(session, sel_registerName("setMode:error:"), mode, &error);
+		printf("record_test: the mode %s: %s%s\n", mode_name, ok ? "set" : "NOT SET: ", ok ? "" : text(error));
+		if (!ok) {
+			return false;
+		}
 	}
 	ok = ((BOOL (*)(id, SEL, BOOL, id *))objc_msgSend)(session, sel_registerName("setAllowHapticsAndSystemSoundsDuringRecording:error:"),
 	    YES, &error);
@@ -273,7 +282,7 @@ main(int argc, char **argv)
 		vibrate_at = atof(argv[3]);
 	}
 	seconds = seconds < 1 ? 1 : seconds > 60 ? 60 : seconds;
-	if (!session_up()) {
+	if (!session_up(argc > 4 && strcmp(argv[4], "video") == 0 ? "AVAudioSessionModeVideoRecording" : NULL)) {
 		return 1;
 	}
 	keys[0] = CFSTR("AVFormatIDKey");
@@ -322,6 +331,6 @@ main(int argc, char **argv)
 	}
 	printf("\n");
 	send(recorder, "stop");
-	usleep(300000);
+	usleep(1500000);                /* (the audio server closes and flushes the file asynchronously) */
 	return analyse(seconds, vibrate_at);
 }
