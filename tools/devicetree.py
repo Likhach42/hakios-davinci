@@ -546,10 +546,13 @@ def from_dts(text, panel=None):
                                  'the part drivers) takes the first set for an active one, and would not work here')
         # the Adreno's blocks, by the names their reg entries have (qcom,kgsl-3d0 and qcom,gmu), and the
         # three that are nodes of their own
-        for key, name in (('gpu', 'kgsl_3d0_reg_memory'), ('cx_misc', 'cx_misc'), ('rscc', 'rscc'),
-                          ('gmu', 'kgsl_gmu_reg'), ('pdc', 'kgsl_gmu_pdc_cfg')):
-            if reg_named(node, name):
-                adreno.setdefault(key, reg_named(node, name))
+        for key, names in (('gpu', ('kgsl_3d0_reg_memory',)), ('cx_misc', ('cx_misc', 'cx_mem')), ('rscc', ('rscc',)),
+                           ('gmu', ('kgsl_gmu_reg', 'gmu')), ('pdc', ('kgsl_gmu_pdc_cfg', 'gmu_pdc')),
+                           ('pdc_seq', ('kgsl_gmu_pdc_seq', 'gmu_pdc_seq'))):
+            for name in names:
+                if reg_named(node, name):
+                    adreno.setdefault(key, reg_named(node, name))
+                    break
         if any(re.fullmatch(r'qcom,.*-gpucc(-.*)?|qcom,gpucc-.*', c) for c in compatible) and unit_address(node):
             adreno['gpucc'] = unit_address(node)
         if (re.fullmatch(r'kgsl-smmu@[0-9a-fA-F]+', node.name) or 'kgsl_smmu' in node.labels) and unit_address(node):
@@ -607,6 +610,8 @@ def from_dts(text, panel=None):
     wanted = ('gpu', 'gmu', 'gpucc', 'cx_misc', 'rscc', 'smmu', 'pdc', 'qfprom')
     if all(key in adreno for key in wanted):
         soc['adreno'] = {key: adreno[key] for key in wanted}
+        if 'pdc_seq' in adreno:
+            soc['adreno']['pdc_seq'] = adreno['pdc_seq']
     elif any(key in adreno for key in ('gpu', 'gmu', 'smmu')):
         notes.append("the GPU's blocks were not all found (missing: " + ', '.join(k for k in wanted if k not in adreno) +
                      '): [adreno] is left out; fill it in from arch/arm64/boot/dts/_template/soc.dtsi for the feature "gpu-a660"')
@@ -662,7 +667,7 @@ def from_dts(text, panel=None):
                 light['restore'] = start[0]
             light['bytes'] = 2 if light['max'] > 255 else 1
             if light['bytes'] == 2:
-                light['byte_order'] = 'msb-first' if 'qcom,mdss-dsi-bl-inverted-dbv' in props else 'lsb-first'
+                light['byte_order'] = 'lsb-first' if 'qcom,mdss-dsi-bl-inverted-dbv' in props else 'msb-first'
             if not low or not high:
                 notes.append('the panel names no brightness range (qcom,mdss-dsi-bl-min/max-level): guessed')
         else:

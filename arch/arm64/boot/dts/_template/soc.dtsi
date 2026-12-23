@@ -41,6 +41,8 @@
 		tlmm = <0x0f100000>;            // where GPIO 0's registers are; GPIO n's are 0x1000 n further. The pin
 		                                // controller's node (qcom,CODENAME-pinctrl): in Linux's trees its reg; in
 		                                // the vendor's, whose reg is the whole 16 MiB block, 0x100000 above it
+		tlmm-south = <0x0>;            // a SoC whose pins are in more than one TLMM tile (SM7150) says where the
+		tlmm-west = <0x0>;             // others are; a driver chooses the tile its pins belong to. Optional
 	};
 
 	// The PMIC arbiter (qcom,spmi-pmic-arb), by its reg-names: for the features "buttons-pmic",
@@ -68,8 +70,8 @@
 		apps = <0x15000000>;            // apps_smmu (the vendor's apps-smmu@15000000; Linux's iommu@15000000)
 		audio-stream = <0x1801 0x0>;    // for "speaker-aw88261": the stream the audio DSP reads our samples on,
 		                                // ID and mask: the iommus of qcom,msm-audio-ion
-		wifi-stream = <0x1c00 0x1>;     // for "wifi-wcn6750": the Wi-Fi DSP's (the iommus of qcom,wpss or its
-		                                // remoteproc node)
+		wifi-stream = <0x1c00 0x1>;     // for "wifi-wcn6750" (the Wi-Fi DSP's) or "wifi-wcn3990" (the SNOC
+		                                // master's): the iommus of qcom,wpss or the Wi-Fi node
 		camera-stream = <0x800 0x4e0>;  // for "camera-sm7325": the IFEs' (the iommus of msm_cam_smmu_ife)
 	};
 
@@ -164,6 +166,7 @@
 		rscc = <0x03de0000>;            // qcom,kgsl-3d0, reg "rscc"
 		smmu = <0x03da0000>;            // the GPU's SMMU (kgsl-smmu)
 		pdc = <0x0b290000>;             // qcom,gmu, reg "kgsl_gmu_pdc_cfg"
+		pdc-seq = <0x0b490000>;         // qcom,gmu, reg "kgsl_gmu_pdc_seq": the PDC's program memory; needed by legacy-gmu
 		qfprom = <0x00780000>;          // the fuses (qfprom), where the board's gpu { } speed-fuse and gaming-fuse are
 		tsens = <0x0c265000>;           // optional: the TSENS controller with the GPU's sensors, read once a minute
 	};
@@ -201,6 +204,7 @@
 		gic-redist-size = <0x100000>;   // optional: the redistributors' region; 1 MB (eight cores) if left out
 		gic-redist-stride = <0x20000>;  // optional: the distance between redistributors; as the GIC says if left out
 		uart = <0x09000000>;            // optional: a PL011 for the kernel's serial console (the emulator has one)
+		restart-reason = <0x146aa65c>;  // optional: the SoC's IMEM restart-reason word (loader's reboot reason write)
 		cores = <8>;                    // the cpu@ nodes
 		core-shift = <8>;               // where the core's number is in its reg: 8 for 0x000, 0x100 ..., 0 for 0, 1 ...
 		small-cores = <0x0f>;           // optional: a bit for each core of the lowest capacity-dmips-mhz

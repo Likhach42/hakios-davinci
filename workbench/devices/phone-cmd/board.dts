@@ -20,7 +20,7 @@
 		max = <2047>;                   // qcom,mdss-dsi-bl-max-level
 		restore = <0x133>;              // qcom,mdss-brightness-init-level: what the loader is handed back
 		bytes = <2>;
-		byte-order = "msb-first";       // qcom,mdss-dsi-bl-inverted-dbv
+		byte-order = "msb-first";       // (no qcom,mdss-dsi-bl-inverted-dbv)
 	};
 
 	// The slowest each group of cores is held back to when hot (Documentation/thermal.md): small, big, prime.

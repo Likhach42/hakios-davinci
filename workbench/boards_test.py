@@ -66,7 +66,7 @@ BOARD = '''/ {
 		min = <1>;
 		max = <2047>;
 		bytes = <2>;
-		byte-order = "msb-first";
+		byte-order = "lsb-first";
 	};
 	thermal {
 		floor-mhz = <1000 1100 1100>;
@@ -404,7 +404,7 @@ class Check(Sandbox):
             (self.board, 'max = <2047>;', 'max = <1>;', 'min must be below max'),
             (self.board, 'max = <2047>;\n', '', 'type "dcs" needs "max"'),
             (self.board, 'max = <2047>;', 'max = <70000>;', 'max does not fit in 2 byte'),
-            (self.board, 'byte-order = "msb-first";\n', '', 'two bytes need "byte-order"'),
+            (self.board, 'byte-order = "lsb-first";\n', '', 'two bytes need "byte-order"'),
             (self.board, 'panel-mode = "command";', 'panel-mode = "sideways";', 'one of command, video'),
             (self.board, 'min = <1>;', 'min = "one";', 'int expected'),
             (self.board, 'min = <1>;', 'min = <1>;\n\t\tbrightness = <5>;', 'unknown key "brightness"'),
@@ -436,7 +436,8 @@ class Check(Sandbox):
             (self.board, 'floor-mhz = <1000 1100 1100>;', 'floor-mhz = <1000 1100>;', 'one value for each of the 3 groups'),
             (self.soc, 'psci = "smc";', 'psci = "telepathy";', 'one of smc, hvc'),
             (self.board, '"cpufreq-epss"', '"cpufreq-epss", "virtio"', 'feature "virtio" is an emulator'),
-            (self.board, '\tloader {', '\twifi {\n\t\tradio-model = <2>;\n\t};\n\tloader {', 'radio-model: 0 (a WCN6750'),
+            (self.board, '\tloader {', '\twifi {\n\t\tradio-model = <3>;\n\t};\n\tloader {', 'radio-model: 0 (a WCN6750'),
+            (self.board, '\tloader {', '\twifi {\n\t\tradio-model = <2>;\n\t};\n\tloader {', None),
             (self.board, '\tloader {', '\twifi {\n\t\tradio-model = <1>;\n\t\tearly-pool-mb = <80>;\n\t};\n\tloader {', None),
             (self.board, '\tloader {', '\twifi {\n\t\tradio-model = <0>;\n\t\tpins = <84 85 86>;\n\t\tsupplies = "smpb7", "smpb1", "smpb8";\n\t};\n\tloader {', None),
             (self.board, '\tloader {', '\twifi {\n\t\tradio-model = <0>;\n\t\tpins = <84 85 85>;\n\t};\n\tloader {', 'pins are three different pins'),
@@ -576,7 +577,7 @@ class Check(Sandbox):
             ('', '', None),
             ('speed-levels = <64 144>;', 'speed-levels = <64>;', 'one supply level for each of speeds-khz'),
             ('speeds-khz = <285000 490000>;', 'speeds-khz = <490000 285000>;', 'from the slowest up'),
-            ('speeds-khz = <285000 490000>;', 'speeds-khz = <>;', 'one to 5 speeds'),
+            ('speeds-khz = <285000 490000>;', 'speeds-khz = <>;', 'one to 10 speeds'),
             ('default-speed = <2>;', 'default-speed = <3>;', 'which of speeds-khz, 1 to 2'),
             ('default-speed = <2>;', 'default-speed = <0>;', 'which of speeds-khz, 1 to 2'),
             ('chip-id = <0x06060010>;', 'chip-id = <0>;', 'chip-id must not be 0'),
@@ -631,7 +632,7 @@ class Check(Sandbox):
         self.assertRegex(status(), r'mic-wcd938x +needs mic \{ \} in the board file')        # (the pin its codec's reset is on)
         self.board('\tloader {', '\tmic {\n\t\tcodec-reset = <83>;\n\t};\n\tloader {')
         self.assertRegex(status(), r"mic-wcd938x +one part's driver")
-        self.assertIn('.mic = { .wired = 1, .codec_reset = 83 },', boards.table_text(*boards.load()))
+        self.assertIn('.mic = { .wired = 1, .codec_reset = 83, .codec_reset_lpi = 0 },', boards.table_text(*boards.load()))
         self.assertIn('.tx_swr = 0x03230000, .tx_swr_hctl = 0x032a90a8,', boards.table_text(*boards.load()))
         self.assertIn('.swr_tx_pin_count = 4, .swr_tx_pins = { 0, 1, 2, 14 }, .swr_tx_slew = { 0, 2, 4, 6 },',
                       boards.table_text(*boards.load()))
@@ -846,7 +847,7 @@ class Generate(Sandbox):
         self.assertIn('different I2C addresses', self.problems())      # (there are two amplifiers)
         path.write_text(plain + '/ {\n\tspeaker {\n\t\tsda = <12>;\n\t\tscl = <13>;\n\t\taddresses = <0x35 0x34>;\n\t\tinterrupts = <102 45>;\n\t\tsound-pins = <97 100 98 99>;\n\t\tsound-function = <1>;\n\t};\n};\n')
         self.assertEqual(self.problems(), '')
-        self.assertIn('.speaker = { .sda = 12, .scl = 13, .address = { 0x35, 0x34 }, .interrupt = { 102, 45 },\n\t\t\t'
+        self.assertIn('.speaker = { .sda = 12, .scl = 13, .address = { 0x35, 0x34 }, .interrupt = { 102, 45 }, .reset = 0,\n\t\t\t'
                       '.sound_pin = { 97, 100, 98, 99 }, .sound_function = 1, .tdm = 0 },',
                       boards.table_text(*boards.load()))
 
@@ -1323,7 +1324,7 @@ class Generate(Sandbox):
         self.assertIn('flash = 0x200: SPMI slave << 8', self.problems())        # (a slave without a peripheral: a typo)
         path.write_text(listed + '/ {\n\ttorch {\n\t\tflash = <0x2ee>;\n\t\talarm = <0x20a>;\n\t};\n};\n')
         self.assertEqual(self.problems(), '')
-        self.assertIn('.torch = { .flash = 0x2ee, .temp_alarm = 0x20a },', boards.table_text(*boards.load()))
+        self.assertIn('.torch = { .flash = 0x2ee, .temp_alarm = 0x20a, .channel = 0, .mask = 1 },', boards.table_text(*boards.load()))
         # the module's PMIC is found by its place in the tree; the alarm is that PMIC's, not another's
         soc, board, notes = devicetree.from_dts('''/ { soc { qcom,spmi@c440000 { compatible = "qcom,spmi-pmic-arb";
             qcom,pm8350@1 { compatible = "qcom,spmi-pmic"; reg = <1 0>;
@@ -1542,7 +1543,7 @@ class DeviceTree(Sandbox):
                                             'volume_up': 0x18d, 'volume_up_name': 'GPIO6 of the PM8350'})
         light = board['backlight']
         self.assertEqual((light['type'], light['panel_mode'], light['min'], light['max'], light['restore'], light['bytes'],
-                          light['byte_order']), ('dcs', 'command', 1, 0x7ff, 0x133, 2, 'msb-first'))
+                          light['byte_order']), ('dcs', 'command', 1, 0x7ff, 0x133, 2, 'lsb-first'))
         self.assertTrue(any('several panels' in note for note in notes))
         self.assertTrue(any('dispcc_mdss_gdscr' in note for note in notes))
 
@@ -1910,7 +1911,7 @@ class DeviceTree(Sandbox):
         self.assertEqual(self.problems(), '')
         # the I/O window, which no tree has either, is asked for when the loader is to know the board
         board = self.dir / 'devices/phone2/board.dts'
-        board.write_text(board.read_text() + '/ {\n\tloader {\n\t\tfb-base = <0x9c000000>;\n\t};\n};\n')
+        board.write_text(board.read_text() + '/ {\n\tloader {\n\t\tfb-base = <0x9d000000>;\n\t};\n};\n')
         self.assertEqual(self.problems(), 'devices/phone2/board.dts: loader { } needs io-base and io-size in platform { } of '
                          'soc.dtsi')
         text = text.replace('// io-base = <0x00400000>;', 'io-base = <0x00400000>;').replace('// io-size = <0x3fc00000>;', 'io-size = <0x3fc00000>;')

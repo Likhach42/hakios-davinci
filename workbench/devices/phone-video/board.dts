@@ -17,7 +17,7 @@
 		max = <2047>;                   // of qcom,mdss-dsi-bl-max-level 4095: 2047 and up is its high brightness mode
 		restore = <307>;                // qcom,mdss-brightness-init-level
 		bytes = <2>;
-		byte-order = "msb-first";       // qcom,mdss-dsi-bl-inverted-dbv
+		byte-order = "msb-first";       // (no qcom,mdss-dsi-bl-inverted-dbv)
 	};
 
 	thermal {

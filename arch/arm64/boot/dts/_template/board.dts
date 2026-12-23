@@ -15,17 +15,20 @@
 	// ddr-rpmh        memory bandwidth votes through RPMh (ddr=); needs rpmh { } in the SoC file
 	// battery-uefi    the battery as the firmware reports it to the loader (battery=1); needs uefi-charger in
 	// loader { }
+	// battery-qg      the PMIC's Qualcomm fuel gauge read directly over SPMI when the loader's cache says nothing
+	// (battery=1); needs battery-qg { } and spmi { } in the SoC file
 	// buttons-pmic    power and volume keys on the PMIC through the SPMI arbiter (buttons=1); needs buttons { },
 	// and spmi { } in the SoC file
 	// adsp            the audio DSP: sound, and the battery manager behind it (adsp=1); needs adsp { }
 	// display-scan    a command-mode panel: frames are written ahead of its readout, read from the DSI
 	// interface's counters (fb_scan); needs intf1 in the SoC file's display { }
 	// virtio          an emulator's virtio devices (network, tablet, keyboard): for QEMU's board, not a phone
-	// gpu-a660        an Adreno of the A660 family (642, 642L, 643, 660 ...) behind a GMU (gpu=1); needs gpu { }
+	// gpu-a660        an Adreno of the A6xx family (618, 642, 642L, 643, 660 ...) behind a GMU (gpu=1); needs gpu { }
 	// and these, each a driver of one part wired the way one phone has it -- list one only if your phone
 	// has that part on the same pins and bus (drivers/board/board.h, Documentation/drivers.md):
-	// touch-goodix, touch-ft3658u, touch-ft5x06, speaker-aw88261, haptic-aw86927, imu-lsm6dso, imu-bmi160, torch-pm8350c,
-	// camera-sm7325, wifi-wcn6750, mic-wcd938x, modem-sm7325, bluetooth-wcn-uart, bluetooth-wcn6750
+	// touch-goodix, touch-ft3658u, touch-ft5x06, touch-goodix-i2c, speaker-aw88261, speaker-tfa9874, haptic-aw86927,
+	// haptic-pm6150, imu-lsm6dso, imu-bmi160, torch-pm8350c, torch-pm6150l, camera-sm7325, wifi-wcn6750, wifi-wcn3990,
+	// mic-wcd938x, mic-wcd937x, modem-sm7325, modem-sm7150, bluetooth-wcn-uart, bluetooth-wcn6750, nfc-nxp
 	// Documentation/features.md has what each needs written down first; tools/boards.py status NAME says it for
 	// this board.
 	features = <>;
@@ -41,7 +44,7 @@
 		// max = <2047>;                // qcom,mdss-dsi-bl-max-level (without the panel's high-brightness range)
 		// restore = <307>;             // qcom,mdss-brightness-init-level: the panel is left at this for the loader
 		// bytes = <2>;                 // 2 when max is above 255
-		// byte-order = "msb-first";    // "msb-first" when the node has qcom,mdss-dsi-bl-inverted-dbv, else "lsb-first"
+		// byte-order = "lsb-first";    // "lsb-first" when the node has qcom,mdss-dsi-bl-inverted-dbv, else "msb-first"
 	};
 
 	// Holding the processors back when hot (Documentation/thermal.md). Leave the section out until thermal { } and
@@ -70,6 +73,16 @@
 		//                              // rtc@6000 of the PM8150 / PM8250 / PM8998 before it (0x060), on the slave its
 		//                              // PMIC is (qcom,pmk8350@0: 0)
 		// name = "the PMK8350's RTC";  // for the log
+	// };
+
+	// The PMIC's fuel gauge, for the feature "battery-qg": a Qualcomm QG block (qgauge@4800) read directly
+	// over SPMI when the loader's UEFI charger protocols report nothing (board/battery.c). A peripheral as in
+	// buttons { }; `min-mv` and `max-mv` are the simple-battery design voltages the charge is estimated between.
+	// battery-qg {
+		// peripheral = <0x048>;        // qgauge@4800 on the PM6150 (slave 0, peripheral 0x48)
+		// name = "the PM6150's QG";    // for the log
+		// min-mv = <3400>;
+		// max-mv = <4400>;
 	// };
 
 	// The port's own partition on the phone's storage: the one partition the kernel may write (ufs_write=1),
@@ -109,9 +122,10 @@
 		//                              // touch-ft3658u the same, 1080 x 2400 when it is left out
 	// };
 
-	// A touch controller on I2C, for the feature "touch-ft5x06": a FocalTech chip of the FT5x06 register family
-	// (FT5x06, FT5x46, FT6x36 ...; a "focaltech,..." node under an i2c@ bus of the device tree) on two
-	// of the SoC's pins, driven by hand. One with its own flash: no firmware is uploaded. Try touchscreen=-1 first.
+	// A touch controller on I2C, for the feature "touch-ft5x06" (a FocalTech chip of the FT5x06 register family:
+	// FT5x06, FT5x46, FT6x36 ...; a "focaltech,..." node under an i2c@ bus of the device tree) or
+	// "touch-goodix-i2c" (a Goodix GT9886-family chip, goodix,gt9886/gt9889): on two of the SoC's pins, driven by
+	// hand. One with its own flash: no firmware is uploaded. Try touchscreen=-1 first.
 	// touch-i2c {
 		// sda = <42>;                  // the I2C bus's data line: the first pin of the bus's pinctrl node
 		// scl = <43>;                  // ... and its clock, the second
@@ -127,18 +141,33 @@
 		// analog-enable = <78>;        // optional: a GPIO that switches its analog supply on, high
 	// };
 
-	// The microphones' codec, for the feature "mic-wcd938x": a WCD938x on the SoC's SoundWire.
+	// The microphones' codec, for the features "mic-wcd938x" and "mic-wcd937x": a codec on the SoC's SoundWire.
 	// mic {
 		// codec-reset = <83>;          // the codec's node: reset-gpios (qcom,wcd-rst-gpio-node's pin in vendor trees)
+		// codec-reset-lpi;             // optional: the reset GPIO is in the low-power island's pin bank
 	// };
 
-	// The speaker's two amplifiers, for the feature "speaker-aw88261": Awinic AW88261 on two of the SoC's
-	// pins (I2C by hand), each with an address and an interrupt pin of its own.
+	// An NXP NCI NFC controller on I2C, for the feature "nfc-nxp" (an SN100-family chip driven by hand on two of the
+	// SoC's pins; nfc=1 runs its handshake only, nfc=2 brings up the reader /dev/hakios-nfc). FIRM is held low (no
+	// firmware download), CLKREQ is only read.
+	// nfc {
+		// sda = <34>;                  // the I2C bus's data line pin of its pinctrl node
+		// scl = <35>;                  // ... and its clock line pin
+		// address = <0x28>;            // the chip's 7-bit I2C address (0x28 for SN100)
+		// enable = <67>;               // VEN: the chip's enable GPIO, high = on
+		// firmware = <36>;             // FIRM: firmware download pin, held low
+		// irq = <37>;                  // IRQ: the chip's packet-ready GPIO, polled
+		// clkreq = <31>;               // optional: CLKREQ GPIO, read only (omitted when not wired)
+	// };
+
+	// The speaker amplifiers, for "speaker-aw88261" (two Awinic AW88261) or "speaker-tfa9874" (one TFA9874):
+	// on I2C pins driven by hand; two amplifiers have two addresses and interrupts, one has one and a reset pin.
 	// speaker {
 		// sda = <12>;                  // the I2C bus's data line: the first pin of the bus's pinctrl node
 		// scl = <13>;                  // ... and its clock, the second
 		// addresses = <0x35 0x34>;     // the two aw882xx_smartpa@NN nodes' reg; the first is the one with sound-channel 0
-		// interrupts = <102 45>;       // ... and their irq-gpio, in the same order
+		// interrupts = <102 45>;       // ... and their irq-gpio, in the same order (one number for one amplifier)
+		// reset = <12>;                // for "speaker-tfa9874": the amplifier's reset GPIO
 		// sound-pins = <97 100 98 99>; // the pins the sound goes to them on (the MI2S or TDM port's pinctrl nodes):
 		//                              // bit clock, frame sync (word select), data in, data out
 		// sound-function = <1>;        // which of those pins' functions that is (pinctrl-SOC.c: "mi2s0_sck" is function 1)
@@ -179,14 +208,17 @@
 		// };
 	// };
 
-	// The vibration motor's chip, for the feature "haptic-aw86927": an Awinic AW86927 on two of the SoC's
-	// pins (I2C by hand), its reset and its interrupt, and what Android's driver found for this motor.
+	// The vibration motor, for "haptic-aw86927" (an Awinic AW86927 on I2C pins) or "haptic-pm6150" (the PMIC's own
+	// vibrator driven over SPMI: peripheral and voltage-uv, without the I2C pins).
 	// haptic {
 		// sda = <36>;                  // the I2C bus's data line: the first pin of the bus's pinctrl node
 		// scl = <37>;                  // ... and its clock, the second
 		// reset = <35>;                // the chip's node: reset-gpio
 		// interrupt = <18>;            // ... and irq-gpio
-		// f0-calibration = <0x0d>;     // Android's log at boot: "f0_cali_data = 0x0D" (per motor: read it on your phone)
+		// f0-calibration = <0x0d>;     // for "haptic-aw86927": Android's log at boot "f0_cali_data = 0x0D" (per motor)
+		// peripheral = <0x153>;        // for "haptic-pm6150": SPMI slave << 8 | the vibrator peripheral's address
+		// voltage-uv = <3000000>;      // for "haptic-pm6150": its supply in microvolts
+		// disable-overdrive;           // optional, for "haptic-pm6150": switch auto overdrive off
 	// };
 
 	// The motion sensor, for the feature "imu-lsm6dso": an ST LSM6DSO (or LSM6DSOX) accelerometer and gyroscope on
@@ -209,11 +241,14 @@
 		//                              // all the other way). Check it on the phone: sensors=2 says each orientation
 	// };
 
-	// The flashlight, for the feature "torch-pm8350c": the PM8350C's flash LED module and that PMIC's
-	// temperature alarm, each as SPMI slave << 8 | the high byte of its registers.
+	// The flashlight, for the feature "torch-pm8350c" (a PM8350C, four channels) or "torch-pm6150l" (a
+	// PM6150L, three channels): the flash LED module and that PMIC's temperature alarm, each as SPMI
+	// slave << 8 | the high byte of its registers, and which LED channel (led-sources of its DT node).
 	// torch {
 		// flash = <0x2ee>;             // qcom,flash_led@ee00 (qcom,pm8350c-flash-led) under qcom,pm8350c@2
 		// alarm = <0x20a>;             // qcom,temp-alarm@a00 of the same PMIC
+		// channel = <1>;               // 1-based: the channel to light (default 1)
+		// mask = <1>;                  // optional: bitmask of LED channels to light (default 1 << (channel - 1))
 	// };
 
 	// The audio DSP, for the feature "adsp".
@@ -240,11 +275,23 @@
 		// hang-cycles = <0x3ffff>;     // adreno-gpulist.h: hang_detect_cycles
 		// uche-cmdq-config = <0x66906>; // written to UCHE_CMDQ_CONFIG if given
 		// speed-fuse = <0x1e1>;        // qcom,gpu-speed-bin: its place in the fuses
-		// gaming-fuse = <0x1ed>;       // qcom,gpu-gaming-bin
+		// gaming-fuse = <0x1ed>;       // qcom,gpu-gaming-bin; left out (or 0): the fuse is not read
 		// highest-bank-bit = <14>;     // qcom,highest-bank-bit; 14 with LPDDR4X whatever the tree says (a6xx_init)
 		// gcc-debug-gpucc = <0x13c>;   // the GPU clock controller in GCC's debug multiplexer (Linux's debugcc)
 		// zap-must-authenticate;       // stop when TrustZone does not confirm the zap shader. Without it the driver
 		//                              // goes on with the one presumed to remain from the firmware
+		// legacy-gmu;                  // A6xx gen1 GMU (A618/A615): raw firmware in ITCM, legacy HFI, OOB requests,
+		//                              // PDC/RSC setup, IFPC; needs pdc-seq in soc.dtsi's adreno { }
+		// sm7150-clocks;               // SM7150's GCC/GPUCC offsets, clocks and debug counter layout
+		// no-lpac;                     // the GPU has no low-priority command processor (SMMU stream 1)
+		// gmu-firmware = "a660_gmu.bin"; // the GMU's firmware in firmware/ (a618_gmu.bin on an A618)
+		// sqe-firmware = "a660_sqe.fw";  // the 3D core's microcode in firmware/ (a630_sqe.fw on an A618)
+		// zap-mdt = "a660_zap.mdt";    // the zap shader's header and its unit in firmware/
+		// zap-b02 = "a660_zap.b02";
+		// zap-memory = <0x8b71a000>;   // the reserved memory the zap shader is loaded into (dt: zap-shader memory-region)
+		// zap-memory-size = <0x2000>;
+		// smmu-size = <0x20000>;       // the GPU's SMMU register block's size (dt: kgsl-smmu reg)
+		// smmu-stream-mask = <0x400>;  // the second cell of the GPU's iommus; 0 on SM7150
 		// speeds-khz = <285000 365000 443000 490000>; // qcom,gpu-pwrlevels of the phone's speed bin, slowest first
 		// speed-levels = <64 80 128 144>; // the supply level of each (qcom,level / the OPP table's opp-level)
 		// default-speed = <4>;         // which of them to run at, counted from 1
@@ -255,7 +302,8 @@
 	// The Wi-Fi radio, for the driver's layer in the kernel (board/lx.c). Left out: a WCN6750, no pool.
 	// wifi {
 		// radio-model = <1>;           // 0: a WCN6750 on the SoC's own bus (feature "wifi-wcn6750");
-		//                              // 1: a WCN6855 on PCIe (its driver is being brought over)
+		//                              // 1: a WCN6855 on PCIe (its driver is being brought over);
+		//                              // 2: a WCN3990-series radio on SNOC (feature "wifi-wcn3990", Linux ath10k)
 		// early-pool-mb = <80>;        // memory in one piece kept for the radio's driver before user space
 		//                              // fragments RAM (ath11k on PCIe wants 80 MiB); left out: none
 		// dsp-memory = <0x9ae00000>;   // for "wifi-wcn6750": the Wi-Fi DSP's reserved memory, which the node with
@@ -317,6 +365,8 @@
 		// uart-function = <1>;           // TLMM alternate function
 		// enable-ppid = <0x38a>;          // PMIC GPIO: (sid << 8) | (base >> 8)
 		// sw-ctrl = <18>;                // TLMM input, controller ready
+		// power-pulse;                   // WCN3990-series: the PMU's supplies and two TX pulses, no PMIC enable
+		//                                 // GPIO, SW_CTRL or RF clock (enable-ppid, sw-ctrl and rf-clock left out)
 		// supplies = "L2D_E0", "S2D_E0", "S4D_E0", "S4F_E0", "L3D_E0", "S3D_E0"; // RPMh VRM names, power order
 		// supply-mv = <1800 864 1840 1256 1200 2156>; // millivolts, same order
 		// rf-clock = "C1A_E0";            // VRM clock: enable register at resource address +4
