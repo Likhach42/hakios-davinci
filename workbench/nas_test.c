@@ -1,8 +1,9 @@
 /*
  * The QMI NAS parser (drivers/board/nas.c), compiled as it is, given the serving system's answer as the modem sends it.
- * What is tested: the network's name in TLV 0x10 is what the network sent, cut to what is kept, and nothing in it that
- * is not printable ASCII reaches the state the log and kern.hakios.cellular_operator are made from: an escape, a
- * line's end or a byte of UTF-8 is a '?', and a zero ends the name.
+ * What is tested: the network's name in TLV 0x12 (Current PLMN) is decoded from GSM 7-bit packing when the packed
+ * bytes are not plain ASCII and otherwise kept as plain bytes, cut to what is kept, and nothing in it that is not
+ * printable ASCII reaches the state the log and kern.hakios.cellular_operator are made from: an escape, a
+ * line's end or a byte of UTF-8 is a '?', and a zero ends the name. TLV 0x10 (Roaming Indicator) is not a name.
  *
  *   nas_test SCENARIO
  */
@@ -15,9 +16,9 @@ static int failures;
 
 static uint8_t frame[128];
 
-/* An answer to Get Serving System (0x24): the result (success), registered on LTE, and the PLMN 262-02 named `name` */
+/* An answer to Get Serving System (0x24): the result (success), registered on LTE, and `tlv` (0x12 Current PLMN) with `name` */
 static size_t
-serving_system(const void *name, uint8_t length)
+serving_system_tlv(uint8_t tlv, const void *name, uint8_t length)
 {
 	size_t at = 7;
 
@@ -29,13 +30,19 @@ serving_system(const void *name, uint8_t length)
 	at += 4;
 	frame[at++] = 1, frame[at++] = 6, frame[at++] = 0;              /* the serving system: registered, CS, PS, 3GPP, 1 radio: LTE */
 	frame[at++] = 1, frame[at++] = 1, frame[at++] = 1, frame[at++] = 3, frame[at++] = 1, frame[at++] = 8;
-	frame[at++] = 0x10, frame[at++] = (uint8_t)(5 + length), frame[at++] = 0;
+	frame[at++] = tlv, frame[at++] = (uint8_t)(5 + length), frame[at++] = 0;
 	frame[at++] = 262 & 0xff, frame[at++] = 262 >> 8, frame[at++] = 2, frame[at++] = 0, frame[at++] = length;
 	memcpy(frame + at, name, length);
 	at += length;
 	frame[5] = (uint8_t)(at - 7);
 	frame[6] = (uint8_t)((at - 7) >> 8);
 	return at;
+}
+
+static size_t
+serving_system(const void *name, uint8_t length)
+{
+	return serving_system_tlv(0x12, name, length);
 }
 
 static bool
@@ -94,12 +101,36 @@ long_name(void)
 	CHECK(all_printable(state.operator_name), "nothing but printable ASCII kept");
 }
 
+static void
+gsm7_packed_names(void)
+{
+	static const uint8_t t2[] = { 0x74, 0x19 };
+	static const uint8_t telekom[] = { 0xd4, 0x32, 0xbb, 0xbc, 0x7e, 0xb7, 0x5d, 0xe4, 0x32 };
+	struct hakios_nas_state state = { 0 };
+
+	CHECK(hakios_nas_apply(&state, frame, serving_system(t2, sizeof(t2))) == 1, "packed t2 is a change");
+	CHECK(strcmp(state.operator_name, "t2") == 0, "packed 0x74,0x19 decodes to t2: \"%s\"", state.operator_name);
+	CHECK(hakios_nas_apply(&state, frame, serving_system(telekom, sizeof(telekom))) == 1, "packed Telekom.de is a change");
+	CHECK(strcmp(state.operator_name, "Telekom.de") == 0, "packed Telekom.de decodes whole: \"%s\"", state.operator_name);
+}
+
+static void
+roaming_indicator_is_not_a_name(void)
+{
+	struct hakios_nas_state state = { 0 };
+
+	CHECK(hakios_nas_apply(&state, frame, serving_system("t2", 2)) == 1, "t2 read");
+	(void)hakios_nas_apply(&state, frame, serving_system_tlv(0x10, "ZZZZ", 4));
+	CHECK(strcmp(state.operator_name, "t2") == 0, "TLV 0x10 (Roaming Indicator) leaves the name alone: \"%s\"", state.operator_name);
+}
+
 int
 main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
 		{ "plain_name", plain_name }, { "escape_in_name", escape_in_name }, { "utf8_and_zero", utf8_and_zero },
-		{ "long_name", long_name },
+		{ "long_name", long_name }, { "gsm7_packed_names", gsm7_packed_names },
+		{ "roaming_indicator_is_not_a_name", roaming_indicator_is_not_a_name },
 	};
 
 	if (argc < 2) {

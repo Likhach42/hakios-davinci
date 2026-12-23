@@ -23,11 +23,68 @@ bars_for(int16_t dbm)
 }
 
 
+/* GSM 03.38 basic alphabet mapped to printable ASCII ('?' for what has no plain ASCII spelling) */
+static char
+gsm7_char(unsigned septet)
+{
+	if (septet == 0x00) return '@';
+	if (septet == 0x02) return '$';
+	if (septet >= 0x20 && septet <= 0x7e) return (char)septet;
+	return '?';
+}
+
+static unsigned
+gsm7_septet(const uint8_t *packed, unsigned octets, unsigned index)
+{
+	unsigned at = (index * 7) / 8, shift = (index * 7) % 8, v;
+
+	if (at >= octets) return 0;
+	if (shift == 0) {
+		return packed[at] & 0x7f;
+	}
+	v = packed[at] >> shift;
+	if (at + 1 < octets) {
+		v |= packed[at + 1] << (8 - shift);
+	}
+	return v & 0x7f;
+}
+
 /*
- * A PLMN description as the network sends it (3GPP TS 24.008): the number of characters,
- * then the characters packed seven bits each (GSM 7-bit default alphabet).  Plain ASCII is
- * accepted as a fallback when the packed form does not decode to printable text.
+ * Current PLMN's description (TLV 0x12, 3GPP TS 24.008 / TS 23.038): GSM 7-bit packed septets when the
+ * packed form decodes to printable ASCII and the bytes themselves are not plain ASCII text, else plain
+ * bytes (up to a zero, every non-printable byte a '?', so nothing escapes on the console that shows it).
  */
+static void
+plmn_description(const uint8_t *value, char *out, size_t out_size)
+{
+	unsigned octets = value[4], count = (octets * 8) / 7, i;
+	bool seven_clean = octets != 0, raw_plain = octets != 0;
+
+	for (i = 0; i < count; i++) {
+		if (gsm7_char(gsm7_septet(value + 5, octets, i)) == '?') {
+			seven_clean = false;
+			break;
+		}
+	}
+	for (i = 0; i < octets; i++) {
+		if (value[5 + i] < 0x20 || value[5 + i] > 0x7e) {
+			raw_plain = false;
+			break;
+		}
+	}
+	if (out_size == 0) return;
+	if (seven_clean && !raw_plain) {
+		for (i = 0; i < count && i + 1 < out_size; i++) {
+			out[i] = gsm7_char(gsm7_septet(value + 5, octets, i));
+		}
+		out[i] = 0;
+		return;
+	}
+	for (i = 0; i < octets && i + 1 < out_size && value[5 + i] != 0; i++) {
+		out[i] = value[5 + i] >= 0x20 && value[5 + i] <= 0x7e ? (char)value[5 + i] : '?';
+	}
+	out[i] = 0;
+}
 
 int
 hakios_nas_apply(struct hakios_nas_state *state, const void *frame, size_t length)
@@ -82,20 +139,11 @@ hakios_nas_apply(struct hakios_nas_state *state, const void *frame, size_t lengt
 			next.registered = value[0] == 1;
 			next.bars = next.registered && next.has_signal ? bars_for(next.dbm) : 0;
 			serving = true;
-		} else if (message == 0x24 && (type == 0x10 || type == 0x12) && size >= 5 && size >= (size_t)5 + value[4]) {
-			/*
-			 * the current PLMN (TLV 0x10, or 0x12 on some modems): MCC, MNC (16 bits each), the description's
-			 * length and bytes. The name is the network's, and goes to the log and to a sysctl: up to a zero, and
-			 * every byte that is not printable ASCII a '?' (an escape would act on the console that shows it)
-			 */
-			unsigned n = value[4] < sizeof(next.operator_name) - 1 ? value[4] : sizeof(next.operator_name) - 1, i;
-
+		} else if (message == 0x24 && type == 0x12 && size >= 5 && (size_t)size >= (size_t)5 + value[4]) {
+			/* Current PLMN: MCC, MNC (16 bits each), the description's byte length and bytes */
 			next.mcc = le16(value);
 			next.mnc = le16(value + 2);
-			for (i = 0; i < n && value[5 + i] != 0; i++) {
-				next.operator_name[i] = value[5 + i] >= 0x20 && value[5 + i] <= 0x7e ? (char)value[5 + i] : '?';
-			}
-			next.operator_name[i] = 0;
+			plmn_description(value, next.operator_name, sizeof(next.operator_name));
 			if (next.mcc != state->mcc || next.mnc != state->mnc || strcmp(next.operator_name, state->operator_name) != 0) {
 				printf("nas: current PLMN %u-%u \"%s\"\n", next.mcc, next.mnc, next.operator_name);
 			}
