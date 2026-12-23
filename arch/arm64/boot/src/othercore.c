@@ -267,8 +267,10 @@ struct kernel_live {
 #define KERNEL_LIVE_MAGIC3      0x334556494c554e58ULL
 #define KERNEL_LIVE_MAGIC4      0x344556494c554e58ULL
 
-/* the geometry of the frame "oem screenshot" staged last, which "getvar screen" gives from then on (0: none staged) */
+/* the geometry of the frame "oem screenshot" staged last, which "getvar screen" gives from then on (0: none staged),
+ * and what get_staged gets ("bmp": a BMP file, "raw": 4-byte BGRx pixels), which "getvar screenshot" gives */
 static uint64_t shot_width, shot_height, shot_stride;
+static const char *shot_kind = "raw";
 
 /*
  * Battery state shared with XNU.  Qualcomm's charger firmware remains a UEFI

@@ -1,4 +1,73 @@
 /* Part of the loader (included by loader.c, not compiled alone): the commands taken over USB. */
+#define SHOT_BMP_MAX (8u * 1024 * 1024)
+static uint8_t shot_bmp[SHOT_BMP_MAX];
+
+static void
+put_le16(uint8_t *p, unsigned v)
+{
+	p[0] = (uint8_t)v;
+	p[1] = (uint8_t)(v >> 8);
+}
+
+static void
+put_le32(uint8_t *p, uint32_t v)
+{
+	p[0] = (uint8_t)v;
+	p[1] = (uint8_t)(v >> 8);
+	p[2] = (uint8_t)(v >> 16);
+	p[3] = (uint8_t)(v >> 24);
+}
+
+/* A 24-bit BMP (BI_RGB, bottom-up) of the frame at SHOWN (4 bytes per pixel: B, G, R, unused). Fills the staged buffer. */
+static int
+stage_screenshot_bmp(uint64_t shown, uint64_t width, uint64_t height, uint64_t stride)
+{
+	uint64_t row_bytes, bmp_len, y, x;
+
+	if (width == 0 || height == 0 || width > 8192 || height > 8192 || stride < width * 4) {
+		return 0;
+	}
+	row_bytes = ((width * 3 + 3) / 4) * 4;
+	bmp_len = 54 + row_bytes * height;
+	if (bmp_len > sizeof(shot_bmp)) {
+		return 0;
+	}
+	for (int i = 0; i < 54; i++) {
+		shot_bmp[i] = 0;
+	}
+	shot_bmp[0] = 'B';
+	shot_bmp[1] = 'M';
+	put_le32(shot_bmp + 2, (uint32_t)bmp_len);
+	put_le32(shot_bmp + 10, 54);
+	put_le32(shot_bmp + 14, 40);
+	put_le32(shot_bmp + 18, (uint32_t)width);
+	put_le32(shot_bmp + 22, (uint32_t)height);
+	put_le16(shot_bmp + 26, 1);
+	put_le16(shot_bmp + 28, 24);
+	put_le32(shot_bmp + 34, (uint32_t)(row_bytes * height));
+	put_le32(shot_bmp + 38, 2835);
+	put_le32(shot_bmp + 42, 2835);
+
+	for (y = 0; y < height; y++) {
+		const uint8_t *src = (const uint8_t *)(uintptr_t)(shown + (height - 1 - y) * stride);
+		uint8_t *dst = shot_bmp + 54 + y * row_bytes;
+
+		for (x = 0; x < width; x++) {
+			dst[x * 3] = src[x * 4];
+			dst[x * 3 + 1] = src[x * 4 + 1];
+			dst[x * 3 + 2] = src[x * 4 + 2];
+		}
+		for (x = width * 3; x < row_bytes; x++) {
+			dst[x] = 0;
+		}
+	}
+	staged_data = (const char *)shot_bmp;
+	staged_len = bmp_len;
+	shot_width = width, shot_height = height, shot_stride = row_bytes;
+	shot_kind = "bmp";
+	return 1;
+}
+
 static void reboot_with_reason(uint32_t reason);
 static efi_status set_reboot_reason(uint32_t mode);
 static int bcb_boot_fastboot(void);
@@ -57,6 +126,9 @@ fb_command(char *cmd)
 				}
 				format_into(geom, sizeof(geom), "%d %d %d", v[0], v[1], v[2]);
 				fb_reply("OKAY", geom);
+			} else if (str_eq(var, "screenshot")) {
+				/* what "oem screenshot" staged last: "bmp" (a BMP file) or "raw" (4-byte B, G, R, unused pixels) */
+				fb_reply("OKAY", shot_kind);
 			} else {
 				fb_reply("OKAY", "");
 			}
@@ -293,7 +365,7 @@ fb_command(char *cmd)
 				fb_reply("FAIL", "upload cut short");
 			}
 		} else if (starts_with(cmd, "oem screenshot")) {
-			/* stage the raw framebuffer; "getvar screen" gives its geometry */
+			/* default: stage a ready BMP file ("get_staged shot.bmp"); "oem screenshot raw": raw B,G,R,x pixels */
 			if (SCREEN.base == 0) {
 				fb_reply("FAIL", "no display");
 				return;
@@ -321,14 +393,20 @@ fb_command(char *cmd)
 					shown = at;
 				}
 			}
-			shot_width = width, shot_height = height, shot_stride = stride;
-			staged_data = (const char *)(uintptr_t)shown;
-			staged_len = stride * height;
-			/* what the kernel drew went to memory, past our cache: drop the lines we still hold of it */
-			for (uint64_t at = shown & ~63ULL; at < shown + staged_len; at += 64) {
+			/* what the kernel drew went to memory, past our cache: drop the lines we still hold of it before reading */
+			for (uint64_t at = shown & ~63ULL; at < shown + stride * height; at += 64) {
 				__asm__ volatile ("dc civac, %0" : : "r" (at) : "memory");
 			}
 			__asm__ volatile ("dsb sy" : : : "memory");
+			if (starts_with(cmd, "oem screenshot raw")) {
+				shot_width = width, shot_height = height, shot_stride = stride;
+				staged_data = (const char *)(uintptr_t)shown;
+				staged_len = stride * height;
+				shot_kind = "raw";
+			} else if (!stage_screenshot_bmp(shown, width, height, stride)) {
+				fb_reply("FAIL", "frame too large for BMP; use oem screenshot raw");
+				return;
+			}
 			fb_reply("OKAY", "");
 		} else if (starts_with(cmd, "oem recording")) {
 			/* stage what the kernel's display driver recorded (boot-arg rec_secs) */

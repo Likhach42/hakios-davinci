@@ -7,6 +7,7 @@
 /*   fastboot oem run [N]          run its kernel (optionally stop at N)    */
 /*   fastboot getvar result        blocks until the kernel is back          */
 /*   fastboot get_staged log.txt   fetch loader + kernel log                */
+/*   fastboot oem screenshot       stage a BMP file (get_staged shot.bmp)   */
 /*   fastboot oem hang             stop petting the watchdog (test)         */
 /*   fastboot reboot               cold reset                               */
 
