@@ -22,6 +22,13 @@ bars_for(int16_t dbm)
 	return 4;
 }
 
+
+/*
+ * A PLMN description as the network sends it (3GPP TS 24.008): the number of characters,
+ * then the characters packed seven bits each (GSM 7-bit default alphabet).  Plain ASCII is
+ * accepted as a fallback when the packed form does not decode to printable text.
+ */
+
 int
 hakios_nas_apply(struct hakios_nas_state *state, const void *frame, size_t length)
 {
@@ -75,11 +82,11 @@ hakios_nas_apply(struct hakios_nas_state *state, const void *frame, size_t lengt
 			next.registered = value[0] == 1;
 			next.bars = next.registered && next.has_signal ? bars_for(next.dbm) : 0;
 			serving = true;
-		} else if (message == 0x24 && type == 0x10 && size >= 5 && size >= (size_t)5 + value[4]) {
+		} else if (message == 0x24 && (type == 0x10 || type == 0x12) && size >= 5 && size >= (size_t)5 + value[4]) {
 			/*
-			 * the current PLMN: MCC, MNC (16 bits each), the description's length and bytes. The name is the
-			 * network's, and goes to the log and to a sysctl: up to a zero, and every byte that is not printable
-			 * ASCII a '?' (an escape would act on the console that shows it)
+			 * the current PLMN (TLV 0x10, or 0x12 on some modems): MCC, MNC (16 bits each), the description's
+			 * length and bytes. The name is the network's, and goes to the log and to a sysctl: up to a zero, and
+			 * every byte that is not printable ASCII a '?' (an escape would act on the console that shows it)
 			 */
 			unsigned n = value[4] < sizeof(next.operator_name) - 1 ? value[4] : sizeof(next.operator_name) - 1, i;
 
@@ -89,6 +96,9 @@ hakios_nas_apply(struct hakios_nas_state *state, const void *frame, size_t lengt
 				next.operator_name[i] = value[5 + i] >= 0x20 && value[5 + i] <= 0x7e ? (char)value[5 + i] : '?';
 			}
 			next.operator_name[i] = 0;
+			if (next.mcc != state->mcc || next.mnc != state->mnc || strcmp(next.operator_name, state->operator_name) != 0) {
+				printf("nas: current PLMN %u-%u \"%s\"\n", next.mcc, next.mnc, next.operator_name);
+			}
 		} else if ((message == 0x4f || message == 0x51) && type == 0x17 && size >= 4) {
 			level = (int16_t)le16(value); radio = 12; signal = true;
 		} else if ((message == 0x4f || message == 0x51) && type == 0x14 && size >= 6 && radio != 12) {

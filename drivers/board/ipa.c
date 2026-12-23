@@ -44,6 +44,7 @@
 #include <vm/vm_kern.h>
 #include <vm/vm_kern_xnu.h>  /* xnu-12377: the KMA flags and kmem_alloc moved to the internal header */
 #include <sys/board/ipa.h>
+#include "board.h"
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern uint64_t kvtophys(vm_offset_t va);
@@ -64,11 +65,17 @@ static LCK_MTX_DECLARE(ipa_lock, &ipa_lock_group);
 #define IPA_REGS_PHYS_DEFAULT   0x01e40000ull
 #define GSI_PHYS_DEFAULT        0x01e04000ull
 #define IPA_REGS_SIZE           0x1000
-#define GSI_FROM                0xc000          /* what is used of the GSI's registers: from the inter-EE masks (0xc020) to the scratch (0x12400) */
-#define GSI_SIZE                0x7000
+/* GSI 2.11 (IPA v4.11, the first phone) has its EE 0 at 0xc000..0x12400; GSI 2.5 (IPA v4.2,
+ * SM7150) has it at 0x1c000..0x1f210 and a 0x2c000-byte register window. */
+#define GSI_MAP_FROM_V411       0xc000
+#define GSI_MAP_SIZE_V411       0x7000
+#define GSI_MAP_FROM_V42        0x0
+#define GSI_MAP_SIZE_V42        0x2c000
 
 static uint64_t ipa_regs_phys = IPA_REGS_PHYS_DEFAULT, gsi_phys = GSI_PHYS_DEFAULT;
-static vm_offset_t ipa_regs, gsi_regs;         /* gsi_regs maps gsi_phys + GSI_FROM */
+static vm_offset_t ipa_regs, gsi_regs;         /* gsi_regs maps gsi_phys + gsi_map_base, gsi_map_size bytes */
+static uint32_t gsi_map_base = GSI_MAP_FROM_V411, gsi_map_size = GSI_MAP_SIZE_V411;
+static bool ipa_v42;
 
 static inline uint32_t
 ipa_rd(uint32_t offset)
@@ -86,46 +93,90 @@ ipa_wr(uint32_t offset, uint32_t value)
 static inline uint32_t
 gsi_rd(uint32_t offset)
 {
-	return *(volatile uint32_t *)(gsi_regs + (offset - GSI_FROM));
+	return *(volatile uint32_t *)(gsi_regs + (offset - gsi_map_base));
 }
 
 static inline void
 gsi_wr(uint32_t offset, uint32_t value)
 {
-	*(volatile uint32_t *)(gsi_regs + (offset - GSI_FROM)) = value;
+	*(volatile uint32_t *)(gsi_regs + (offset - gsi_map_base)) = value;
 	__asm__ volatile ("dsb sy" ::: "memory");
 }
 
-/* The GSI's registers for our execution environment (EE 0; another EE's are 0x4000 further) */
-#define CH_CNTXT(c, n)          (0xf000 + 0x80 * (c) + 4 * (n))        /* n 0..3: type/dir/event ring/state, length, address */
-#define CH_QOS(c)               (0xf05c + 0x80 * (c))
-#define CH_SCRATCH(c, n)        (0xf060 + 0x80 * (c) + 4 * (n))
-#define EV_CNTXT(e, n)          (0x10000 + 0x80 * (e) + 4 * (n))       /* n 0..13: type/state, length, address, read/write pointers, moderation, MSI */
-#define CH_DOORBELL(c)          (0x11000 + 8 * (c))
-#define EV_DOORBELL(e)          (0x11100 + 8 * (e))
-#define GSI_STATUS              0x12000
-#define CH_CMD                  0x12008
-#define EV_CH_CMD               0x12010
-#define CNTXT_TYPE_IRQ          0x12080
-#define CNTXT_TYPE_IRQ_MSK      0x12088
-#define CNTXT_SRC_CH_IRQ        0x12090
-#define CNTXT_SRC_EV_CH_IRQ     0x12094
-#define CNTXT_SRC_CH_IRQ_MSK    0x12098
-#define CNTXT_SRC_EV_CH_IRQ_MSK 0x1209c
-#define CNTXT_SRC_CH_IRQ_CLR    0x120a0
-#define CNTXT_SRC_EV_CH_IRQ_CLR 0x120a4
-#define CNTXT_SRC_IEOB_IRQ      0x120b0
-#define CNTXT_SRC_IEOB_IRQ_MSK  0x120b8
-#define CNTXT_SRC_IEOB_IRQ_CLR  0x120c0
-#define CNTXT_GLOB_IRQ_STTS     0x12100
-#define CNTXT_GLOB_IRQ_EN       0x12108
-#define CNTXT_GLOB_IRQ_CLR      0x12110
-#define CNTXT_GSI_IRQ_STTS      0x12118
-#define CNTXT_GSI_IRQ_EN        0x12120
-#define CNTXT_GSI_IRQ_CLR       0x12128
-#define CNTXT_INTSET            0x12180
-#define ERROR_LOG               0x12200
-#define ERROR_LOG_CLR           0x12210
+/*
+ * The GSI's registers for our execution environment (EE 0).  GSI 2.5 (IPA v4.2) and GSI 2.11
+ * (IPA v4.11) put the same fields at different offsets; the tables below are from Linux's
+ * gsi_reg-v4.0.c and gsi_reg-v4.11.c.
+ */
+struct gsi_regs {
+	uint32_t ch_cntxt, ch_qos, ch_scratch, ev_cntxt, ch_doorbell, ev_doorbell;
+	uint32_t status, ch_cmd, ev_ch_cmd;
+	uint32_t type_irq, type_irq_msk, src_ch_irq, src_ev_irq, src_ch_irq_msk, src_ev_irq_msk;
+	uint32_t src_ch_irq_clr, src_ev_irq_clr;
+	uint32_t src_ieob_irq, src_ieob_irq_msk, src_ieob_irq_clr;
+	uint32_t glob_irq_stts, glob_irq_en, glob_irq_clr;
+	uint32_t gsi_irq_stts, gsi_irq_en, gsi_irq_clr;
+	uint32_t intset, error_log, error_log_clr;
+	uint32_t generic_cmd, cntxt_scratch;
+};
+
+static const struct gsi_regs gsi_regs_v411 = {
+	.ch_cntxt = 0x0f000, .ch_qos = 0x0f05c, .ch_scratch = 0x0f060, .ev_cntxt = 0x10000,
+	.ch_doorbell = 0x11000, .ev_doorbell = 0x11100, .status = 0x12000, .ch_cmd = 0x12008, .ev_ch_cmd = 0x12010,
+	.type_irq = 0x12080, .type_irq_msk = 0x12088, .src_ch_irq = 0x12090, .src_ev_irq = 0x12094,
+	.src_ch_irq_msk = 0x12098, .src_ev_irq_msk = 0x1209c, .src_ch_irq_clr = 0x120a0, .src_ev_irq_clr = 0x120a4,
+	.src_ieob_irq = 0x120b0, .src_ieob_irq_msk = 0x120b8, .src_ieob_irq_clr = 0x120c0,
+	.glob_irq_stts = 0x12100, .glob_irq_en = 0x12108, .glob_irq_clr = 0x12110,
+	.gsi_irq_stts = 0x12118, .gsi_irq_en = 0x12120, .gsi_irq_clr = 0x12128,
+	.intset = 0x12180, .error_log = 0x12200, .error_log_clr = 0x12210,
+	.generic_cmd = 0x12018, .cntxt_scratch = 0x12400,
+};
+
+static const struct gsi_regs gsi_regs_v42 = {
+	.ch_cntxt = 0x1c000, .ch_qos = 0x1c05c, .ch_scratch = 0x1c060, .ev_cntxt = 0x1d000,
+	.ch_doorbell = 0x1e000, .ev_doorbell = 0x1e100, .status = 0x1f000, .ch_cmd = 0x1f008, .ev_ch_cmd = 0x1f010,
+	.type_irq = 0x1f080, .type_irq_msk = 0x1f088, .src_ch_irq = 0x1f090, .src_ev_irq = 0x1f094,
+	.src_ch_irq_msk = 0x1f098, .src_ev_irq_msk = 0x1f09c, .src_ch_irq_clr = 0x1f0a0, .src_ev_irq_clr = 0x1f0a4,
+	.src_ieob_irq = 0x1f0b0, .src_ieob_irq_msk = 0x1f0b8, .src_ieob_irq_clr = 0x1f0c0,
+	.glob_irq_stts = 0x1f100, .glob_irq_en = 0x1f108, .glob_irq_clr = 0x1f110,
+	.gsi_irq_stts = 0x1f118, .gsi_irq_en = 0x1f120, .gsi_irq_clr = 0x1f128,
+	.intset = 0x1f180, .error_log = 0x1f200, .error_log_clr = 0x1f210,
+	.generic_cmd = 0x1f018, .cntxt_scratch = 0x1f400,
+};
+
+static const struct gsi_regs *gr = &gsi_regs_v411;
+
+#define CH_CNTXT(c, n)          (gr->ch_cntxt + 0x80 * (c) + 4 * (n))   /* n 0..3: type/dir/event ring/state, length, address */
+#define CH_QOS(c)               (gr->ch_qos + 0x80 * (c))
+#define CH_SCRATCH(c, n)        (gr->ch_scratch + 0x80 * (c) + 4 * (n))
+#define EV_CNTXT(e, n)          (gr->ev_cntxt + 0x80 * (e) + 4 * (n))   /* n 0..13: type/state, length, address, read/write pointers, moderation, MSI */
+#define CH_DOORBELL(c)          (gr->ch_doorbell + 8 * (c))
+#define EV_DOORBELL(e)          (gr->ev_doorbell + 8 * (e))
+#define GSI_STATUS              (gr->status)
+#define CH_CMD                  (gr->ch_cmd)
+#define EV_CH_CMD               (gr->ev_ch_cmd)
+#define CNTXT_TYPE_IRQ          (gr->type_irq)
+#define CNTXT_TYPE_IRQ_MSK      (gr->type_irq_msk)
+#define CNTXT_SRC_CH_IRQ        (gr->src_ch_irq)
+#define CNTXT_SRC_EV_CH_IRQ     (gr->src_ev_irq)
+#define CNTXT_SRC_CH_IRQ_MSK    (gr->src_ch_irq_msk)
+#define CNTXT_SRC_EV_CH_IRQ_MSK (gr->src_ev_irq_msk)
+#define CNTXT_SRC_CH_IRQ_CLR    (gr->src_ch_irq_clr)
+#define CNTXT_SRC_EV_CH_IRQ_CLR (gr->src_ev_irq_clr)
+#define CNTXT_SRC_IEOB_IRQ      (gr->src_ieob_irq)
+#define CNTXT_SRC_IEOB_IRQ_MSK  (gr->src_ieob_irq_msk)
+#define CNTXT_SRC_IEOB_IRQ_CLR  (gr->src_ieob_irq_clr)
+#define CNTXT_GLOB_IRQ_STTS     (gr->glob_irq_stts)
+#define CNTXT_GLOB_IRQ_EN       (gr->glob_irq_en)
+#define CNTXT_GLOB_IRQ_CLR      (gr->glob_irq_clr)
+#define CNTXT_GSI_IRQ_STTS      (gr->gsi_irq_stts)
+#define CNTXT_GSI_IRQ_EN        (gr->gsi_irq_en)
+#define CNTXT_GSI_IRQ_CLR       (gr->gsi_irq_clr)
+#define CNTXT_INTSET            (gr->intset)
+#define ERROR_LOG               (gr->error_log)
+#define ERROR_LOG_CLR           (gr->error_log_clr)
+#define GENERIC_CMD             (gr->generic_cmd)
+#define CNTXT_SCRATCH_0         (gr->cntxt_scratch)
 #define INTER_EE_SRC_CH_IRQ_MSK 0xc020
 #define INTER_EE_SRC_EV_CH_IRQ_MSK 0xc024
 
@@ -246,6 +297,25 @@ static struct channel lan_rx = { "lan-rx", 14, 1, 9, false, false, false, true, 
 static struct channel modem_tx = { "modem-tx", 2, 2, 2, true, false, true, false, false, 64, 16, 2048 };
 static struct channel modem_rx = { "modem-rx", 7, 3, 16, false, false, true, true, true, 64, 9, RECEIVE_BUFFER };
 static struct channel *channels[] = { &command, &lan_rx, &modem_tx, &modem_rx };
+
+/* IPA v4.2 (SM7150) numbers its AP channels/endpoints differently from IPA v4.11 (Linux's
+ * ipa_data-v4.2.c): command 1/6, LAN RX 2/8, modem TX 0/1, modem RX 3/9. */
+static void
+channels_choose(void)
+{
+	command.id = ipa_v42 ? 1 : 5;
+	command.endpoint = ipa_v42 ? 6 : 7;
+	command.tlv = 20;
+	lan_rx.id = ipa_v42 ? 2 : 14;
+	lan_rx.endpoint = ipa_v42 ? 8 : 9;
+	lan_rx.tlv = ipa_v42 ? 6 : 9;
+	modem_tx.id = ipa_v42 ? 0 : 2;
+	modem_tx.endpoint = ipa_v42 ? 1 : 2;
+	modem_tx.tlv = ipa_v42 ? 8 : 16;
+	modem_rx.id = ipa_v42 ? 3 : 7;
+	modem_rx.endpoint = ipa_v42 ? 9 : 16;
+	modem_rx.tlv = ipa_v42 ? 6 : 9;
+}
 #define AGGR_LIMIT_KB           12              /* the IPA closes a receive buffer once this much is in it (a page holds another 4 KB packet) */
 #define AGGR_TIME_TICKS         5               /* ... or after 5 ticks of the first pulse generator: 500 us (TIMERS_PULSE_GRAN_CFG gran 0 = 100 us) */
 
@@ -359,6 +429,58 @@ gsi_interrupts_off(void)
 	gsi_wr(CNTXT_GSI_IRQ_EN, 0);
 }
 
+/*
+ * IPA v4.2 requires the AP to allocate the modem's GSI channels (0, 1, 2, 3) using the
+ * generic EE command: opcode 2 (allocate) in GENERIC_CMD's bits 4:0, channel in 9:5,
+ * EE 1 (modem) in 13:10.  The result lands in GENERIC_EE_RESULT (CNTXT_SCRATCH_0 bits 7:5):
+ * 1 success, 2 "incorrect channel state" (already allocated, also accepted by Linux),
+ * 6 retry, 7 out of resources.  Linux does this in gsi_channel_setup() when the version is
+ * IPA_VERSION_4_2; the modem's own IPA driver then finds its channels allocated.
+ */
+extern void hakios_mpss_tell(const char *text);
+
+static bool
+gsi_modem_channel_alloc(uint32_t channel)
+{
+	uint32_t value, result = 0;
+	char said[128];
+
+	for (unsigned attempt = 0; attempt < 10; attempt++) {
+		/* GP_INT1 (bit 1) and ERROR_INT (bit 0), as Linux's gsi_generic_command() */
+		gsi_wr(CNTXT_GLOB_IRQ_EN, 1u << 0 | 1u << 1);
+		value = gsi_rd(CNTXT_SCRATCH_0);
+		value &= ~(7u << 5);
+		gsi_wr(CNTXT_SCRATCH_0, value);
+		value = (2u & 0x1f) | ((channel & 0x1f) << 5) | (1u << 10);
+		gsi_wr(GENERIC_CMD, value);
+		for (unsigned us = 0; us < 50000; us += 100) {
+			result = (gsi_rd(CNTXT_SCRATCH_0) >> 5) & 7;
+			if (result != 0) {
+				break;
+			}
+			delay_for_interval(100, NSEC_PER_USEC);
+		}
+		gsi_wr(CNTXT_GLOB_IRQ_CLR, 1u << 1);
+		gsi_wr(CNTXT_GLOB_IRQ_EN, 0);
+		if (result == 1 || result == 2) {
+			snprintf(said, sizeof(said), "ipa: the modem's GSI channel %u allocated (generic result %u after %u attempt(s))\n",
+			    channel, result, attempt + 1);
+			hakios_mpss_tell(said);
+			return true;
+		}
+		snprintf(said, sizeof(said), "ipa: the modem's GSI channel %u: generic result %u on attempt %u\n", channel, result,
+		    attempt + 1);
+		hakios_mpss_tell(said);
+		if (result != 6) {
+			break;
+		}
+	}
+	printf("ipa: the modem's GSI channel %u was not allocated (generic result %u after %s)\n", channel, result,
+	    result == 6 ? "retries" : "the command");
+	gsi_error("modem channel allocation");
+	return false;
+}
+
 /* As Linux's gsi_evt_ring_program() and gsi_channel_program(), for the GPI protocol. */
 static bool
 channel_setup(struct channel *ch)
@@ -386,14 +508,19 @@ channel_setup(struct channel *ch)
 	gsi_wr(CH_CNTXT(c, 1), ch->slots * ELEMENT_SIZE);
 	gsi_wr(CH_CNTXT(c, 2), (uint32_t)ch->tre_ring.phys);
 	gsi_wr(CH_CNTXT(c, 3), (uint32_t)(ch->tre_ring.phys >> 32));
-	/* QOS: the command channel gets the lowest round-robin weight and no escape buffer; the doorbell counts bytes */
-	value = (ch->command ? 0xf : 0) | (ch->command ? 0 : 1u << 10 /* PREFETCH_MODE: escape buffer only */) | 1u << 24;
+	/* QOS: the command channel gets the lowest round-robin weight and no escape buffer; GSI 2.11 also has
+	 * DB_IN_BYTES (bit 24), GSI 2.5 does not. */
+	value = (ch->command ? 0xf : 0) | (ch->command ? 0 : 1u << 10 /* PREFETCH_MODE: escape buffer only */);
+	if (!ipa_v42) {
+		value |= 1u << 24;
+	}
 	gsi_wr(CH_QOS(c), value);
-	/* the GPI scratch: the most outstanding TREs (in bytes), the threshold 2 TREs */
-	gsi_wr(CH_SCRATCH(c, 0), (ch->tlv * ELEMENT_SIZE) << 16);
-	gsi_wr(CH_SCRATCH(c, 1), (2 * ELEMENT_SIZE) << 16);
-	gsi_wr(CH_SCRATCH(c, 2), 0);
-	gsi_wr(CH_SCRATCH(c, 3), gsi_rd(CH_SCRATCH(c, 3)) & 0xffff);
+	/* the GPI scratch: the most outstanding TREs (in bytes) in word 3's high half, the threshold 2 TREs in
+	 * word 4's high half (the low half of word 4 is preserved) */
+	gsi_wr(CH_SCRATCH(c, 0), 0);
+	gsi_wr(CH_SCRATCH(c, 1), 0);
+	gsi_wr(CH_SCRATCH(c, 2), (ch->tlv * ELEMENT_SIZE) << 16);
+	gsi_wr(CH_SCRATCH(c, 3), ((2 * ELEMENT_SIZE) << 16) | (gsi_rd(CH_SCRATCH(c, 3)) & 0xffff));
 	return true;
 }
 
@@ -429,8 +556,15 @@ endpoint_program(const struct channel *ch)
 		ipa_wr(ENDP_INIT_MODE(ep), ch->command ? 3 | (uint32_t)lan_rx.endpoint << 4 : 0);
 	}
 	if (!ch->to_ipa && ch->aggregate) {
-		value = 1 /* AGGR_EN: aggregate */ | 4u << 2 /* AGGR_TYPE: generic */ | AGGR_LIMIT_KB << 5 | AGGR_TIME_TICKS << 12 |
-		    (ch->close_eof ? 1u << 23 /* SW_EOF_ACTIVE */ : 0);
+		if (ipa_v42) {
+			/* IPA 4.2: time limit is in units of COUNTER_CFG's 500 us granularity (1 tick);
+			 * SW_EOF_ACTIVE is bit 21, not 23 */
+			value = 1 /* AGGR_EN: aggregate */ | 4u << 2 /* AGGR_TYPE: generic */ | AGGR_LIMIT_KB << 5 | 1u << 10 |
+			    (ch->close_eof ? 1u << 21 /* SW_EOF_ACTIVE */ : 0);
+		} else {
+			value = 1 /* AGGR_EN: aggregate */ | 4u << 2 /* AGGR_TYPE: generic */ | AGGR_LIMIT_KB << 5 | AGGR_TIME_TICKS << 12 |
+			    (ch->close_eof ? 1u << 23 /* SW_EOF_ACTIVE */ : 0);
+		}
 	} else if (ch->to_ipa && ch->qmap) {
 		value = 2 /* AGGR_EN: deaggregate */ | 6u << 2 /* AGGR_TYPE: QCMAP */;
 	} else {
@@ -444,7 +578,12 @@ endpoint_program(const struct channel *ch)
 	}
 	ipa_wr(ENDP_INIT_RSRC_GRP(ep), 0);              /* resource group 0: UL/DL (the only one with limits) */
 	if (ch->to_ipa) {
-		ipa_wr(ENDP_INIT_SEQ(ep), ch->command ? 0 /* DMA */ : 4 /* 2_PASS_SKIP_LAST_UC */);
+		if (ipa_v42) {
+			/* AP_MODEM_TX: IPA_SEQ_1_PASS_SKIP_LAST_UC = 6, IPA_SEQ_REP_DMA_PARSER = 8 */
+			ipa_wr(ENDP_INIT_SEQ(ep), ch->command ? 0 /* DMA */ : (6 | 8u << 8));
+		} else {
+			ipa_wr(ENDP_INIT_SEQ(ep), ch->command ? 0 /* DMA */ : 4 /* 2_PASS_SKIP_LAST_UC */);
+		}
 	}
 	ipa_wr(ENDP_STATUS(ep), 0);                     /* no status packets */
 }
@@ -582,13 +721,20 @@ table_init(const char *what, uint8_t opcode, bool filter, uint32_t hashed_offset
 	struct {
 		uint64_t hash_rules_addr, flags, nhash_rules_addr;
 	} payload;
-	uint32_t entries = filter ? FILTER_ENTRIES : ROUTE_ENTRIES, size = entries * 8;
+	/* IPA v4.2 has no hashed tables and two filtering endpoints (AP modem TX 1 and modem AP TX 4):
+	 * the filter table is the bitmap and two entries.  IPA v4.11 has three filtering endpoints. */
+	uint32_t entries = filter ? (ipa_v42 ? 3 : FILTER_ENTRIES) : ROUTE_ENTRIES, size = entries * 8;
 	uint64_t source = table.phys + (filter ? 8 : 16);
 
-	payload.hash_rules_addr = source;
+	payload.hash_rules_addr = ipa_v42 ? 0 : source;
 	payload.nhash_rules_addr = source;
-	payload.flags = (uint64_t)size | (uint64_t)(mem_offset + hashed_offset) << 12 | (uint64_t)size << 28 |
-	    (uint64_t)(mem_offset + offset) << 40;
+	if (ipa_v42) {
+		/* size in NHASH_SIZE [39:28], offset in NHASH_ADDR [55:40]; the hashed fields stay 0 */
+		payload.flags = (uint64_t)size << 28 | (uint64_t)(mem_offset + offset) << 40;
+	} else {
+		payload.flags = (uint64_t)size | (uint64_t)(mem_offset + hashed_offset) << 12 | (uint64_t)size << 28 |
+		    (uint64_t)(mem_offset + offset) << 40;
+	}
 	return ipa_command(what, opcode, &payload, sizeof(payload));
 }
 
@@ -600,26 +746,41 @@ tables_setup(void)
 		uint64_t hdr_table_addr;
 		uint32_t flags, reserved;
 	} headers;
+	uint64_t filtered = ipa_v42 ? (1ull << 1) | (1ull << 4) : FILTERED_ENDPOINTS;
 
 	t[0] = 0;                                       /* the zero rule */
-	t[1] = FILTERED_ENDPOINTS << 1;                 /* the filter bitmap */
+	t[1] = filtered << 1;                           /* the filter bitmap */
 	for (unsigned n = 0; n < ROUTE_ENTRIES; n++) {
 		t[2 + n] = table.phys;
 	}
 	dma_sync(table.virt, (2 + ROUTE_ENTRIES) * 8);
-	if (!table_init("IPv4 route table init", IPA_CMD_IP_V4_ROUTING_INIT, false, 0x488, 0x508) ||
-	    !table_init("IPv6 route table init", IPA_CMD_IP_V6_ROUTING_INIT, false, 0x588, 0x608) ||
-	    !table_init("IPv4 filter table init", IPA_CMD_IP_V4_FILTER_INIT, true, 0x288, 0x308) ||
-	    !table_init("IPv6 filter table init", IPA_CMD_IP_V6_FILTER_INIT, true, 0x388, 0x408)) {
-		return false;
+	if (!ipa_v42) {
+		if (!table_init("IPv4 route table init", IPA_CMD_IP_V4_ROUTING_INIT, false, 0x488, 0x508) ||
+		    !table_init("IPv6 route table init", IPA_CMD_IP_V6_ROUTING_INIT, false, 0x588, 0x608) ||
+		    !table_init("IPv4 filter table init", IPA_CMD_IP_V4_FILTER_INIT, true, 0x288, 0x308) ||
+		    !table_init("IPv6 filter table init", IPA_CMD_IP_V6_FILTER_INIT, true, 0x388, 0x408)) {
+			return false;
+		}
+		headers.hdr_table_addr = zero.phys;
+		headers.flags = 0x440 | (mem_offset + 0x688) << 12;
+	} else {
+		/* IPA v4.2's local-memory layout (Linux's ipa_data-v4.2.c) */
+		if (!table_init("IPv4 route table init", IPA_CMD_IP_V4_ROUTING_INIT, false, 0, 0x03a0) ||
+		    !table_init("IPv6 route table init", IPA_CMD_IP_V6_ROUTING_INIT, false, 0, 0x0428) ||
+		    !table_init("IPv4 filter table init", IPA_CMD_IP_V4_FILTER_INIT, true, 0, 0x0290) ||
+		    !table_init("IPv6 filter table init", IPA_CMD_IP_V6_FILTER_INIT, true, 0, 0x0318)) {
+			return false;
+		}
+		headers.hdr_table_addr = zero.phys;
+		headers.flags = 0x140 | (mem_offset + 0x04a8) << 12;
 	}
-	headers.hdr_table_addr = zero.phys;
-	headers.flags = 0x440 | (mem_offset + 0x688) << 12;
 	headers.reserved = 0;
 	if (!ipa_command("header table init", IPA_CMD_HDR_INIT_LOCAL, &headers, sizeof(headers))) {
 		return false;
 	}
-	ipa_wr(IPA_FILT_ROUT_HASH_FLUSH, 0x1111);      /* the hashed tables' caches, flushed */
+	if (!ipa_v42) {
+		ipa_wr(IPA_FILT_ROUT_HASH_FLUSH, 0x1111);  /* the hashed tables' caches, flushed */
+	}
 	return true;
 }
 
@@ -774,8 +935,8 @@ hakios_ipa_poll(void (*receive)(uint8_t mux, const uint8_t *packet, size_t lengt
 void
 hakios_ipa_modem_endpoints(uint32_t *to_modem, uint32_t *from_modem)
 {
-	*to_modem = modem_tx.endpoint;          /* 2: what Linux exports as modem/tx_endpoint_id */
-	*from_modem = modem_rx.endpoint;        /* 16: modem/rx_endpoint_id */
+	*to_modem = modem_tx.endpoint;          /* 2 on IPA v4.11, 1 on v4.2 */
+	*from_modem = modem_rx.endpoint;        /* 16 on IPA v4.11, 9 on v4.2 */
 }
 
 bool
@@ -854,11 +1015,23 @@ hakios_ipa_data_setup(void)
 		printf("ipa: pages of %lu bytes, not %u: no data path\n", (unsigned long)PAGE_SIZE, RECEIVE_BUFFER);
 		return false;
 	}
+	{
+		uint32_t forced = 0;
+
+		ipa_v42 = hakios_board_has(HAKIOS_HAS_MODEM_SM7150) && !hakios_board_has(HAKIOS_HAS_MODEM_SM7325);
+		if (PE_parse_boot_argn("modem_ipa_v42", &forced, sizeof(forced))) {
+			ipa_v42 = forced != 0;
+		}
+		gr = ipa_v42 ? &gsi_regs_v42 : &gsi_regs_v411;
+		gsi_map_base = ipa_v42 ? GSI_MAP_FROM_V42 : GSI_MAP_FROM_V411;
+		gsi_map_size = ipa_v42 ? GSI_MAP_SIZE_V42 : GSI_MAP_SIZE_V411;
+		channels_choose();
+	}
 	if (ipa_regs == 0) {
 		PE_parse_boot_argn("soc_ipa_base", &ipa_regs_phys, sizeof(ipa_regs_phys));
 		PE_parse_boot_argn("soc_gsi_base", &gsi_phys, sizeof(gsi_phys));
 		ipa_regs = ml_io_map(ipa_regs_phys, IPA_REGS_SIZE);
-		gsi_regs = ml_io_map(gsi_phys + GSI_FROM, GSI_SIZE);
+		gsi_regs = ml_io_map(gsi_phys + gsi_map_base, gsi_map_size);
 	}
 	if (ipa_regs == 0 || gsi_regs == 0) {
 		printf("ipa: the registers cannot be mapped: no data path\n");
@@ -892,6 +1065,15 @@ hakios_ipa_data_setup(void)
 			return false;
 		}
 		endpoint_program(ch);
+	}
+	if (ipa_v42) {
+		for (uint32_t channel = 0; channel < 4; channel++) {
+			if (!gsi_modem_channel_alloc(channel)) {
+				printf("ipa: no data path (the AP must allocate the modem's GSI channels on IPA v4.2)\n");
+				return false;
+			}
+		}
+		printf("ipa: the modem's four GSI channels 0..3 are allocated (IPA v4.2's hardware workaround)\n");
 	}
 	for (unsigned n = 0; n < 4; n++) {
 		struct channel *ch = channels[n];
