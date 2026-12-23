@@ -1242,6 +1242,29 @@ qc_passive_decision_transitions(void)
 	CHECK(!nine_v && icl == 1500 && fccc == 1950 && fsw == 15, "DCP 5 V stays 5 V");
 }
 
+static void
+qc_force_9v_rules(void)
+{
+	/* Stock FORCE_9V is sent only after APSD DONE with a QC result and while QC_9V is clear, capped at 3 tries. */
+	CHECK(battery_qc_should_force_9v(true, true, 0x01, 0x28, 0x01, 0), "HVDCP2 DONE on 5 V sends FORCE_9V");
+	CHECK(battery_qc_should_force_9v(true, true, 0x03, 0x48, 0x01, 2), "HVDCP3 DONE on 5 V sends FORCE_9V on try 2");
+	CHECK(!battery_qc_should_force_9v(true, true, 0x03, 0x28, 0x01, 3), "no FORCE_9V once 3 tries exhausted");
+	CHECK(!battery_qc_should_force_9v(true, true, 0x03, 0x28, 0x01, -1), "negative try count rejected");
+	CHECK(!battery_qc_should_force_9v(true, true, 0x03, 0x28, 0x03, 0), "no FORCE_9V when QC_9V already set");
+
+	/* Never disturb an APSD that is not DONE or has not produced a result yet. */
+	CHECK(!battery_qc_should_force_9v(true, true, 0x00, 0x28, 0x01, 0), "no FORCE_9V while APSD running");
+	CHECK(!battery_qc_should_force_9v(true, true, 0x01, 0x00, 0x01, 0), "no FORCE_9V on result 0x00");
+	CHECK(!battery_qc_should_force_9v(true, false, 0x01, 0x28, 0x01, 0), "no FORCE_9V on status read error");
+	CHECK(!battery_qc_should_force_9v(false, true, 0x01, 0x28, 0x01, 0), "no FORCE_9V with USB offline");
+
+	/* Non-QC results never get FORCE_9V. */
+	CHECK(!battery_qc_should_force_9v(true, true, 0x01, 0x08, 0x01, 0), "plain DCP gets no FORCE_9V");
+	CHECK(!battery_qc_should_force_9v(true, true, 0x01, 0x01, 0x01, 0), "SDP gets no FORCE_9V");
+	CHECK(!battery_qc_should_force_9v(true, true, 0x01, 0x10, 0x01, 0), "FLOAT gets no FORCE_9V");
+}
+
+
 int
 main(int argc, char **argv)
 {
@@ -1263,6 +1286,7 @@ main(int argc, char **argv)
 		{ "time_asked_for_none", time_asked_for_none },
 		{ "qc_never_high_off_9v", qc_never_high_off_9v }, { "qc_profile_on_9v_tiers", qc_profile_on_9v_tiers },
 		{ "qc_apsd_qc_classification", qc_apsd_qc_classification }, { "qc_passive_decision_transitions", qc_passive_decision_transitions },
+		{ "qc_force_9v_rules", qc_force_9v_rules },
 	};
 
 	if (argc < 2) {

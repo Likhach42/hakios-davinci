@@ -71,6 +71,9 @@ stage_screenshot_bmp(uint64_t shown, uint64_t width, uint64_t height, uint64_t s
 static void reboot_with_reason(uint32_t reason);
 static efi_status set_reboot_reason(uint32_t mode);
 static int bcb_boot_fastboot(void);
+static void oem_flashboot_write(void);
+static uint8_t *flash_dl_dest;
+static uint64_t flash_dl_size;
 static void
 fb_command(char *cmd)
 {
@@ -81,7 +84,8 @@ fb_command(char *cmd)
 	{
 		if (busy && (starts_with(cmd, "oem ramdisk") || starts_with(cmd, "download:") || starts_with(cmd, "oem run") ||
 		    starts_with(cmd, "oem selftest") || starts_with(cmd, "oem hang") || starts_with(cmd, "oem recording") ||
-		    starts_with(cmd, "oem sound") || starts_with(cmd, "oem clearscreen") || starts_with(cmd, "oem memmap"))) {
+		    starts_with(cmd, "oem sound") || starts_with(cmd, "oem clearscreen") || starts_with(cmd, "oem memmap") ||
+		    starts_with(cmd, "oem flashboot"))) {
 			fb_reply("FAIL", "a kernel is running (oem stop ends it)");
 		} else if (starts_with(cmd, "oem stop")) {
 			/* the kernel looks at this once a second and comes back as it does when its time is up */
@@ -132,6 +136,8 @@ fb_command(char *cmd)
 			} else {
 				fb_reply("OKAY", "");
 			}
+		} else if (starts_with(cmd, "oem flashboot")) {
+			oem_flashboot_write();
 		} else if (starts_with(cmd, "oem read ") && !busy) {
 			/*
 			 * "oem read NAME OFFSET LENGTH" (hex; whole blocks, at most 2 MB): that part of a GPT
@@ -288,6 +294,9 @@ fb_command(char *cmd)
 		} else if (starts_with(cmd, "download:")) {
 			const char *size_text = cmd + 9;
 			uint64_t total = 0, got = 0, before, limit;
+
+			flash_dl_size = 0;
+			flash_dl_dest = NULL;
 			uint8_t *dest = (uint8_t *)(uintptr_t)payload_at;
 			int to_ramdisk = download_to_ramdisk;
 			efi_block_io *patch_data = to_ramdisk ? NULL : dsu_patch_data;
@@ -343,6 +352,9 @@ fb_command(char *cmd)
 			if (got == total) {
 				if (to_ramdisk == 1) {
 					resident_rd_size = before + total;
+				} else if (to_ramdisk == 0) {
+					flash_dl_dest = dest;
+					flash_dl_size = got;
 				}
 				fb_reply("OKAY", "");
 			} else {
@@ -672,7 +684,7 @@ pon_arb_wait_status(uintptr_t st_reg)
 }
 
 static int
-pon_spmi_find_chan(uintptr_t *obs_out, uintptr_t *wr_out)
+pon_spmi_find_chan(uint32_t periph, uintptr_t *obs_out, uintptr_t *wr_out)
 {
 	const uintptr_t core = 0x0c440000UL, cnfg = 0x0c40a000UL, obs = 0x0e600000UL, chn = 0x0c600000UL;
 	uint32_t ver = pon_arb_rd(core), nch, found = 0xffffffffu;
@@ -687,7 +699,7 @@ pon_spmi_find_chan(uintptr_t *obs_out, uintptr_t *wr_out)
 	for (uint32_t n = 0; n < nch; n++) {
 		uint32_t map = pon_arb_rd(core + 0x900 + 4 * n);
 
-		if (map == 0 || ((map >> 8) & 0xfffu) != 0x08u) {
+		if (map == 0 || ((map >> 8) & 0xfffu) != periph) {
 			continue;
 		}
 		if ((pon_arb_rd(cnfg + 0x700 + 4 * n) & 7) == 0) {
@@ -729,24 +741,24 @@ reboot_pon_spare_set(uint32_t mode)
 	uintptr_t obs, wr;
 	uint8_t val = (uint8_t)((mode & 0xffu) << 1), cur = 0, back = 0;
 
-	if (pon_spmi_find_chan(&obs, &wr) != 0) {
+	if (pon_spmi_find_chan(0x08u, &obs, &wr) != 0) {
 		return -1;
 	}
-	for (int attempt = 0; attempt < 30; attempt++) {
+	for (int attempt = 0; attempt < 25; attempt++) {
 		if (!pon_spmi_read_byte(obs, 0x8f, &cur)) {
-			delay_us(2000);
+			delay_us(40000);
 			continue;
 		}
 		uint8_t want = (uint8_t)((cur & ~0xfeu) | (val & 0xfeu));
 
 		if (!pon_spmi_write_byte(wr, 0x8f, want)) {
-			delay_us(2000);
+			delay_us(40000);
 			continue;
 		}
 		if (pon_spmi_read_byte(obs, 0x8f, &back) && ((back & 0xfeu) == (val & 0xfeu))) {
 			return 0;
 		}
-		delay_us(2000);
+		delay_us(40000);
 	}
 	return -2;
 }
@@ -804,6 +816,106 @@ reboot_with_reason(uint32_t mode)
 }
 
 /*
+ * "oem flashboot": write the last fully downloaded (fastboot stage) Android boot image to the fixed GPT
+ * partition "boot". Host never passes a partition name. Guards: only with no kernel running (!busy),
+ * UFS list taken back to UEFI, ANDROID! magic checked, size block-aligned and within the boot partition's
+ * own last_block, BlockIo of that partition alone, and every chunk verified by read-back. Never called
+ * through while a kernel runs, and non-boot partitions are never referenced.
+ */
+static void
+oem_flashboot_write(void)
+{
+	static const uint8_t android_magic[8] = { 'A', 'N', 'D', 'R', 'O', 'I', 'D', '!' };
+	uint64_t size = flash_dl_size, bs;
+	const uint8_t *src = flash_dl_dest;
+	efi_block_io *bio;
+
+	if (size == 0 || src == NULL) {
+		fb_reply("FAIL", "no complete staged image (use fastboot stage IMAGE first)");
+		return;
+	}
+	bio = partition_named("boot");
+	if (bio == NULL || bio->media == NULL || bio->media->read_only) {
+		fb_reply("FAIL", "boot partition not found or read-only");
+		return;
+	}
+	bs = bio->media->block_size;
+	if (bs < 512 || bs > BLOCK_BUFFER_SIZE || (bs & (bs - 1)) != 0 || size < bs ||
+	    (size - 1) / bs > bio->media->last_block) {
+		fb_reply("FAIL", "image size too small or extends past the boot partition");
+		return;
+	}
+	for (unsigned i = 0; i < 8; i++) {
+		if (src[i] != android_magic[i]) {
+			fb_reply("FAIL", "staged image has no ANDROID! boot header");
+			return;
+		}
+	}
+	hc_take_back("oem flashboot");
+	print("flashboot: writing %d bytes to fixed GPT partition boot (bs=%d, last_block=%d)\n",
+	    size, (uint64_t)bs, bio->media->last_block);
+
+	uint64_t full = (size / bs) * bs;
+
+	for (uint64_t off = 0; off < full;) {
+		uint64_t chunk = full - off > BLOCK_BUFFER_SIZE ? BLOCK_BUFFER_SIZE : full - off;
+		uint64_t lba = off / bs;
+
+		host_last_cmd = READ_SYSREG(CNTVCT_EL0);
+		wdt_pet();
+		memcpy(block_buffer, src + off, (size_t)chunk);
+		if (EFI_ERROR(bio->write_blocks(bio, bio->media->media_id, lba, chunk, block_buffer))) {
+			print("flashboot: write failed at offset %d\n", off);
+			fb_reply("FAIL", "boot write failed");
+			return;
+		}
+		if (EFI_ERROR(bio->read_blocks(bio, bio->media->media_id, lba, chunk, block_buffer))) {
+			print("flashboot: verify read failed at offset %d\n", off);
+			fb_reply("FAIL", "boot verify read failed");
+			return;
+		}
+		for (uint64_t i = 0; i < chunk; i++) {
+			if (block_buffer[i] != src[off + i]) {
+				print("flashboot: verify mismatch at offset %d\n", off + i);
+				fb_reply("FAIL", "boot verify mismatch");
+				return;
+			}
+		}
+		off += chunk;
+	}
+
+	uint64_t tail = size - full;
+	if (tail != 0) {
+		/* Partial final block: read-modify-write that one whole bs-sized block so the bytes after size stay intact. */
+		uint64_t lba = full / bs;
+
+		host_last_cmd = READ_SYSREG(CNTVCT_EL0);
+		wdt_pet();
+		if (EFI_ERROR(bio->read_blocks(bio, bio->media->media_id, lba, bs, block_buffer))) {
+			fb_reply("FAIL", "boot last-block read failed");
+			return;
+		}
+		memcpy(block_buffer, src + full, (size_t)tail);
+		if (EFI_ERROR(bio->write_blocks(bio, bio->media->media_id, lba, bs, block_buffer))) {
+			fb_reply("FAIL", "boot last-block write failed");
+			return;
+		}
+		if (EFI_ERROR(bio->read_blocks(bio, bio->media->media_id, lba, bs, block_buffer))) {
+			fb_reply("FAIL", "boot last-block verify read failed");
+			return;
+		}
+		for (uint64_t i = 0; i < tail; i++) {
+			if (block_buffer[i] != src[full + i]) {
+				fb_reply("FAIL", "boot last-block verify mismatch");
+				return;
+			}
+		}
+	}
+	print("flashboot: %d bytes written to boot and verified OK\n", size);
+	fb_reply("OKAY", "");
+}
+
+/*
  * A kernel is running on another core and this one watches it: see whether the host has said
  * something meanwhile, without waiting for it to. This is how a run can be asked to end, and
  * the screen and the log be had while it lasts.
@@ -818,6 +930,134 @@ usb_poll_command(void)
 
 	if (USB == NULL) {
 		return;         /* this run was not started over USB */
+	}
+	{
+		/* Keep the DWC3 gadget (and its D+ pull-up) only for a real USB data host. On a charger-only port
+		 * (PMIC APSD result OCP/DCP/HVDCP2/HVDCP3, never SDP/CDP/FLOAT) hold D+/D- free for PMIC's HVDCP
+		 * with no timed interruptions at all. A USB probe window is opened only after a real physical
+		 * unplug of the plug/VBUS flag (USBIN 0x1310 bit 0x10) followed by a re-attach. */
+		enum { UG_HOST_ACTIVE = 0, UG_CHARGE_FREE, UG_HOST_PROBE };
+		static uint64_t phase_ms, last_chk_ms, last_log_ms, unplug_ms;
+		static int ug_mode, rerun_sent, charge_hits, unplug_seen;
+		uint64_t now_ms = READ_SYSREG(CNTVCT_EL0) / (READ_SYSREG(CNTFRQ_EL0) / 1000ULL);
+
+		switch (ug_mode) {
+		case UG_HOST_ACTIVE:
+			if (now_ms - last_chk_ms >= 1000ULL) {
+				last_chk_ms = now_ms;
+				uintptr_t obs = 0, wr = 0;
+				uint8_t ast = 0, ares = 0, plg = 0;
+				int ok = pon_spmi_find_chan(0x13u, &obs, &wr) == 0 &&
+				    pon_spmi_read_byte(obs, 0x07, &ast) &&
+				    pon_spmi_read_byte(obs, 0x08, &ares) &&
+				    pon_spmi_read_byte(obs, 0x10, &plg);
+				uint8_t r = ares & 0x7f;
+				int charger_only = ok && (plg & 0x10) && (ast & 0x01) &&
+				    (r == 0x02 || r == 0x08 || r == 0x28 || r == 0x48);
+
+				charge_hits = charger_only ? charge_hits + 1 : 0;
+				if (charge_hits >= 5) {
+					if (USB->stop != NULL) {
+						USB->stop();
+					}
+					usb_rx_queued = 0;
+					usb_connected = 0;
+					charge_hits = 0;
+					rerun_sent = 0;
+					unplug_seen = 0;
+					ug_mode = UG_CHARGE_FREE;
+					phase_ms = now_ms;
+					last_log_ms = now_ms;
+					print("usb: charger port confirmed by PMIC (res=%x), gadget stopped to free D+/D-\n",
+					    (uint64_t)r);
+					return;
+				}
+			}
+			break;      /* normal USB polling below */
+
+		case UG_CHARGE_FREE: {
+			uintptr_t obs = 0, wr = 0;
+			(void)pon_spmi_find_chan(0x13u, &obs, &wr);
+
+			/* 100 ms polling of physical plug/VBUS presence catches the cable being moved between ports. */
+			if (now_ms - last_chk_ms >= 100ULL) {
+				last_chk_ms = now_ms;
+				uint8_t plg = 0;
+				if (obs != 0 && pon_spmi_read_byte(obs, 0x10, &plg)) {
+					if (!(plg & 0x10)) {
+						if (!unplug_seen) {
+							unplug_seen = 1;
+						}
+						unplug_ms = now_ms;
+					} else if (unplug_seen && now_ms - unplug_ms >= 2000ULL) {
+						/* Plug was physically absent and came back 2 s ago: open a USB host window once. */
+						efi_status sst;
+
+						unplug_seen = 0;
+						sst = USB->start_ex(&usb_desc_set);
+						usb_rx_queued = 0;
+						usb_connected = 0;
+						ug_mode = UG_HOST_PROBE;
+						phase_ms = now_ms;
+						print("usb: plug re-attach after physical unplug; probing USB host start_ex=%x\n",
+						    (uint64_t)sst);
+						if (EFI_ERROR(sst)) {
+							ug_mode = UG_CHARGE_FREE;
+							rerun_sent = 0;
+							phase_ms = now_ms;
+						}
+						return;
+					}
+				}
+			}
+			if (!rerun_sent && now_ms - phase_ms >= 1500ULL) {
+				rerun_sent = 1;
+				uint8_t cmd_v = 0;
+				if (obs != 0 && pon_spmi_read_byte(obs, 0x41, &cmd_v)) {
+					(void)pon_spmi_write_byte(wr, 0x41, (uint8_t)(cmd_v | 1u));
+				}
+				print("usb: free D+/D-: clean APSD_RERUN done\n");
+			}
+			if (now_ms - last_log_ms >= 10000ULL) {
+				last_log_ms = now_ms;
+				uint8_t ast = 0, ares = 0, qcs = 0;
+				if (obs != 0) {
+					(void)pon_spmi_read_byte(obs, 0x07, &ast);
+					(void)pon_spmi_read_byte(obs, 0x08, &ares);
+					(void)pon_spmi_read_byte(obs, 0x09, &qcs);
+				}
+				print("usb: charger status: apsd_st=%x res=%x qc_st=%x\n",
+				    (uint64_t)ast, (uint64_t)ares, (uint64_t)qcs);
+			}
+			return;         /* DWC3 left stopped: do not run USB polling below */
+		}
+
+		default: {          /* UG_HOST_PROBE */
+			int configured = USB == &dwc3_usb_protocol && dwc3_g.configured;
+			uint64_t lim_ms = (USB == &dwc3_usb_protocol && dwc3_g.setup_count > 0) ? 4500ULL : 3500ULL;
+
+			if (configured) {
+				ug_mode = UG_HOST_ACTIVE;
+				charge_hits = 0;
+				print("usb: PC USB host configured gadget; resuming normal USB\n");
+				break;  /* normal polling below */
+			}
+			if (now_ms - phase_ms >= lim_ms) {
+				if (USB->stop != NULL) {
+					USB->stop();
+				}
+				usb_rx_queued = 0;
+				usb_connected = 0;
+				rerun_sent = 0;
+				unplug_seen = 0;
+				ug_mode = UG_CHARGE_FREE;
+				phase_ms = now_ms;
+				last_log_ms = now_ms;
+				return;
+			}
+			break;          /* still inside the probe window: serve USB */
+		}
+		}
 	}
 	if (usb_need_restart) {
 		usb_gadget_service_restart();

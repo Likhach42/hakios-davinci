@@ -436,6 +436,32 @@ battery_charger_update16(uint16_t addr, uint8_t mask, uint8_t value)
 	return true;
 }
 
+/* Mask write to a command register whose bits self-clear (CMD_HVDCP_2): no read-back equality check. */
+static void
+battery_charger_cmd16(uint16_t addr, uint8_t mask, uint8_t value)
+{
+	unsigned page = (addr >> 8) - BATTERY_CHARGER_FIRST_PAGE;
+	uint8_t now;
+	const char *problem;
+
+	if (page >= BATTERY_CHARGER_PAGES || battery_charger_write[page] == 0) {
+		return;
+	}
+	hakios_spmi_lock();
+	problem = hakios_spmi_read(hakios_spmi_observer(&battery_qg_arb, battery_charger_channel[page]),
+	    (uint8_t)addr, &now, 1);
+	if (problem == NULL) {
+		uint8_t want = (uint8_t)((now & ~mask) | (value & mask));
+
+		problem = hakios_spmi_write(battery_charger_write[page], (uint8_t)addr, want);
+	}
+	hakios_spmi_unlock();
+	if (problem != NULL) {
+		battery_charger_failures++;
+		printf("battery: charger cmd 0x%04x <- 0x%02x: %s\n", addr, value & mask, problem);
+	}
+}
+
 /* What the charger's own status says: USB power present, and its charging state (STATUS_1 bits 2:0). */
 static void
 battery_charger_status(void)
@@ -467,7 +493,7 @@ battery_charger_init(void)
 		{ 0x107d, 0xff, 250 },          /* recharge at 98% SOC */
 		{ 0x1042, 0x01, 0x01 },         /* CHARGING_ENABLE_CMD: charging enabled */
 		{ 0x135b, 0xc0, 0x40 },         /* HVDCP_PULSE_COUNT_MAX: QC2 pulse ceiling 9 V (not 12 V) */
-		{ 0x1360, 0xff, 8 },            /* USBIN_ADAPTER_ALLOW: USBIN_ADAPTER_ALLOW_5V_TO_9V (stock 5 V->9 V) */
+		{ 0x1360, 0xff, 3 },            /* USBIN_ADAPTER_ALLOW: USBIN_ADAPTER_ALLOW_5V_OR_9V (5 V and 9 V allowed) */
 		{ 0x1362, 0x6c, 0x4c },         /* USBIN_OPTIONS_1_CFG: HVDCP_EN + AUTH_ALG + BC1P2 auto, no HVDCP autonomous */
 		{ 0x1366, 0x01, 0x01 },         /* USBIN_ICL_OPTIONS: USBIN_MODE_CHG */
 		{ 0x1342, 0x01, 0x00 },         /* CMD_ICL_OVERRIDE: off */
@@ -533,11 +559,12 @@ battery_charger_init(void)
 }
 
 /*
- * Passive QC 9 V (HVDCP) charge profile for an 18 W adapter (9 V 2 A label): PMIC runs HVDCP, we limit currents.
+ * QC 9 V (HVDCP) charge profile for an 18 W adapter (9 V 2 A label): PMIC runs APSD/auth, we send FORCE_9V once and limit currents.
  * Register addresses and sequence follow Xiaomi's downstream PM6150/SMB5 driver (smb5-reg.h, smb5-lib.c):
  *   USBIN_OPTIONS_1_CFG  0x1362: HVDCP_EN 0x04, HVDCP_AUTH_ALG 0x40, BC1P2 auto detect 0x08 (set once in charger_init)
- *   USBIN_ADAPTER_ALLOW  0x1360: USBIN_ADAPTER_ALLOW_5V_TO_9V = 8 (set once in charger_init, never toggled per poll)
+ *   USBIN_ADAPTER_ALLOW  0x1360: USBIN_ADAPTER_ALLOW_5V_OR_9V = 3 (set once in charger_init, not toggled per poll)
  *   HVDCP_PULSE_MAX      0x135B: bits 7:6 = 0x40 (QC2 pulse count capped at 9 V, set once in charger_init)
+ *   CMD_HVDCP_2          0x1343: FORCE_9V bit 0x10 (self-clearing; stock sends it from hvdcp_3p0_auth_done)
  *   APSD_STATUS          0x1307: APSD_DTC_STATUS_DONE 0x01, QC_CHARGER 0x02
  *   APSD_RESULT          0x1308: mask 0x7f; SMB5 table values: SDP 0x01, OCP 0x02, CDP 0x04, DCP 0x08,
  *                        FLOAT 0x10, HVDCP2 0x28, HVDCP3 0x48 (0x00 while a detection cycle is running)
@@ -546,11 +573,11 @@ battery_charger_init(void)
  *   FAST_CHARGE_CURRENT  0x1061: 50 mA a step (hardware max 3.5 A);  USBIN_CURRENT_LIMIT_CFG 0x1370: 50 mA a step
  *   BAT_TEMP_STATUS      0x100D: hard hot/cold (and AFP) bits 0x0f, soft hot/cold bits 0x30
  *
- * Passive policy (as downstream smb5-lib.c runs it): the PMIC's own APSD/HVDCP engine does the plug-in detection
- * and switches a QC adapter to 9 V by itself. We never write CMD_APSD/CMD_HVDCP_2 and never toggle HVDCP_EN or
- * adapter allowance here -- forcing a rerun or disabling HVDCP mid-handshake read a stale DONE bit with result
- * 0x00 and power-cycled USBIN on a live host. We only read status and apply current/FSW limits on change:
- * elevated limits only when USB is online, APSD is DONE with a QC result, and QC_9V is confirmed this tick.
+ * Policy: the PMIC's own APSD/HVDCP engine does plug-in detection and authentication. We never write APSD_RERUN and
+ * never toggle HVDCP_EN or adapter allowance in the poll (manual rerun + disabling HVDCP mid-handshake read a stale
+ * DONE bit with result 0x00 and power-cycled USBIN on a live host). Like downstream hvdcp_3p0_auth_done, we send
+ * FORCE_9V once per poll (at most 3 per attach) only AFTER APSD is DONE with a QC result while QC_9V is not yet set.
+ * Elevated current/FSW limits are applied only when QC_9V is confirmed this tick, and written only on change.
  */
 static int battery_qc_icl_ma = -1, battery_qc_fccc_ma = -1, battery_qc_fsw = -1;
 
@@ -562,7 +589,7 @@ battery_qc_on(void)
 	if (cached < 0) {
 		uint32_t en = 1;
 
-		/* charger_qc=0: leave current limits and switcher frequency as charger_init set them (default 1: follow confirmed QC 9 V with a thermal/SOC-limited profile). */
+		/* charger_qc=0: this driver sends no FORCE_9V and changes no current limits or switcher frequency (PMIC stays on charger_init's base setup; default 1: stock FORCE_9V after QC APSD with a thermal/SOC-limited profile on confirmed 9 V). */
 		if (PE_parse_boot_argn("charger_qc", &en, sizeof(en)) && en == 0) {
 			cached = 0;
 		} else {
@@ -631,6 +658,26 @@ battery_qc_passive_decision(bool usb_online, bool st_ok, uint8_t apsd_st, uint8_
 	battery_qc_policy_values(soc, nine_v, ts, icl_out, fccc_out);
 }
 
+/*
+ * Stock FORCE_9V (CMD_HVDCP_2 0x1343, bit 0x10), as smb5's hvdcp_3p0_auth_done handler sends it for QC2:
+ * only AFTER APSD is DONE with a non-zero QC result (never rerunning or interrupting APSD), only while
+ * QC_9V is not confirmed, and at most BATTERY_QC_FORCE_9V_MAX_TRIES times per USB attach.
+ */
+#define BATTERY_QC_FORCE_9V_MAX_TRIES 3
+static int battery_qc_force_tries;
+
+static bool
+battery_qc_should_force_9v(bool usb_online, bool st_ok, uint8_t apsd_st, uint8_t apsd_res, uint8_t qc_st, int tries)
+{
+	if (!usb_online || !st_ok || tries < 0 || tries >= BATTERY_QC_FORCE_9V_MAX_TRIES) {
+		return false;
+	}
+	if (!(apsd_st & 0x01) || (apsd_res & 0x7f) == 0 || !battery_qc_result_is_qc(apsd_st, apsd_res)) {
+		return false;
+	}
+	return (qc_st & 0x02) == 0;
+}
+
 static void
 battery_hvdcp_poll(int soc)
 {
@@ -644,6 +691,21 @@ battery_hvdcp_poll(int soc)
 	    battery_charger_read16(0x1308, &res) == NULL &&
 	    battery_charger_read16(0x1309, &qc_st) == NULL;
 	bool temp_ok = battery_charger_read16(0x100d, &ts) == NULL;
+
+	/* Reset the per-attach FORCE_9V budget when USB goes away or a completed APSD proves a non-QC source. */
+	if (!battery_charger_usb_online || (st_ok && !(apsd_st & 0x01)) ||
+	    (st_ok && (res & 0x7f) != 0 && !battery_qc_result_is_qc(apsd_st, res))) {
+		battery_qc_force_tries = 0;
+	}
+
+	if (battery_qc_should_force_9v(battery_charger_usb_online, st_ok, apsd_st, res, qc_st, battery_qc_force_tries)) {
+		battery_qc_force_tries++;
+		battery_charger_cmd16(0x1343, 0x10, 0x10);      /* CMD_HVDCP_2: FORCE_9V (self-clearing) */
+		printf("battery: qc: APSD done QC (st=0x%02x res=0x%02x qc_st=0x%02x), sent FORCE_9V (%d/%d)\n",
+		    (unsigned)apsd_st, (unsigned)(res & 0x7f), (unsigned)qc_st,
+		    battery_qc_force_tries, BATTERY_QC_FORCE_9V_MAX_TRIES);
+	}
+
 	int icl = 1500, fccc = 1950;
 	uint8_t fsw = 15;
 	bool nine_v = false;
@@ -658,6 +720,18 @@ battery_hvdcp_poll(int soc)
 	    : !battery_qc_result_is_qc(apsd_st, res) ? "non-QC source (5 V limits)"
 	    : "QC adapter still on 5 V (5 V limits)";
 
+	{
+		static int last_qc_key = -1;
+		int key = ((int)apsd_st << 24) | ((int)(res & 0x7f) << 16) | ((int)qc_st << 8) |
+		    (nine_v ? 0x80 : 0) | (st_ok ? 0x40 : 0) | (battery_charger_usb_online ? 0x20 : 0);
+
+		if (key != last_qc_key) {
+			last_qc_key = key;
+			printf("battery: qc: status APSD st=0x%02x res=0x%02x qc_st=0x%02x -> %s (usb_online=%d nine_v=%d)\n",
+			    (unsigned)apsd_st, (unsigned)(res & 0x7f), (unsigned)qc_st, why,
+			    (int)battery_charger_usb_online, nine_v ? 1 : 0);
+		}
+	}
 	battery_qc_limits(icl, fccc, temp_ok ? ts : (uint8_t)0x10, why, false);
 	if (fsw != battery_qc_fsw) {
 		if (battery_charger_update16(0x1150, 0xff, fsw)) {
