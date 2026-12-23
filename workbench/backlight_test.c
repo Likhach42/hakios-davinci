@@ -50,6 +50,13 @@ test_raw(void)
 	CHECK(bl_level_to_raw(1, 0, 255) <= 1, "%u", bl_level_to_raw(1, 0, 255));
 	/* nonsense limits: the least */
 	CHECK(bl_level_to_raw(700, 50, 10) == 50, "%u", bl_level_to_raw(700, 50, 10));
+	/* the bottom of the slider is kept above a merely dark panel: at least 1/128 of the range */
+	CHECK(bl_dcs_lowest(1, 2047) == 2047 / 128, "%u", bl_dcs_lowest(1, 2047));
+	CHECK(bl_dcs_lowest(2, 2047) == 2047 / 128, "%u", bl_dcs_lowest(2, 2047));
+	CHECK(bl_dcs_lowest(100, 2047) == 100, "%u", bl_dcs_lowest(100, 2047));
+	CHECK(bl_dcs_lowest(1, 15) == 1, "%u", bl_dcs_lowest(1, 15));
+	CHECK(bl_level_to_raw(0, bl_dcs_lowest(2, 2047), 2047) == 2047 / 128, "%u",
+	    bl_level_to_raw(0, bl_dcs_lowest(2, 2047), 2047));
 	for (uint32_t level = 1, last = bl_level_to_raw(0, 8, 2047); level <= 1000; level++) {
 		uint32_t raw = bl_level_to_raw(level, 8, 2047);
 
@@ -140,6 +147,30 @@ test_step(void)
 }
 
 static void
+test_night(void)
+{
+	uint16_t r, g, b, last_g = 256, last_b = 256;
+
+	bl_night_gains(6500, &r, &g, &b);
+	CHECK(r == 256 && g == 256 && b == 256, "6500 K is the panel's own white: %u %u %u", r, g, b);
+	bl_night_gains(2700, &r, &g, &b);
+	CHECK(r == 256 && g == 168 && b == 89, "2700 K: %u %u %u", r, g, b);
+	bl_night_gains(4000, &r, &g, &b);
+	CHECK(r == 256 && g == 207 && b == 170, "4000 K: %u %u %u", r, g, b);
+	/* colder than the curve starts is the curve's start; warmer than its end is its end */
+	bl_night_gains(9000, &r, &g, &b);
+	CHECK(r == 256 && g == 256 && b == 256, "9000 K: %u %u %u", r, g, b);
+	bl_night_gains(1000, &r, &g, &b);
+	CHECK(r == 256 && g == 152 && b == 51, "1000 K: %u %u %u", r, g, b);
+	for (uint32_t cct = 6500; cct >= 2300; cct -= 25) {
+		bl_night_gains(cct, &r, &g, &b);
+		CHECK(r == 256 && g <= last_g && b <= last_b && g >= b, "at %u K: %u %u %u", cct, r, g, b);
+		last_g = g;
+		last_b = b;
+	}
+}
+
+static void
 test_dcs(void)
 {
 	uint32_t w[4] = { 0 }, length = 0;
@@ -171,6 +202,7 @@ main(void)
 	test_dim();
 	test_lux();
 	test_step();
+	test_night();
 	test_dcs();
 	printf("backlight_test: %d checks, %d failed\n", checks, failures);
 	return failures != 0;

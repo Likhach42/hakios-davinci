@@ -50,6 +50,10 @@ ml_io_map(vm_offset_t phys, vm_size_t size)
 	return (vm_offset_t)page;
 }
 
+/* the SPMI bus's lock is board/buttons.c's; these scenarios are a board without the PMIC fuel gauge */
+void hakios_spmi_lock(void) {}
+void hakios_spmi_unlock(void) {}
+
 /* a whole update, as the loader makes it: the sequence odd while it is written */
 static void
 publish(uint32_t flags, int soc, int mv, int ma, int c)

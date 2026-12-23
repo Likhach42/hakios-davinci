@@ -29,6 +29,10 @@
 #include "log.h"
 #define printf hakios_say
 
+#include "mmio.h"
+/* the PMIC arbiter and its transfers (board/spmi.h); hakios_spmi_lock() is board/buttons.c's */
+#include "spmi.h"
+
 #define LOADER_BATTERY_MAGIC            0x2154544142574452ULL
 #define LOADER_BATTERY_VERSION          1
 #define LOADER_BATTERY_VALID            (1u << 0)
@@ -102,7 +106,7 @@ battery_snapshot(struct loader_battery *out)
 	return false;
 }
 
-static int battery_source_dsp;
+static int battery_source_dsp, battery_source_qg;
 
 /*
  * When the source in use last said something new (mach_absolute_time): the loader's cache when its polls or its
@@ -308,6 +312,11 @@ battery_tell_ios(const struct loader_battery *sample)
 	state.status = !external ? 2 : gaining ? 1 : battery_shown_tenths >= 1000 ? 4 : 3;
 	lck_mtx_lock(&battery_report_lock);
 	if (!battery_source_dsp) {
+		/* The QG's raw linear percentage is rough (it said 33% while the status bar drew 13%), so for QG report
+		 * the smoothed charge iOS is shown; the loader cache's own figure is kept as reported. */
+		if (battery_source_qg && battery_shown_tenths >= 0) {
+			battery_soc_percent = (battery_shown_tenths + 5) / 10;
+		}
 		battery_time_tell(&state);
 		HakiosBatteryReport(&state, sizeof(state));
 	}
@@ -322,28 +331,345 @@ battery_tell_ios(const struct loader_battery *sample)
 	}
 }
 
+/* ---- the PMIC's own fuel gauge: PM6150's QG over SPMI (feature battery-qg) ----------------------------- */
+
 /*
- * A look at the loader's cache. It is new when the loader has polled since the last look (its polls or its sequence
- * moved on; the loader polls every 5 seconds while the kernel runs, except while the kernel's own UFS list is in).
- * While the audio DSP's battery manager reports, the cache is only looked at: the DSP knows better, unless it has
- * gone quiet while the cache is new -- then the cache is passed on again, until the DSP speaks again.
+ * The QG block at slave << 8 | 0x48 (qgauge@4800): its filtered voltage and current samples are little endian;
+ * Linux's qcom_qg.c (drivers/power/supply/qcom_qg.c) gives the conversions. Its current is the opposite sign of
+ * battery.c's (positive while charging there), so it is negated here to keep this file's discharge-positive way.
+ * The QG knows no charger and no temperature; a net current into the cell is taken for a charger charging it.
+ */
+#define BATTERY_QG_REG_AVG_VOLTAGE      0x80
+#define BATTERY_QG_REG_AVG_CURRENT      0x82
+#define BATTERY_QG_REG_LAST_VOLTAGE     0xc0
+#define BATTERY_QG_REG_LAST_CURRENT     0xc2
+
+static struct hakios_spmi battery_qg_arb;
+static uint32_t battery_qg_channel;
+static bool battery_qg_mapped, battery_qg_said;
+static int battery_qg_min_mv = 3400, battery_qg_max_mv = 4400;
+static const char *battery_qg_name = "the PMIC's QG";
+static uint64_t battery_qg_reads, battery_qg_failures;
+
+static const char *
+battery_qg_read_regs(uint8_t reg, uint8_t *bytes, uint32_t count)
+{
+	const char *problem;
+
+	hakios_spmi_lock();
+	problem = hakios_spmi_read(hakios_spmi_observer(&battery_qg_arb, battery_qg_channel), reg, bytes, count);
+	hakios_spmi_unlock();
+	return problem;
+}
+
+
+/* ---- the PM6150's charger (SMB5: charger@1000 on SPMI slave 0) ------------------------------------------ */
+
+/*
+ * Linux's drivers/power/supply/qcom_smbx.c (pm8150b_match_data, smb5_init_seq): the charger block is at
+ * 0x1000 in the PM6150's SPMI register space, its registers span pages 0x10..0x16 (one arbiter channel
+ * each, slave 0). Without this the phone runs on the bootloader's last state: no charge enable, USB input
+ * suspended and a 500 mA input limit, so on a computer's port the battery only drains. Every write goes
+ * through the arbiter like the QG's reads; a page that is not ours to write is left alone.
+ */
+#define BATTERY_CHARGER_FIRST_PAGE      0x10
+#define BATTERY_CHARGER_PAGES           8
+
+static bool battery_charger_pages[BATTERY_CHARGER_PAGES];
+static uint32_t battery_charger_channel[BATTERY_CHARGER_PAGES];
+static vm_offset_t battery_charger_write[BATTERY_CHARGER_PAGES];
+static bool battery_charger_ok;
+static uint32_t battery_charger_failures;
+static bool battery_charger_usb_online;
+static int battery_charger_state;
+
+static const char *
+battery_charger_read16(uint16_t addr, uint8_t *value)
+{
+	unsigned page = (addr >> 8) - BATTERY_CHARGER_FIRST_PAGE;
+	const char *problem;
+
+	if (page >= BATTERY_CHARGER_PAGES || !battery_charger_pages[page]) {
+		return "no channel";
+	}
+	hakios_spmi_lock();
+	problem = hakios_spmi_read(hakios_spmi_observer(&battery_qg_arb, battery_charger_channel[page]),
+	    (uint8_t)addr, value, 1);
+	hakios_spmi_unlock();
+	return problem;
+}
+
+static bool
+battery_charger_update16(uint16_t addr, uint8_t mask, uint8_t value)
+{
+	unsigned page = (addr >> 8) - BATTERY_CHARGER_FIRST_PAGE;
+	uint8_t now, want, back = 0;
+	const char *problem;
+
+	if (page >= BATTERY_CHARGER_PAGES || battery_charger_write[page] == 0) {
+		return false;
+	}
+	hakios_spmi_lock();
+	problem = hakios_spmi_read(hakios_spmi_observer(&battery_qg_arb, battery_charger_channel[page]),
+	    (uint8_t)addr, &now, 1);
+	if (problem == NULL) {
+		want = (uint8_t)((now & ~mask) | (value & mask));
+		if (want != now) {
+			problem = hakios_spmi_write(battery_charger_write[page], (uint8_t)addr, want);
+			if (problem == NULL) {
+				problem = hakios_spmi_read(hakios_spmi_observer(&battery_qg_arb,
+				    battery_charger_channel[page]), (uint8_t)addr, &back, 1);
+			}
+			if (problem == NULL && back != want) {
+				problem = "did not read back";
+			}
+		}
+	}
+	hakios_spmi_unlock();
+	if (problem != NULL) {
+		battery_charger_failures++;
+		if (battery_charger_failures <= 8) {
+			printf("battery: charger 0x%04x mask 0x%02x <- 0x%02x: %s\n", addr, mask, value & mask, problem);
+		}
+		return false;
+	}
+	return true;
+}
+
+/* What the charger's own status says: USB power present, and its charging state (STATUS_1 bits 2:0). */
+static void
+battery_charger_status(void)
+{
+	uint8_t path = 0, status = 0;
+
+	if (battery_charger_read16(0x110b, &path) != NULL) {
+		return;
+	}
+	if (battery_charger_read16(0x1006, &status) != NULL) {
+		return;
+	}
+	battery_charger_usb_online = (path & 0x10) != 0 && (path & 0x01) != 0;
+	battery_charger_state = status & 0x07;
+}
+
+static void
+battery_charger_init(void)
+{
+	static const struct { uint16_t addr; uint8_t mask, val; } seq[] = {
+		{ 0x1340, 0x01, 0x00 },         /* USBIN_CMD_IL: not suspended */
+		{ 0x1544, 0x12, 0x10 },         /* TYPE_C_MODE_CFG: try sink */
+		{ 0x1546, 0x07, 0x10 },         /* VCONN control, as mainline (source bit; outside the 3-bit mask) */
+		{ 0x154c, 0x01, 0x01 },         /* debug access source, unoriented */
+		{ 0x1550, 0x04, 0x04 },         /* exit state: selected source upper ref */
+		{ 0x1358, 0x80, 0x00 },         /* TYPE_C_CFG: no APSD start on CC */
+		{ 0x154a, 0x1f, 0x17 },         /* debug access sink */
+		{ 0x1153, 0x02, 0x00 },         /* OTG_CFG: VBUS under software control */
+		{ 0x107d, 0xff, 250 },          /* recharge at 98% SOC */
+		{ 0x1042, 0x01, 0x01 },         /* CHARGING_ENABLE_CMD: charging enabled */
+		{ 0x1362, 0x08, 0x08 },         /* USBIN_OPTIONS_1_CFG: BC1P2 auto source detect */
+		{ 0x1366, 0x01, 0x01 },         /* USBIN_ICL_OPTIONS: USBIN_MODE_CHG */
+		{ 0x1342, 0x01, 0x00 },         /* CMD_ICL_OVERRIDE: off */
+		{ 0x1065, 0x10, 0x00 },         /* USBIN_LOAD_CFG: no ICL override after APSD */
+		{ 0x1653, 0xff, 0x00 },         /* SNARL_BARK_BITE_WD_CFG: watchdog off */
+		{ 0x1651, 0xc2, 0x00 },         /* WD_CFG: watchdog off */
+		{ 0x1380, 0x9c, 0x9c },         /* USBIN_AICL_OPTIONS_CFG: AICL on */
+		{ 0x1070, 0xff, 122 },          /* FLOAT_VOLTAGE_CFG: 4.4 V (mainline's formula) */
+		{ 0x1061, 0xff, 39 },           /* FAST_CHARGE_CURRENT_CFG: 1.95 A at 50 mA a step */
+		{ 0x1370, 0xff, 30 },           /* USBIN_CURRENT_LIMIT_CFG: 1.5 A, AICL ramps from here */
+		{ 0x1661, 0x03, 0x00 },         /* AICL_RERUN_TIME_CFG: 3 s */
+	};
+	uint32_t enabled = 1;
+	uint8_t before[4] = { 0 }, after[4] = { 0 };
+	unsigned mapped = 0, applied = 0;
+
+	if (battery_qg_arb.core == 0) {
+		return;
+	}
+	/* charger_init=0: leave the PM6150's charger as the bootloader made it (default 1: apply SMB5's init). */
+	if (PE_parse_boot_argn("charger_init", &enabled, sizeof(enabled)) && enabled == 0) {
+		printf("battery: charger_init=0: the PM6150's charger left as the bootloader made it\n");
+		return;
+	}
+	for (unsigned p = 0; p < BATTERY_CHARGER_PAGES; p++) {
+		uint16_t id = (uint16_t)(BATTERY_CHARGER_FIRST_PAGE + p);
+		int ch = hakios_spmi_find(&battery_qg_arb, id, NULL);
+
+		if (ch < 0) {
+			continue;
+		}
+		battery_charger_channel[p] = (uint32_t)ch;
+		battery_charger_pages[p] = true;
+		mapped++;
+		if (hakios_spmi_channel_owner(&battery_qg_arb, (uint32_t)ch) == battery_qg_arb.system) {
+			battery_charger_write[p] = hakios_spmi_map_write(&battery_qg_arb, (uint32_t)ch);
+		}
+	}
+	if (mapped == 0) {
+		printf("battery: no charger channels of the PM6150 found\n");
+		return;
+	}
+	(void)battery_charger_read16(0x1006, &before[0]);
+	(void)battery_charger_read16(0x1007, &before[1]);
+	(void)battery_charger_read16(0x110b, &before[2]);
+	(void)battery_charger_read16(0x1107, &before[3]);
+	for (unsigned i = 0; i < sizeof(seq) / sizeof(seq[0]); i++) {
+		if (battery_charger_update16(seq[i].addr, seq[i].mask, seq[i].val)) {
+			applied++;
+		}
+	}
+	(void)battery_charger_read16(0x1006, &after[0]);
+	(void)battery_charger_read16(0x1007, &after[1]);
+	(void)battery_charger_read16(0x110b, &after[2]);
+	(void)battery_charger_read16(0x1107, &after[3]);
+	battery_charger_status();
+	battery_charger_ok = true;
+	printf("battery: PM6150 charger: %u channels, %u of %u writes; status %02x/%02x path %02x icl %02x -> "
+	    "status %02x/%02x path %02x icl %02x (USB %s, state %d)\n", mapped, applied,
+	    (unsigned)(sizeof(seq) / sizeof(seq[0])), before[0], before[1], before[2], before[3],
+	    after[0], after[1], after[2], after[3], battery_charger_usb_online ? "present" : "no",
+	    battery_charger_state);
+}
+
+/* One survey of the gauge, in the loader's sample layout so the rest of the driver treats both alike. */
+static bool
+battery_qg_sample(struct loader_battery *sample)
+{
+	uint8_t regs[4];
+	const char *problem;
+	uint16_t vraw;
+	int16_t iraw;
+	uint64_t mv64;
+	int mv, ma, soc, span;
+
+	problem = battery_qg_read_regs(BATTERY_QG_REG_AVG_VOLTAGE, regs, sizeof(regs));
+	if (problem != NULL) {
+		battery_qg_failures++;
+		if (battery_qg_failures <= 4) printf("battery: %s: %s\n", battery_qg_name, problem);
+		return false;
+	}
+	vraw = (uint16_t)(regs[0] | (uint16_t)regs[1] << 8);
+	iraw = (int16_t)(regs[2] | (uint16_t)regs[3] << 8);
+	if (vraw == 0 || vraw == 0xffff) {
+		/* (the last ADC sample, as Linux's VOLTAGE_NOW reads it, if the filtered one is empty) */
+		problem = battery_qg_read_regs(BATTERY_QG_REG_LAST_VOLTAGE, regs, sizeof(regs));
+		if (problem == NULL) {
+			vraw = (uint16_t)(regs[0] | (uint16_t)regs[1] << 8);
+			iraw = (int16_t)(regs[2] | (uint16_t)regs[3] << 8);
+		}
+	}
+	mv64 = (uint64_t)vraw * 194637ull / 1000000ull;
+	if (problem != NULL || vraw == 0 || vraw == 0xffff || mv64 < 2500 || mv64 > 5500) {
+		battery_qg_failures++;
+		if (battery_qg_failures <= 4) {
+			printf("battery: %s: no usable voltage (raw %u, %s; bytes %02x %02x %02x %02x)\n", battery_qg_name, vraw,
+			    problem != NULL ? problem : "out of range", regs[0], regs[1], regs[2], regs[3]);
+		}
+		return false;
+	}
+	mv = (int)mv64;
+	ma = (int)(((int64_t)iraw * 152588ll) / 1000000ll);
+	if (ma > BAT_MOST_MA || ma < -BAT_MOST_MA) ma = 0;
+	span = battery_qg_max_mv - battery_qg_min_mv;
+	if (mv <= battery_qg_min_mv) soc = 0;
+	else if (mv >= battery_qg_max_mv) soc = 100;
+	else soc = (int)(((uint64_t)(mv - battery_qg_min_mv) * 100 + (uint64_t)span / 2) / (uint64_t)span);
+	memset(sample, 0, sizeof(*sample));
+	sample->magic = LOADER_BATTERY_MAGIC;
+	sample->version = LOADER_BATTERY_VERSION;
+	sample->size = sizeof(*sample);
+	sample->flags = LOADER_BATTERY_VALID | LOADER_BATTERY_PRESENT | LOADER_BATTERY_VOLTAGE_VALID |
+	    LOADER_BATTERY_SOC_ESTIMATED;
+	sample->soc_percent = soc;
+	sample->voltage_mv = mv;
+	sample->current_ma = ma;
+	sample->temperature_c = -273;
+	sample->charger_action = ~0u;
+	if (battery_charger_ok) {
+		battery_charger_status();
+		if (battery_charger_usb_online) {
+			sample->flags |= LOADER_BATTERY_CHARGER_PRESENT;
+		}
+		/* POWER_SUPPLY_STATUS: 1 charging = trickle/pre/fast/fullon/taper (states 0..4) */
+		if (battery_charger_usb_online && battery_charger_state <= 4 && ma < BAT_GAINING_MA) {
+			sample->flags |= LOADER_BATTERY_CHARGING;
+		}
+	} else if (ma < BAT_GAINING_MA) {
+		sample->flags |= LOADER_BATTERY_CHARGER_PRESENT | LOADER_BATTERY_CHARGING;
+	}
+	battery_qg_reads++;
+	return true;
+}
+
+static bool
+battery_qg_init(void)
+{
+	const struct hakios_board *board = hakios_board();
+	int channel;
+
+	if (board == NULL || board->battery_qg.peripheral == 0) {
+		printf("battery: this board's board file names no fuel gauge (battery-qg { })\n");
+		return false;
+	}
+	if (board->battery_qg.name != NULL) battery_qg_name = board->battery_qg.name;
+	if (board->battery_qg.min_mv != 0 && board->battery_qg.max_mv > board->battery_qg.min_mv) {
+		battery_qg_min_mv = board->battery_qg.min_mv;
+		battery_qg_max_mv = board->battery_qg.max_mv;
+	}
+	if (!hakios_spmi_map(&battery_qg_arb)) {
+		printf("battery: no PMIC arbiter for %s (spmi { } of the SoC file; version %#x)\n", battery_qg_name, battery_qg_arb.version);
+		return false;
+	}
+	channel = hakios_spmi_find(&battery_qg_arb, board->battery_qg.peripheral, NULL);
+	if (channel < 0) {
+		printf("battery: no channel of the arbiter is %s (slave %u, registers %#x)\n", battery_qg_name,
+		    board->battery_qg.peripheral >> 8, (board->battery_qg.peripheral & 0xff) << 8);
+		return false;
+	}
+	battery_qg_channel = (uint32_t)channel;
+	battery_qg_mapped = true;
+	printf("battery: %s (slave %u, registers %#x, channel %d): read over SPMI\n", battery_qg_name,
+	    board->battery_qg.peripheral >> 8, (board->battery_qg.peripheral & 0xff) << 8, channel);
+	return true;
+}
+
+/*
+ * A look at the loader's cache, or at the PMIC's fuel gauge where the cache says nothing (a loader whose UEFI
+ * charger protocols answer nothing, as on davinci). The cache is new when the loader has polled since the last
+ * look (its polls or its sequence moved on; the loader polls every 5 seconds while the kernel runs, except while
+ * the kernel's own UFS list is in). While the audio DSP's battery manager reports, the cache is only looked at:
+ * the DSP knows better, unless it has gone quiet while the cache is new -- then the cache is passed on again,
+ * until the DSP speaks again.
  */
 static void
 battery_poll(void)
 {
 	struct loader_battery sample;
-	bool fresh, taken_over = false;
+	bool fresh, from_qg, taken_over = false;
 
-	if (!battery_snapshot(&sample) || sample.magic != LOADER_BATTERY_MAGIC ||
-	    sample.version != LOADER_BATTERY_VERSION || sample.size < sizeof(sample) ||
-	    !(sample.flags & LOADER_BATTERY_VALID) || sample.soc_percent < 0 || sample.soc_percent > 100) {
+	memset(&sample, 0, sizeof(sample));
+	from_qg = false;
+	if (shared_battery != NULL && battery_snapshot(&sample) && sample.magic == LOADER_BATTERY_MAGIC &&
+	    sample.version == LOADER_BATTERY_VERSION && sample.size >= sizeof(sample) &&
+	    (sample.flags & LOADER_BATTERY_VALID) && (sample.flags & LOADER_BATTERY_PRESENT) &&
+	    sample.soc_percent >= 0 && sample.soc_percent <= 100 &&
+	    (!(sample.flags & LOADER_BATTERY_VOLTAGE_VALID) ||
+	     (sample.voltage_mv >= 2500 && sample.voltage_mv <= 5000))) {
+		/* (the loader's cache: its own values) */
+	} else {
 		battery_failures++;
-		return;
+		if (!battery_qg_mapped || !battery_qg_sample(&sample)) {
+			return;
+		}
+		from_qg = true;
 	}
 	lck_mtx_lock(&battery_report_lock);
-	fresh = loader_polls != sample.polls || loader_sequence != sample.sequence || !battery_heard;
-	loader_polls = sample.polls;
-	loader_sequence = sample.sequence;
+	if (from_qg) {
+		fresh = true;
+	} else {
+		fresh = loader_polls != sample.polls || loader_sequence != sample.sequence || !battery_heard;
+		loader_polls = sample.polls;
+		loader_sequence = sample.sequence;
+	}
 	if (battery_source_dsp && fresh && battery_silent_at(mach_absolute_time())) {
 		battery_source_dsp = 0;
 		battery_dsp_gave_way = taken_over = true;
@@ -359,6 +685,7 @@ battery_poll(void)
 		__atomic_store_n(&battery_heard, true, __ATOMIC_RELAXED);
 	}
 	/* (under the lock, with the look above: see battery_report_lock) */
+	battery_source_qg = from_qg;
 	battery_soc_percent = sample.soc_percent;
 	battery_voltage_mv = (sample.flags & LOADER_BATTERY_VOLTAGE_VALID) ? sample.voltage_mv : -1;
 	battery_current_ma = sample.current_ma;
@@ -370,6 +697,12 @@ battery_poll(void)
 	battery_charger_action = (int)sample.charger_action;
 	battery_updates++;
 	lck_mtx_unlock(&battery_report_lock);
+	if (from_qg && !battery_qg_said) {
+		battery_qg_said = true;
+		printf("battery: %s reads %d mV, %d mA, %d%%%s (%llu QG reads, %llu failed)\n", battery_qg_name,
+		    sample.voltage_mv, sample.current_ma, sample.soc_percent,
+		    (sample.flags & LOADER_BATTERY_CHARGER_PRESENT) ? " charging" : "", battery_qg_reads, battery_qg_failures);
+	}
 	if (taken_over) {
 		/* (this says it, not battery_quiet(): the source is another now, and it is not quiet) */
 		__atomic_store_n(&battery_quiet_said, false, __ATOMIC_RELAXED);
@@ -394,6 +727,8 @@ SYSCTL_INT(_kern_hakios, OID_AUTO, battery_cycles, CTLFLAG_RD | CTLFLAG_LOCKED,
     &battery_cycles, 0, "the battery's charge cycles (0 if unknown)");
 SYSCTL_INT(_kern_hakios, OID_AUTO, battery_from_dsp, CTLFLAG_RD | CTLFLAG_LOCKED,
     &battery_source_dsp, 0, "1 when the values come from the audio DSP's battery manager");
+SYSCTL_INT(_kern_hakios, OID_AUTO, battery_from_qg, CTLFLAG_RD | CTLFLAG_LOCKED,
+    &battery_source_qg, 0, "1 when the values come from the PMIC's fuel gauge over SPMI");
 
 void
 hakios_battery_report(const struct hakios_battery_state *b)
@@ -451,10 +786,11 @@ battery_thread(__unused void *parameter, __unused wait_result_t result)
 		(void)battery_quiet();  /* (said here too: nothing else may ask) */
 		if (tick % 12 == 0) {
 			printf("battery: SOC=%d%%%s, V=%d mV, I=%d mA, T=%d C, battery=%d charger=%d charging=%d "
-			    "action=%d (%llu reads, %llu failed)\n", battery_soc_percent,
+			    "action=%d (%llu reads, %llu failed%s)\n", battery_soc_percent,
 			    battery_soc_estimated ? " (voltage estimate)" : "", battery_voltage_mv,
 			    battery_current_ma, battery_temperature_c, battery_present, battery_charger_present,
-			    battery_charging, battery_charger_action, battery_updates, battery_failures);
+			    battery_charging, battery_charger_action, battery_updates, battery_failures,
+			    battery_source_qg ? ", QG fallback" : "");
 		}
 		delay_for_interval(5000, NSEC_PER_MSEC);
 	}
@@ -467,23 +803,36 @@ hakios_battery_init(void)
 	uint64_t shared_pa = 0;
 	vm_offset_t page;
 	thread_t thread;
+	bool uefi = hakios_board_has(HAKIOS_HAS_BATTERY_UEFI), qg = hakios_board_has(HAKIOS_HAS_BATTERY_QG);
 
-	if (!hakios_board_has(HAKIOS_HAS_BATTERY_UEFI)) return;
+	if (!uefi && !qg) return;
 	if (!PE_parse_boot_argn("battery", &enabled, sizeof(enabled)) || !enabled) return;
 	PE_parse_boot_argn("battery_shown", &battery_shown_override, sizeof(battery_shown_override));
-	/* battery_shared_pa=ADDRESS: the page the loader shares the charger's state in (the loader gives it) */
-	if (!PE_parse_boot_argn("battery_shared_pa", &shared_pa, sizeof(shared_pa)) || shared_pa == 0) {
-		printf("battery: xnuloader did not provide battery_shared_pa\n");
-		return;
+	if (qg) {
+		if (battery_qg_init() && hakios_board()->battery_qg.peripheral == 0x048) {
+			battery_charger_init();
+		}
 	}
-	page = ml_io_map((vm_offset_t)(shared_pa & ~(LOADER_PAGE_SIZE - 1)), LOADER_PAGE_SIZE);
-	shared_battery = (volatile struct loader_battery *)(page + (shared_pa & (LOADER_PAGE_SIZE - 1)));
-	if (shared_battery->magic != LOADER_BATTERY_MAGIC || shared_battery->version != LOADER_BATTERY_VERSION ||
-	    shared_battery->size < sizeof(struct loader_battery)) {
-		printf("battery: bad xnuloader cache at %#llx (magic %#llx version %u size %u)\n", shared_pa,
-		    shared_battery->magic, shared_battery->version, shared_battery->size);
-		return;
+	if (uefi) {
+		/* battery_shared_pa=ADDRESS: the page the loader shares the charger's state in (the loader gives it) */
+		if (!PE_parse_boot_argn("battery_shared_pa", &shared_pa, sizeof(shared_pa)) || shared_pa == 0) {
+			printf("battery: xnuloader did not provide battery_shared_pa\n");
+		} else {
+			page = ml_io_map((vm_offset_t)(shared_pa & ~(LOADER_PAGE_SIZE - 1)), LOADER_PAGE_SIZE);
+			shared_battery = (volatile struct loader_battery *)(page + (shared_pa & (LOADER_PAGE_SIZE - 1)));
+			if (shared_battery->magic != LOADER_BATTERY_MAGIC || shared_battery->version != LOADER_BATTERY_VERSION ||
+			    shared_battery->size < sizeof(struct loader_battery)) {
+				printf("battery: bad xnuloader cache at %#llx (magic %#llx version %u size %u)\n", shared_pa,
+				    shared_battery->magic, shared_battery->version, shared_battery->size);
+				shared_battery = NULL;
+			} else {
+				printf("battery: Qualcomm UEFI cache at pa %#llx; polling every 5 seconds\n", shared_pa);
+			}
+		}
 	}
-	printf("battery: Qualcomm UEFI cache at pa %#llx; polling every 5 seconds\n", shared_pa);
+	if (shared_battery == NULL && !battery_qg_mapped) return;
+	if (shared_battery == NULL) {
+		printf("battery: polling the fuel gauge every 5 seconds\n");
+	}
 	if (kernel_thread_start(battery_thread, NULL, &thread) == KERN_SUCCESS) thread_deallocate(thread);
 }

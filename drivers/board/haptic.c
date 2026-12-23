@@ -97,6 +97,7 @@ HAKIOS_DEFINE_SAY(!leaving && ml_get_interrupts_enabled())
 
 #include "mmio.h"
 #include "time.h"
+#include "spmi.h"
 
 #define wait_ms(ms)             hakios_wait_ms((ms), leaving)   /* (spun on the way out) */
 
@@ -939,6 +940,334 @@ serve(void)
 	}
 }
 
+/* ---- haptic-pm6150: the PM6150's vibrator LDO on SPMI (ERM) ----------------------------------------- */
+
+/*
+ * The board's haptic { } names the peripheral (SPMI slave << 8 | 0x53: 0x153 on the PM6150) and the
+ * motor's voltage (mainline sm7150-xiaomi-davinci.dtsi: qcom,vib-ldo-volt-uv = 3000000, overdrive off).
+ * Registers, from Linux's leds-qpnp-vibrator-ldo.c:
+ *   0x08      STATUS1: bit 7 VREG_READY
+ *   0x40..41  VSET_LB: voltage in millivolts, little endian (3000 = 0x0bb8), 8 mV steps
+ *   0x46      EN_CTL: bit 7 enables the LDO
+ * It is an ERM motor: no waveforms, only on/off at that voltage. For Darwin's actuator stream the motor
+ * runs while the stream is not silent (haptic_write()'s ACTIVE_US), at least 50 ms (Android's minimum
+ * play: QPNP_VIB_MIN_PLAY_MS) and at most HAPTIC_MAX_MS, after which it rests as long.
+ */
+#define PM_VIB_ID_DEFAULT       0x153
+#define PM_VIB_STATUS1          0x08
+#define  PM_VIB_VREG_READY      0x80
+#define PM_VIB_VSET_LB          0x40
+#define PM_VIB_EN_CTL           0x46
+#define  PM_VIB_EN              0x80
+#define PM_VIB_MIN_PLAY_US      50000
+
+struct pm6150_vib {
+	struct hakios_spmi arb;
+	uint16_t id, channel;
+	bool found, writable, enabled;
+	vm_offset_t write;
+};
+static struct pm6150_vib pm;
+static bool pm6150_motor;
+
+static const char *
+pm6150_read_once(uint8_t reg, uint8_t *bytes, uint32_t count)
+{
+	const char *problem;
+
+	if (!pm.found) {
+		return "no channel";
+	}
+	if (!leaving) {
+		hakios_spmi_lock();
+	}
+	problem = hakios_spmi_read(hakios_spmi_observer(&pm.arb, pm.channel), reg, bytes, count);
+	if (!leaving) {
+		hakios_spmi_unlock();
+	}
+	return problem;
+}
+
+static const char *
+pm6150_read(uint8_t reg, uint8_t *bytes, uint32_t count)
+{
+	const char *problem = NULL;
+
+	for (int tries = 0; tries < 3; tries++) {
+		problem = pm6150_read_once(reg, bytes, count);
+		if (problem == NULL || strcmp(problem, SPMI_SAYS_DROPPED) != 0) {
+			break;
+		}
+	}
+	return problem;
+}
+
+static const char *
+pm6150_write_bytes(uint8_t reg, const uint8_t *bytes, uint32_t count)
+{
+	const char *problem;
+
+	if (!pm.writable || pm.write == 0) {
+		return "not ours to write";
+	}
+	if (!leaving) {
+		hakios_spmi_lock();
+	}
+	problem = hakios_spmi_write_bytes(pm.write, reg, bytes, count);
+	if (!leaving) {
+		hakios_spmi_unlock();
+	}
+	return problem;
+}
+
+static const char *
+pm6150_write(uint8_t reg, uint8_t value)
+{
+	return pm6150_write_bytes(reg, &value, 1);
+}
+
+static bool
+pm6150_get(uint8_t reg, uint8_t *value)
+{
+	const char *problem = pm6150_read(reg, value, 1);
+
+	if (problem != NULL) {
+		say("haptic: PM6150 vibrator: reading 0x%02x: %s\n", reg, problem);
+		return false;
+	}
+	return true;
+}
+
+static bool
+pm6150_put(uint8_t reg, uint8_t value)
+{
+	const char *problem = pm6150_write(reg, value);
+	uint8_t back = 0;
+
+	if (problem != NULL) {
+		say("haptic: PM6150 vibrator: writing 0x%02x to 0x%02x: %s\n", value, reg, problem);
+		return false;
+	}
+	if (!pm6150_get(reg, &back) || back != value) {
+		say("haptic: PM6150 vibrator: 0x%02x <- 0x%02x, reads 0x%02x\n", reg, value, back);
+		return false;
+	}
+	return true;
+}
+
+static bool
+pm6150_wait_ready(const char *when)
+{
+	uint8_t status = 0;
+
+	for (unsigned i = 0; i < 50; i++) {
+		if (!pm6150_get(PM_VIB_STATUS1, &status)) {
+			return false;
+		}
+		if (status & PM_VIB_VREG_READY) {
+			return true;
+		}
+		wait_ms(1);
+	}
+	say("haptic: PM6150 vibrator: VREG_READY did not come after %s (status 0x%02x)\n", when, status);
+	return false;
+}
+
+static bool
+pm6150_set_voltage(uint32_t uv)
+{
+	uint32_t mv = ((uv + 7999u) / 8000u) * 8u;
+	uint8_t reg[2] = { (uint8_t)(mv & 0xff), (uint8_t)((mv >> 8) & 0xff) };
+	uint8_t back[2] = { 0, 0 };
+	const char *problem;
+
+	if (!pm.writable) {
+		say("haptic: PM6150 vibrator: the channel is not ours to write through\n");
+		return false;
+	}
+	problem = pm6150_write_bytes(PM_VIB_VSET_LB, reg, 2);
+	if (problem != NULL) {
+		say("haptic: PM6150 vibrator: writing VSET_LB %u mV: %s\n", mv, problem);
+		return false;
+	}
+	if (pm6150_read(PM_VIB_VSET_LB, back, 2) != NULL || back[0] != reg[0] || back[1] != reg[1]) {
+		say("haptic: PM6150 vibrator: VSET_LB reads 0x%02x%02x, wrote 0x%02x%02x\n", back[1], back[0], reg[1], reg[0]);
+		return false;
+	}
+	say("haptic: PM6150 vibrator: VSET_LB <- %u mV (0x%04x)\n", mv, (unsigned)(reg[1] << 8 | reg[0]));
+	return true;
+}
+
+static bool
+pm6150_enable(bool on)
+{
+	uint8_t now = 0, want;
+
+	if (!pm6150_get(PM_VIB_EN_CTL, &now)) {
+		return false;
+	}
+	want = on ? (uint8_t)(now | PM_VIB_EN) : (uint8_t)(now & ~PM_VIB_EN);
+	if (want != now && !pm6150_put(PM_VIB_EN_CTL, want)) {
+		return false;
+	}
+	if (on && !pm6150_wait_ready("enable")) {
+		(void)pm6150_write(PM_VIB_EN_CTL, now);
+		return false;
+	}
+	pm.enabled = on;
+	return true;
+}
+
+static bool
+pm6150_setup(void)
+{
+	uint8_t status = 0, vset[2] = { 0, 0 }, en = 0;
+	bool ours = false;
+	int channel;
+
+	pm6150_motor = true;
+	pm.id = hakios_board()->haptic.peripheral ? hakios_board()->haptic.peripheral : PM_VIB_ID_DEFAULT;
+	if (!hakios_spmi_map(&pm.arb)) {
+		say("haptic: PM6150 vibrator: PMIC arbiter version %#x not 5, 7 or 8: nothing done\n", pm.arb.version);
+		return false;
+	}
+	channel = hakios_spmi_find(&pm.arb, pm.id, &ours);
+	if (channel < 0) {
+		say("haptic: PM6150 vibrator: no channel of the arbiter is 0x%04x\n", pm.id);
+		return false;
+	}
+	pm.channel = (uint16_t)channel;
+	pm.found = true;
+	pm.writable = ours;
+	say("haptic: PM6150 vibrator: SPMI 0x%04x on channel %u%s\n", pm.id, pm.channel,
+	    ours ? "" : " (read only: not this system's to write)");
+	if (pm6150_read(PM_VIB_STATUS1, &status, 1) != NULL || pm6150_read(PM_VIB_VSET_LB, vset, 2) != NULL ||
+	    pm6150_read(PM_VIB_EN_CTL, &en, 1) != NULL) {
+		say("haptic: PM6150 vibrator: its registers cannot be read\n");
+		return false;
+	}
+	say("haptic: PM6150 vibrator: STATUS1 0x%02x, VSET %u mV, EN_CTL 0x%02x\n", status, vset[0] | vset[1] << 8, en);
+	if (ours) {
+		pm.write = hakios_spmi_map_write(&pm.arb, pm.channel);
+	}
+	return true;
+}
+
+static void
+serve_pm6150(void)
+{
+	int major = cdevsw_add(-1, &haptic_cdevsw);
+	bool on = false;
+	uint64_t on_since = 0, rest_until = 0;
+	unsigned event = 0;
+
+	if (major < 0 || devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "hakios-haptic") == NULL) {
+		say("haptic: /dev/hakios-haptic cannot be made\n");
+		return;
+	}
+	say("haptic: THE MOTOR PLAYS WHAT DARWIN PLAYS ON ITS ACTUATOR (/dev/hakios-haptic) from here on, until the run ends\n");
+	HakiosHapticsReady();
+	while (!broken) {
+		uint64_t now = now_us();
+		bool active = heard_us != 0 && now - heard_us < ACTIVE_US;
+
+		if (!on) {
+			if (active && now >= rest_until) {
+				if (!pm6150_enable(true)) {
+					broken = true;
+					break;
+				}
+				on = true;
+				on_since = now;
+				event++;
+				if (event <= TOLD_EVENTS) {
+					say("haptic: motor %u: PM6150 vibrator LDO on (Darwin's peak %u of 32768)\n", event, heard_peak);
+				}
+			}
+		} else {
+			uint64_t dur = now - on_since;
+
+			if (dur > HAPTIC_MAX_MS * 1000ull) {
+				(void)pm6150_enable(false);
+				on = false;
+				capped++;
+				loops++;
+				rest_until = now + HAPTIC_MAX_MS * 1000ull;
+				if (event <= TOLD_EVENTS + 1) {
+					say("haptic: motor %u: CUT at %u ms, resting %u ms\n", event, HAPTIC_MAX_MS, HAPTIC_MAX_MS);
+				}
+			} else if (!active && dur >= PM_VIB_MIN_PLAY_US) {
+				(void)pm6150_enable(false);
+				on = false;
+				if (dur > TAP_US) {
+					loops++;
+				} else {
+					taps++;
+				}
+				if (event <= TOLD_EVENTS + 1) {
+					say("haptic: motor %u: PM6150 vibrator LDO off after %llu ms\n", event, dur / 1000);
+				}
+			}
+		}
+		if (leaving) {
+			wait_ms(4);
+		} else {
+			assert_wait_timeout((event_t)&onset_frames, THREAD_UNINT, 4000, NSEC_PER_USEC);
+			thread_block(THREAD_CONTINUE_NULL);
+		}
+	}
+	if (on) {
+		(void)pm6150_enable(false);
+	}
+	say("haptic: the motor is given up on (%u taps and %u vibrations played, %u cut at %u ms)\n", taps, loops, capped,
+	    HAPTIC_MAX_MS);
+	if (!leaving) {
+		HakiosHapticsGone();
+	}
+}
+
+static void
+pm6150_thread(__unused void *parameter, __unused wait_result_t result)
+{
+	uint32_t uv = hakios_board()->haptic.voltage_uv ? hakios_board()->haptic.voltage_uv : 3000000;
+	bool ok = pm6150_setup();
+
+	say("haptic: level %u: the PM6150 vibrator LDO (ERM), %u mV, overdrive %s\n", level, uv,
+	    hakios_board()->haptic.disable_overdrive ? "off" : "on");
+	if (ok && level >= 2) {
+		if (!pm.writable) {
+			say("haptic: PM6150 vibrator: the channel is not ours to write through: nothing written\n");
+		} else if (pm6150_set_voltage(uv)) {
+			if (level == 4) {
+				uint32_t ms = 200;
+
+				PE_parse_boot_argn("haptic_ms", &ms, sizeof(ms));
+				ms = ms < 50 ? 50 : ms > 5000 ? 5000 : ms;
+				say("haptic: PM6150 vibrator: ON for %u ms\n", ms);
+				if (pm6150_enable(true)) {
+					wait_ms(ms);
+					(void)pm6150_enable(false);
+				}
+			} else if (level == 5) {
+				uint32_t test = 0;
+
+				if (PE_parse_boot_argn("haptic_test", &test, sizeof(test)) && test != 0) {
+					test = test < 50 ? 50 : test > 1000 ? 1000 : test;
+					say("haptic: PM6150 vibrator: test pulse for %u ms\n", test);
+					if (pm6150_enable(true)) {
+						wait_ms(test);
+						(void)pm6150_enable(false);
+					}
+					wait_ms(100);
+				}
+				serve_pm6150();
+			}
+		}
+	}
+	say("haptic: done\n");
+	thread_terminate(current_thread());
+}
+
 static void
 haptic_thread(__unused void *parameter, __unused wait_result_t result)
 {
@@ -1001,9 +1330,23 @@ hakios_haptic_init(void)
 	if (!PE_parse_boot_argn("haptic", &level, sizeof(level)) || level == 0) {
 		return;
 	}
+	if (hakios_board_has(HAKIOS_HAS_HAPTIC_PM6150) && !hakios_board_has(HAKIOS_HAS_HAPTIC_AW86927)) {
+		if (hakios_board()->haptic.peripheral == 0 || hakios_board()->haptic.voltage_uv == 0) {
+			say("haptic: disabled: the board file says no PM6150 vibrator (haptic { } peripheral, voltage-uv)\n");
+			level = 0;
+			return;
+		}
+		if (level > 5) {
+			level = 5;
+		}
+		if (kernel_thread_start(pm6150_thread, NULL, &thread) == KERN_SUCCESS) {
+			thread_deallocate(thread);
+		}
+		return;
+	}
 	if (!hakios_board_has(HAKIOS_HAS_HAPTIC_AW86927)) {
 		/* every address below is one phone's: not on a board that does not say it is wired the same */
-		say("haptic: disabled: this board's board.dts lists no \"haptic-aw86927\"\n");
+		say("haptic: disabled: this board's board.dts lists no \"haptic-aw86927\" (or \"haptic-pm6150\")\n");
 		level = 0;
 		return;
 	}
@@ -1043,6 +1386,25 @@ hakios_haptic_init(void)
 void
 hakios_haptic_quiesce(void)
 {
+	if (pm6150_motor) {
+		if (pm.found && pm.writable) {
+			uint8_t en = 0;
+
+			leaving = true;
+			if (pm6150_read(PM_VIB_EN_CTL, &en, 1) == NULL) {
+				en &= ~PM_VIB_EN;
+			} else {
+				en = 0;
+			}
+			(void)pm6150_write(PM_VIB_EN_CTL, en);
+			pm.enabled = false;
+			if (level == 5) {
+				say("haptic: at the run's end: %u taps and %u vibrations played (%u cut at %u ms), from %llu frames Darwin "
+				    "wrote; the PM6150 vibrator LDO is off\n", taps, loops, capped, HAPTIC_MAX_MS, written_frames);
+			}
+		}
+		return;
+	}
 	if (released && tlmm != 0) {
 		leaving = true;
 		reset_pin(false);

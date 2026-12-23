@@ -47,6 +47,7 @@ values, and the slider follows the light when brightness is automatic.
 | `bl_min=`, `bl_max=` | per board | Panel values for the lowest and highest brightness |
 | `bl_bytes=1/2`, `bl_le=1` | per board | Width of the 0x51 parameter; `bl_le=1` sends the least significant byte first |
 | `bl_floor=N` | 24 | `soft` backend: share of each pixel kept at level 0, out of 256 |
+| `bl_night=1`, `bl_cct=N` | 0, 2700 | Night Shift on from boot, at a colour temperature in kelvin (2300 to 6500) |
 | `bl_trace=1` | 0 | The library logs every CoreBrightness key it sees (to find the keys of a newer Darwin) |
 
 ## sysctl `hw.backlight`
@@ -60,6 +61,8 @@ values, and the slider follows the light when brightness is automatic.
 | `shown` | ro | Level on the panel now (it ramps towards the target) |
 | `raw` | ro | Last value sent to the panel (`dcs`) |
 | `offset` | ro | User's shift of the automatic curve |
+| `night`, `night_cct` | any user, rw | Night Shift on (0/1), and its colour temperature in kelvin (2300 to 6500; 6500 is the panel's own white) |
+| `night_mode`, `night_from`, `night_to` | any user, rw | Darwin's Night Shift mode and schedule (minutes into the day), kept for its status |
 | `backend`, `als` | ro | `dcs`/`soft`/`none`; source of the light readings |
 
 ## Automatic brightness
@@ -73,6 +76,23 @@ brightness off resets it.
 Light readings: until a sensor driver reports through `hakios_als_report(millilux, "name")`, the light comes from
 `hw.backlight.lux` (default 300 lux). On the phones so far the ambient light sensor sits behind the sensor DSP
 (SSC, QMI), so it needs a QMI sensor client. That driver feeds this path when it lands, and nothing else changes.
+
+## Night Shift
+
+Night Shift is the screen made warmer at a lower colour temperature. CoreBrightness has no display module for
+it here (no Apple display driver), so `components/brightness/inject_brightness.c` takes its BlueLight keys
+(`CBBlueReductionStatus`, `SupportedColorFX`, `BlueReductionAvailable`, `BlueReductionEnabled`,
+`BlueReductionMode`, `BlueLightReductionSchedule`, `BlueLightReductionCCTTargetKey`, `BlueLightReductionCCTRange`)
+and turns them into the `hw.backlight.night*` sysctls; the same sysctls answer its status, so Settings, Control
+Center and every process see one Night Shift.
+
+The colour itself is done in the display hardware: DSPP0's picture colour correction block (PCC v4: DSPP0 at
+the MDP's 0x55000, PCC at +0x1700, DPU 5.2 on SM7150) takes a 3x3 matrix in Q2.16 before the frame goes to the
+interface. A diagonal matrix lowers green and blue and keeps red: `bl_night_gains()` in `backlight_core.h` gives
+the three gains for a colour temperature (a black body's sRGB colour divided by 6500 K's, in 256ths). The frame
+is still scanned out by the pipe's address; nothing is copied or toned by the processor. The flush is DSPP0's
+bit (13) in CTL_FLUSH, set on the frame that the new matrix is programmed for. A screenshot reads the surface
+the pipe is given, before the matrix, so it does not show the tint (as on an iPhone).
 
 ## Device data
 
@@ -93,7 +113,7 @@ Adding a device is a `backlight { }` section in its board file. `tools/boards.py
 from the Android device tree:
 - `mdss_dsi0` `reg` "dsi_ctrl" gives the DSI address (the SoC file's `display { }`).
 - The panel node gives `qcom,mdss-dsi-bl-min-level` and `-max-level`.
-- `qcom,mdss-dsi-bl-inverted-dbv` present means MSB first.
+- `qcom,mdss-dsi-bl-inverted-dbv` present means least significant byte first; otherwise MSB first.
 - `qcom,mdss-brightness-init-level` is the level left for the loader.
 
 The display clock controller's MDSS GDSC and `mdss_ahb` offsets are not in a device tree. They come from

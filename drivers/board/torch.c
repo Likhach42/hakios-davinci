@@ -143,6 +143,9 @@ static struct peripheral alarm = { .name = "the PM8350C's temperature alarm" };
 
 static struct hakios_spmi arb;
 static uint8_t alarm_subtype;
+static bool three_ch;                   /* the module is a three-channel one (a PM6150L): not the PM8350C's layout */
+static uint8_t led;                     /* the LED's channel of the module, 0-based (board: torch { channel } - 1) */
+static uint8_t led_mask;                /* the channels to light, a bit each (board: torch { mask }; 0: led alone) */
 
 /* (the arbiter one transfer at a time with the buttons' driver; at the run's end the others are stopped, perhaps holding it) */
 static void
@@ -216,6 +219,20 @@ spmi_read_once(const struct peripheral *p, uint8_t reg, uint8_t *bytes, uint32_t
 #define FLASH_OTST2_CFG1        0x78
 #define FLASH_OTST1_CFG1        0x7a
 
+/*
+ * A three-channel module (the PM6150L's, type 0x18 and subtype 0x04; Linux's leds-qcom-flash.c,
+ * mvflash_3ch_regs): a channel's registers follow each other from their base, and the resolution is two bits
+ * per channel (3 = 5 mA, 0 = 12.5 mA, which Android's torch uses here).
+ */
+#define FLASH3_STATUS1          0x08            /* two bits per channel: open or shorted */
+#define FLASH3_STATUS2          0x09            /* temperature, supply and current flags */
+#define FLASH3_STATUS3          0x0a            /* a bit per channel: its timer ran out */
+#define FLASH3_CHAN_TIMER       0x40            /* [7] on, [6:0] x 10 ms */
+#define FLASH3_CHAN_ITARGET     0x43            /* [6:0]: (code + 1) x the resolution */
+#define FLASH3_IRESOLUTION      0x47            /* two bits per channel */
+#define FLASH3_CHAN_STROBE      0x49            /* [2] hardware strobe, [1:0] its trigger and polarity */
+#define FLASH3_CHAN_EN          0x4c            /* a bit per channel */
+
 #define ALARM_SUBTYPE           0x05            /* 0x08: the first generation, 0x09 the second */
 #define ALARM_STATUS            0x08            /* the over-temperature stage: [1:0] (first generation) or [6:4] */
 
@@ -225,9 +242,69 @@ spmi_read_once(const struct peripheral *p, uint8_t reg, uint8_t *bytes, uint32_t
 #define WARM_BATTERY_C          48              /* the light forbidden from here (Android: 48 C, thermal-normal.conf) */
 #define COOLED_BATTERY_C        46              /* ... until it is at this again (Android: 46 C) */
 
-static const uint8_t writable_regs[] = {
-	FLASH_SAFETY_TIMER0, FLASH_ITARGET0, FLASH_MODULE_EN, FLASH_IRESOLUTION, FLASH_STROBE_CTRL0, FLASH_EN_LED_CTRL,
-};
+static uint8_t
+flash_timer(unsigned ch)
+{
+	return (uint8_t)((three_ch ? FLASH3_CHAN_TIMER : FLASH_SAFETY_TIMER0) + ch);
+}
+
+static uint8_t
+flash_target(unsigned ch)
+{
+	return (uint8_t)((three_ch ? FLASH3_CHAN_ITARGET : FLASH_ITARGET0) + ch);
+}
+
+static uint8_t
+flash_ires(void)
+{
+	return (uint8_t)(three_ch ? FLASH3_IRESOLUTION : FLASH_IRESOLUTION);
+}
+
+static uint8_t
+flash_strobe(unsigned ch)
+{
+	return (uint8_t)((three_ch ? FLASH3_CHAN_STROBE : FLASH_STROBE_CTRL0) + ch);
+}
+
+static uint8_t
+flash_enable(void)
+{
+	return (uint8_t)(three_ch ? FLASH3_CHAN_EN : FLASH_EN_LED_CTRL);
+}
+
+static uint8_t
+flash_led_bits(void)
+{
+	return led_mask != 0 ? led_mask : (uint8_t)(1u << led);
+}
+
+static uint8_t
+flash_ires_mask(void)
+{
+	uint8_t bits = 0;
+
+	for (unsigned ch = 0; ch < 4; ch++) {
+		if (flash_led_bits() & (1u << ch)) {
+			bits |= (uint8_t)(three_ch ? (3u << (2 * ch)) : (1u << ch));
+		}
+	}
+	return bits;
+}
+
+static bool
+writable_register(uint8_t reg)
+{
+	if (reg == FLASH_MODULE_EN || reg == flash_ires() || reg == flash_enable()) {
+		return true;
+	}
+	for (unsigned ch = 0; ch < 4; ch++) {
+		if ((flash_led_bits() & (1u << ch)) != 0 &&
+		    (reg == flash_timer(ch) || reg == flash_target(ch) || reg == flash_strobe(ch))) {
+			return true;
+		}
+	}
+	return false;
+}
 
 static void
 give_up(const char *why)
@@ -264,11 +341,8 @@ put(uint8_t reg, uint8_t value)
 {
 	const char *problem;
 	uint8_t back = 0xff;
-	bool allowed = false;
+	bool allowed = writable_register(reg);
 
-	for (size_t i = 0; i < sizeof(writable_regs); i++) {
-		allowed |= writable_regs[i] == reg;
-	}
 	if (broken || !allowed || !flash.writable || flash.write == 0 || flash.id == 0) {
 		give_up(allowed ? "a write that may not be made" : "a register that is not to be written");
 		return false;
@@ -301,7 +375,7 @@ put_off(uint8_t reg)
 {
 	const char *problem;
 
-	if ((reg != FLASH_MODULE_EN && reg != FLASH_EN_LED_CTRL) || !flash.writable || flash.write == 0 || flash.id == 0) {
+	if ((reg != FLASH_MODULE_EN && reg != flash_enable()) || !flash.writable || flash.write == 0 || flash.id == 0) {
 		give_up("a write that may not be made");
 		return false;
 	}
@@ -392,22 +466,36 @@ static const char *
 trouble(void)
 {
 	static char why[180];
-	uint8_t rt = 0, status1 = 0, status2 = 0, alarm_status = 0, stage;
+	uint8_t rt = 0, status1 = 0, status2 = 0, status3 = 0, alarm_status = 0, stage;
 
-	if (!get(&flash, FLASH_INT_RT_STS, &rt) || !get(&flash, FLASH_STATUS1, &status1) ||
-	    !get(&flash, FLASH_STATUS2, &status2) || (alarm.found && !get(&alarm, ALARM_STATUS, &alarm_status))) {
-		return "a read of the flags that failed";
-	}
-	stage = alarm_subtype == 0x08 ? alarm_status & 0x03 : (alarm_status >> 4) & 0x07;
-	if ((rt & RT_STS_FAULT) || status1 != 0 || (status2 & (STATUS2_OTST1 | STATUS2_OTST2 | STATUS2_VPH_LOW)) || stage != 0) {
-		uint8_t more[8] = { 0 }, latched[2] = { 0 };
+	if (three_ch) {
+		if (!get(&flash, FLASH3_STATUS1, &status1) || !get(&flash, FLASH3_STATUS2, &status2) ||
+		    !get(&flash, FLASH3_STATUS3, &status3) || (alarm.found && !get(&alarm, ALARM_STATUS, &alarm_status))) {
+			return "a read of the flags that failed";
+		}
+		stage = alarm_subtype == 0x08 ? alarm_status & 0x03 : (alarm_status >> 4) & 0x07;
+		if ((status1 & (uint8_t)(flash_ires_mask() & (three_ch ? 0x3fu : 0xffu))) || status2 != 0 ||
+		    (status3 & flash_led_bits()) || stage != 0) {
+			snprintf(why, sizeof(why), "the module says channels %#x, temperature and supply %#x, timeout %#x; the PMIC's "
+			    "temperature stage %u", status1, status2, status3, stage);
+			return why;
+		}
+	} else {
+		if (!get(&flash, FLASH_INT_RT_STS, &rt) || !get(&flash, FLASH_STATUS1, &status1) ||
+		    !get(&flash, FLASH_STATUS2, &status2) || (alarm.found && !get(&alarm, ALARM_STATUS, &alarm_status))) {
+			return "a read of the flags that failed";
+		}
+		stage = alarm_subtype == 0x08 ? alarm_status & 0x03 : (alarm_status >> 4) & 0x07;
+		if ((rt & RT_STS_FAULT) || status1 != 0 || (status2 & (STATUS2_OTST1 | STATUS2_OTST2 | STATUS2_VPH_LOW)) || stage != 0) {
+			uint8_t more[8] = { 0 }, latched[2] = { 0 };
 
-		(void)spmi_read(&flash, 0x06, more, 8);
-		(void)spmi_read(&flash, 0x18, latched, 2);
-		snprintf(why, sizeof(why), "the module says fault %#x, channels %#x, temperature and supply %#x (0x06-0x0d: %02x %02x %02x "
-		    "%02x %02x %02x %02x %02x, latched %#x); the PMIC's temperature stage %u", rt, status1, status2, more[0], more[1],
-		    more[2], more[3], more[4], more[5], more[6], more[7], latched[0], stage);
-		return why;
+			(void)spmi_read(&flash, 0x06, more, 8);
+			(void)spmi_read(&flash, 0x18, latched, 2);
+			snprintf(why, sizeof(why), "the module says fault %#x, channels %#x, temperature and supply %#x (0x06-0x0d: %02x %02x %02x "
+			    "%02x %02x %02x %02x %02x, latched %#x); the PMIC's temperature stage %u", rt, status1, status2, more[0], more[1],
+			    more[2], more[3], more[4], more[5], more[6], more[7], latched[0], stage);
+			return why;
+		}
 	}
 	/* (a battery never heard of guards nothing, as before; one heard of and gone quiet is not known to be cool) */
 	if (hakios_battery_went_quiet()) {
@@ -442,8 +530,18 @@ static bool configured, lit;
 static bool
 configure(void)
 {
-	if (!configured && put_bits(FLASH_STROBE_CTRL0, 0x74, 0x00) && put_bits(FLASH_SAFETY_TIMER0, 0x80, 0x00)) {
-		configured = true;
+	if (!configured) {
+		bool ok = true;
+
+		for (unsigned ch = 0; ch < 4 && ok; ch++) {
+			if ((flash_led_bits() & (1u << ch)) != 0) {
+				ok = put_bits(flash_strobe(ch), three_ch ? 0x07 : 0x74, 0x00) &&
+				    put_bits(flash_timer(ch), 0x80, 0x00);
+			}
+		}
+		if (ok) {
+			configured = true;
+		}
 	}
 	return configured;
 }
@@ -467,8 +565,13 @@ light(uint32_t permille)
 		give_up("trouble before the light");
 		return false;
 	}
-	if (!configure() || !put_bits(FLASH_IRESOLUTION, 0x01, 0x00) || !put_bits(FLASH_ITARGET0, 0x7f, (uint8_t)code)) {
+	if (!configure() || !put_bits(flash_ires(), flash_ires_mask(), 0x00)) {
 		return false;
+	}
+	for (unsigned ch = 0; ch < 4; ch++) {
+		if ((flash_led_bits() & (1u << ch)) != 0 && !put_bits(flash_target(ch), 0x7f, (uint8_t)code)) {
+			return false;
+		}
 	}
 	if (!lit) {
 		/*
@@ -476,7 +579,7 @@ light(uint32_t permille)
 		 * it lit all the same, and whatever ends this (the service, the run's end) switches it off only if lit is set.
 		 */
 		lit = true;
-		if (!put(FLASH_MODULE_EN, 0x80) || !put_bits(FLASH_EN_LED_CTRL, 0x01, 0x01)) {
+		if (!put(FLASH_MODULE_EN, 0x80) || !put_bits(flash_enable(), flash_led_bits(), flash_led_bits())) {
 			return false;
 		}
 	}
@@ -507,10 +610,10 @@ dark(void)
 			wait_ms(5);
 		}
 		written = put_off(FLASH_MODULE_EN) & written;
-		written = put_off(FLASH_EN_LED_CTRL) & written;
+		written = put_off(flash_enable()) & written;
 		module = channels = 0xff;
-		off = get(&flash, FLASH_MODULE_EN, &module) && get(&flash, FLASH_EN_LED_CTRL, &channels) && (module & 0x80) == 0 &&
-		    (channels & 0x01) == 0;
+		off = get(&flash, FLASH_MODULE_EN, &module) && get(&flash, flash_enable(), &channels) && (module & 0x80) == 0 &&
+		    (channels & flash_led_bits()) == 0;
 	}
 	if (!off) {
 		note("THE LIGHT IS NOT SEEN TO GO OUT after %d tries: enable 0x%02x, channels 0x%02x", DARK_TRIES, module, channels);
@@ -520,7 +623,12 @@ dark(void)
 		written = false;
 	}
 	broken = false;
-	ok = put_bits(FLASH_ITARGET0, 0x7f, 0x00) && put_bits(FLASH_SAFETY_TIMER0, 0x80, 0x00) && off && written;
+	ok = off && written;
+	for (unsigned ch = 0; ch < 4 && ok; ch++) {
+		if ((flash_led_bits() & (1u << ch)) != 0) {
+			ok = put_bits(flash_target(ch), 0x7f, 0x00) && put_bits(flash_timer(ch), 0x80, 0x00);
+		}
+	}
 	broken = was_broken || !ok;
 	lit = lit && !off;
 	return ok;
@@ -712,7 +820,13 @@ torch_thread(__unused void *parameter, __unused wait_result_t result)
 		goto out;
 	}
 	say("torch: the module says type %#x, subtype %#x, revision %#x%s\n", id[0], id[1], revision,
-	    id[0] == 0x18 && id[1] == 0x07 ? ": a flash LED module of four channels, as Android's driver expects" : ": NOT WHAT WAS EXPECTED");
+	    id[0] == 0x18 && id[1] == 0x07 ? ": a flash LED module of four channels, as Android's driver expects" :
+	    id[0] == 0x18 && id[1] == 0x04 ? ": a flash LED module of three channels (a PM6150L)" : ": NOT WHAT WAS EXPECTED");
+	three_ch = id[0] == 0x18 && id[1] == 0x04;
+	if (three_ch && (led >= 3 || (led_mask & ~0x07u) != 0)) {
+		say("torch: the board names LED channels %#x, but this module has three (1 to 3): left alone\n", flash_led_bits());
+		goto out;
+	}
 	show_registers();
 	if (alarm.found && get(&alarm, ALARM_SUBTYPE, &alarm_subtype) && get(&alarm, ALARM_STATUS, &alarm_status)) {
 		uint8_t stage = alarm_subtype == 0x08 ? alarm_status & 0x03 : (alarm_status >> 4) & 0x07;
@@ -722,7 +836,7 @@ torch_thread(__unused void *parameter, __unused wait_result_t result)
 	} else {
 		alarm.found = false;
 	}
-	if (id[0] != 0x18 || id[1] != 0x07 || level < 2) {
+	if (id[0] != 0x18 || (id[1] != 0x07 && id[1] != 0x04) || level < 2) {
 		goto out;
 	}
 	if (!flash.writable) {
@@ -747,11 +861,17 @@ torch_thread(__unused void *parameter, __unused wait_result_t result)
 			uint8_t rt = 0, s1 = 0, s2 = 0;
 
 			wait_ms(50);
-			(void)get(&flash, FLASH_INT_RT_STS, &rt);
-			(void)get(&flash, FLASH_STATUS1, &s1);
-			(void)get(&flash, FLASH_STATUS2, &s2);
-			note("lit at Android's %u mA; 50 ms on: interrupt status %#x (%s), channels %#x, temperature and supply %#x",
-			    ANDROID_TORCH_MA, rt, (rt & 0x10) ? "ramped up" : "NOT ramped up", s1, s2);
+			if (three_ch) {
+				(void)get(&flash, FLASH3_STATUS1, &s1);
+				(void)get(&flash, FLASH3_STATUS2, &s2);
+				note("lit at Android's %u mA; 50 ms on: channels %#x, temperature and supply %#x", ANDROID_TORCH_MA, s1, s2);
+			} else {
+				(void)get(&flash, FLASH_INT_RT_STS, &rt);
+				(void)get(&flash, FLASH_STATUS1, &s1);
+				(void)get(&flash, FLASH_STATUS2, &s2);
+				note("lit at Android's %u mA; 50 ms on: interrupt status %#x (%s), channels %#x, temperature and supply %#x",
+				    ANDROID_TORCH_MA, rt, (rt & 0x10) ? "ramped up" : "NOT ramped up", s1, s2);
+			}
 			show_registers();
 			for (until = now_ms() + secs * 1000ull; now_ms() < until && (why = trouble()) == NULL && (why = too_warm()) == NULL;) {
 				wait_ms(100);
@@ -783,9 +903,9 @@ hakios_torch_init(void)
 	if (!PE_parse_boot_argn("torch", &level, sizeof(level)) || level == 0) {
 		return;
 	}
-	if (!hakios_board_has(HAKIOS_HAS_TORCH_PM8350C)) {
-		/* every address below is one phone's: not on a board that does not say it is wired the same */
-		say("torch: disabled: this board's board.dts lists no \"torch-pm8350c\"\n");
+	if (!hakios_board_has(HAKIOS_HAS_TORCH_PM8350C) && !hakios_board_has(HAKIOS_HAS_TORCH_PM6150L)) {
+		/* the registers are those of a Qualcomm flash LED module; no board, no driver */
+		say("torch: disabled: this board's board.dts lists no \"torch-pm8350c\" or \"torch-pm6150l\"\n");
 		level = 0;
 		return;
 	}
@@ -801,6 +921,8 @@ hakios_torch_init(void)
 	}
 	flash.id = hakios_board()->torch.flash;
 	alarm.id = hakios_board()->torch.temp_alarm;
+	led = hakios_board()->torch.channel;
+	led_mask = hakios_board()->torch.mask;
 	level = level > 3 ? 3 : level;
 	if (kernel_thread_start(torch_thread, NULL, &thread) == KERN_SUCCESS) {
 		thread_deallocate(thread);
@@ -811,7 +933,7 @@ hakios_torch_init(void)
 void
 hakios_torch_quiesce(void)
 {
-	uint8_t module = 0xff, channels = 0xff, target = 0xff;
+	uint8_t module = 0xff, channels = 0xff, target = 0xff, first = 0;
 
 	if (level < 2 || flash.write == 0) {
 		return;
@@ -828,9 +950,15 @@ hakios_torch_quiesce(void)
 	for (unsigned i = noted > NOTES ? noted - NOTES : 0; i < noted; i++) {
 		say("torch:   %s\n", notes[i % NOTES]);
 	}
+	for (unsigned ch = 0; ch < 4; ch++) {
+		if ((flash_led_bits() & (1u << ch)) != 0) {
+			first = ch;
+			break;
+		}
+	}
 	(void)spmi_read(&flash, FLASH_MODULE_EN, &module, 1);
-	(void)spmi_read(&flash, FLASH_EN_LED_CTRL, &channels, 1);
-	(void)spmi_read(&flash, FLASH_ITARGET0, &target, 1);
-	say("torch: at the run's end the module reads: enable 0x%02x, channels 0x%02x, target 0x%02x%s\n", module, channels, target,
-	    module == 0 && (channels & 0x01) == 0 && target == 0 ? " (dark)" : " (NOT DARK)");
+	(void)spmi_read(&flash, flash_enable(), &channels, 1);
+	(void)spmi_read(&flash, flash_target(first), &target, 1);
+	say("torch: at the run's end the module reads: enable 0x%02x, channels 0x%02x, target[%u] 0x%02x%s\n", module, channels,
+	    first, target, module == 0 && (channels & flash_led_bits()) == 0 ? " (dark)" : " (NOT DARK)");
 }

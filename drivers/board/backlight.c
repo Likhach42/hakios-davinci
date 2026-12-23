@@ -53,7 +53,7 @@
  *   bl_floor=N         backend soft: what is kept of a pixel at level 0, of 256 (default 24)
  *
  * Adding a device: backlight { } in its arch/arm64/boot/dts/NAME/board.dts -- the panel's
- * qcom,mdss-dsi-bl-min-level / -max-level, qcom,mdss-dsi-bl-inverted-dbv (MSB first), the panel's mode --
+ * qcom,mdss-dsi-bl-min-level / -max-level, qcom,mdss-dsi-bl-inverted-dbv (LSB first), the panel's mode --
  * and in its SoC's file the DSI controller (mdss_dsi0 "dsi_ctrl") and the display clock controller's
  * offsets (Linux dispcc-*.c). `tools/boards.py new --dts` reads most of it from the device tree. Until
  * then the boot-args above do the same, and a board not described at all gets backend soft.
@@ -93,7 +93,7 @@ struct bl_profile {
 	uint32_t raw_min, raw_max;      /* the panel's numbers: qcom,mdss-dsi-bl-min-level, -max-level (without HBM) */
 	uint32_t raw_restore;           /* what the panel is left at for the loader (qcom,mdss-brightness-init-level) */
 	uint8_t bytes;                  /* 0x51 takes 1 or 2 bytes */
-	bool little_endian;             /* (2 bytes) least significant first: no qcom,mdss-dsi-bl-inverted-dbv */
+	bool little_endian;             /* (2 bytes) least significant first: qcom,mdss-dsi-bl-inverted-dbv */
 	bool video_mode;                /* a video-mode panel: commands go between frames */
 	/* the clocks the DSI controller's registers need (the same chain as the display scan) */
 	uint32_t gcc, gcc_disp_ahb_cbcr;
@@ -193,6 +193,11 @@ static const char *ambient_source = "virtual";
 static volatile uint32_t shown_level;           /* on the panel now, 0 to 1000 */
 static volatile uint32_t shown_raw;
 static volatile uint32_t soft_dim = 256;        /* backend soft: what the display driver keeps of a pixel */
+static volatile uint32_t night_on;              /* Night Shift: the screen tinted warm (hw.backlight.night) */
+static volatile uint32_t night_cct = 2700;      /* its colour temperature in kelvin (hw.backlight.night_cct) */
+static volatile uint32_t night_mode;            /* Darwin's BlueReductionMode (0 manual, 1/2 scheduled) */
+static volatile uint32_t night_from = 22 * 60;  /* the scheduled start, minutes into the day */
+static volatile uint32_t night_to = 7 * 60;     /* the scheduled end */
 static uint32_t soft_floor = 24;
 static bool broken;                             /* backend dcs: something went wrong, nothing more is written */
 static uint32_t unsent;                         /* backend dcs: commands not sent in time, one after another */
@@ -464,7 +469,7 @@ apply(uint32_t level)
 	shown_level = level;
 	switch (profile.backend) {
 	case BL_DCS: {
-		uint32_t raw = bl_level_to_raw(level, profile.raw_min, profile.raw_max);
+		uint32_t raw = bl_level_to_raw(level, bl_dcs_lowest(profile.raw_min, profile.raw_max), profile.raw_max);
 
 		if (raw == shown_raw) {
 			break;
@@ -622,6 +627,26 @@ hakios_backlight_dim(void)
 	return soft_dim;
 }
 
+/*
+ * Night Shift, for the display driver: true when the frame is to be tinted, with each channel's gain in
+ * 256ths (blue and green lowered, red kept: a warm white). False leaves the frame as it is.
+ */
+bool
+hakios_night_shift(uint16_t *r, uint16_t *g, uint16_t *b)
+{
+	uint16_t gr, gg, gb;
+
+	if (!night_on) {
+		return false;
+	}
+	bl_night_gains(night_cct, &gr, &gg, &gb);
+	if (gr == 256 && gg == 256 && gb == 256) {
+		return false;
+	}
+	*r = gr; *g = gg; *b = gb;
+	return true;
+}
+
 void
 hakios_backlight_set_redraw(void (*redraw)(void))
 {
@@ -683,6 +708,16 @@ sysctl_level SYSCTL_HANDLER_ARGS
 	} else if (arg1 == &ambient_mlx) {
 		ambient_mlx = value;
 		ambient_source = "virtual";
+	} else if (arg1 == &night_on) {
+		night_on = value != 0;
+	} else if (arg1 == &night_cct) {
+		night_cct = value < BL_NIGHT_CCT_MIN ? BL_NIGHT_CCT_MIN : value > BL_NIGHT_CCT_MAX ? BL_NIGHT_CCT_MAX : value;
+	} else if (arg1 == &night_mode) {
+		night_mode = value > 3 ? 3 : value;
+	} else if (arg1 == &night_from) {
+		night_from = value > 23 * 60 + 59 ? 23 * 60 + 59 : value;
+	} else if (arg1 == &night_to) {
+		night_to = value > 23 * 60 + 59 ? 23 * 60 + 59 : value;
 	}
 	bl_poke();
 	return 0;
@@ -696,6 +731,16 @@ SYSCTL_PROC(_hw_backlight, OID_AUTO, power, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_A
     __DEVOLATILE(void *, &power), 0, sysctl_level, "IU", "the display: 0 off, 1 on, 2 dimmed");
 SYSCTL_PROC(_hw_backlight, OID_AUTO, lux, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
     __DEVOLATILE(void *, &ambient_mlx), 0, sysctl_level, "IU", "ambient light, thousandths of a lux");
+SYSCTL_PROC(_hw_backlight, OID_AUTO, night, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+    __DEVOLATILE(void *, &night_on), 0, sysctl_level, "IU", "Night Shift: the screen tinted warm, 0 off, 1 on");
+SYSCTL_PROC(_hw_backlight, OID_AUTO, night_cct, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+    __DEVOLATILE(void *, &night_cct), 0, sysctl_level, "IU", "Night Shift colour temperature, kelvin (2300 to 6500)");
+SYSCTL_PROC(_hw_backlight, OID_AUTO, night_mode, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+    __DEVOLATILE(void *, &night_mode), 0, sysctl_level, "IU", "Night Shift mode (0 manual, 1/2 scheduled)");
+SYSCTL_PROC(_hw_backlight, OID_AUTO, night_from, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+    __DEVOLATILE(void *, &night_from), 0, sysctl_level, "IU", "Night Shift schedule start, minutes into the day");
+SYSCTL_PROC(_hw_backlight, OID_AUTO, night_to, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+    __DEVOLATILE(void *, &night_to), 0, sysctl_level, "IU", "Night Shift schedule end, minutes into the day");
 SYSCTL_UINT(_hw_backlight, OID_AUTO, shown, CTLFLAG_RD | CTLFLAG_LOCKED, __DEVOLATILE(uint32_t *, &shown_level), 0,
     "on the panel now, 0 to 1000");
 SYSCTL_UINT(_hw_backlight, OID_AUTO, raw, CTLFLAG_RD | CTLFLAG_LOCKED, __DEVOLATILE(uint32_t *, &shown_raw), 0,
@@ -736,6 +781,12 @@ hakios_backlight_init(void)
 	}
 	if (PE_parse_boot_argn("bl_floor", &value, sizeof(value))) {
 		soft_floor = value > 256 ? 256 : value;
+	}
+	if (PE_parse_boot_argn("bl_night", &value, sizeof(value))) {
+		night_on = value != 0;
+	}
+	if (PE_parse_boot_argn("bl_cct", &value, sizeof(value))) {
+		night_cct = value < BL_NIGHT_CCT_MIN ? BL_NIGHT_CCT_MIN : value > BL_NIGHT_CCT_MAX ? BL_NIGHT_CCT_MAX : value;
 	}
 	say("backlight: board %s, backend %s%s, level %u%s\n", profile.board, bl_backend_names[profile.backend],
 	    mode == 1 ? " (backlight=1: looking only)" : "", user_level, automatic ? ", automatic" : "");

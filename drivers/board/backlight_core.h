@@ -43,6 +43,70 @@ bl_light_q16(uint32_t level)
 }
 
 /*
+ * The lowest number the slider gives a panel. The panel's own least (its device tree's min-level) can be
+ * dark enough to look off, which Darwin's lowest brightness is not: that is dim, not dark. So the bottom
+ * of the slider is kept at no less than 1/128 of the panel's range (about 0.8%: a few nits on a phone),
+ * and the curve below is drawn from there.
+ */
+#define BL_DCS_LOWEST_DIV       128
+
+static inline uint32_t
+bl_dcs_lowest(uint32_t raw_min, uint32_t raw_max)
+{
+	uint32_t lowest = raw_max / BL_DCS_LOWEST_DIV;
+
+	return lowest > raw_min ? lowest : raw_min;
+}
+
+/*
+ * Night Shift: how the screen's white is tinted warm at a colour temperature, in 256ths of the channel's
+ * strength (256: as it is; red is kept, green and blue give way: 6500 K is the display's own white).
+ * The points are a black body's sRGB colour at each temperature, divided by 6500 K's and scaled so the
+ * strongest channel is 1. Between them straight lines (integers only: the kernel has no floating point).
+ */
+#define BL_NIGHT_CCT_MIN        2300
+#define BL_NIGHT_CCT_MAX        6500
+struct bl_night_point {
+	uint16_t cct;
+	uint16_t r, g, b;
+};
+static const struct bl_night_point bl_night_curve[] = {
+	{ 6500, 256, 256, 256 }, { 5500, 256, 239, 228 }, { 5000, 256, 230, 211 }, { 4500, 256, 219, 192 },
+	{ 4000, 256, 207, 170 }, { 3600, 256, 197, 150 }, { 3200, 256, 185, 126 }, { 3000, 256, 179, 113 },
+	{ 2700, 256, 168, 89 }, { 2500, 256, 160, 72 }, { 2300, 256, 152, 51 },
+};
+#define BL_NIGHT_POINTS         (sizeof(bl_night_curve) / sizeof(bl_night_curve[0]))
+
+static inline void
+bl_night_gains(uint32_t cct, uint16_t *r, uint16_t *g, uint16_t *b)
+{
+	if (cct >= BL_NIGHT_CCT_MAX) {
+		*r = 256; *g = 256; *b = 256;
+		return;
+	}
+	if (cct <= BL_NIGHT_CCT_MIN) {
+		*r = bl_night_curve[BL_NIGHT_POINTS - 1].r;
+		*g = bl_night_curve[BL_NIGHT_POINTS - 1].g;
+		*b = bl_night_curve[BL_NIGHT_POINTS - 1].b;
+		return;
+	}
+	for (unsigned i = 0; i + 1 < BL_NIGHT_POINTS; i++) {
+		const struct bl_night_point *lo = &bl_night_curve[i + 1], *hi = &bl_night_curve[i];
+
+		if (cct >= lo->cct) {
+			uint32_t span = (uint32_t) hi->cct - lo->cct;
+			uint32_t part = (cct - lo->cct) * 256 / span;
+
+			*r = (uint16_t) (lo->r + ((uint32_t) (hi->r - lo->r) * part + 128) / 256);
+			*g = (uint16_t) (lo->g + ((uint32_t) (hi->g - lo->g) * part + 128) / 256);
+			*b = (uint16_t) (lo->b + ((uint32_t) (hi->b - lo->b) * part + 128) / 256);
+			return;
+		}
+	}
+	*r = 256; *g = 256; *b = 256;
+}
+
+/*
  * The number for the panel: its least at level 0 (Darwin's lowest brightness is dim, not dark), its most
  * at 1000, and the light in between growing as the eye expects it to.
  */
@@ -199,8 +263,8 @@ bl_step(uint32_t now, uint32_t target)
  *
  *   bytes = 1  short write with one parameter (DT 0x15): 0x51 v
  *   bytes = 2  long write (DT 0x39) of three bytes: 0x51 then the value most significant byte first,
- *              or least significant first with `little_endian` (the panels of both phones here are the
- *              first kind: "qcom,mdss-dsi-bl-inverted-dbv" in their device trees)
+ *              or least significant first with `little_endian` ("qcom,mdss-dsi-bl-inverted-dbv" in the
+ *              panel's device tree)
  *
  * Returns the number of words to put in the FIFO (`words`, at most 4), 0 if asked for something else;
  * `*length` is the command's length in bytes for DSI_DMA_CMD_LENGTH (the padding to a whole word in,

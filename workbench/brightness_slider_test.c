@@ -37,26 +37,59 @@ typedef long CFIndex;
 typedef unsigned long CFTypeID;
 typedef uint32_t CFStringEncoding;
 typedef const void *CFTypeRef, *CFAllocatorRef;
-typedef enum { kCFNumberFloatType = 5, kCFNumberDoubleType = 6 } CFNumberType;
+typedef enum { kCFNumberFloatType = 5, kCFNumberDoubleType = 6, kCFNumberIntType = 9 } CFNumberType;
 
-enum { TYPE_BOOLEAN = 1, TYPE_NUMBER, TYPE_STRING };
+enum { TYPE_BOOLEAN = 1, TYPE_NUMBER, TYPE_STRING, TYPE_DICTIONARY, TYPE_ARRAY };
 struct test_cf {
 	CFTypeID type;
 	double number;                  /* a boolean's value, a number's */
 	const char *string;
 };
+#define TEST_DICT_MAX   8
+/* a dictionary has the same first three fields (CFGetTypeID reads the type), then its entries */
+struct test_dict {
+	CFTypeID type;
+	double number;
+	const char *string;
+	CFIndex count;
+	const void *keys[TEST_DICT_MAX], *values[TEST_DICT_MAX];
+};
 typedef const struct test_cf *CFStringRef, *CFBooleanRef, *CFNumberRef;
+typedef const struct test_dict *CFDictionaryRef, *CFArrayRef;
 
 #define kCFAllocatorDefault     NULL
 #define kCFStringEncodingUTF8   0x08000100
-#define CFSTR(s)                ((CFStringRef)&(const struct test_cf){ TYPE_STRING, 0, (s) })
+/* (the constants outlive the function that names them: on Darwin they are in the binary's constant pool) */
+static const struct test_cf *
+test_cfstr(const char *text)
+{
+	static struct { const char *text; struct test_cf *object; } pool[96];
+	static unsigned used;
+
+	for (unsigned i = 0; i < used; i++) {
+		if (strcmp(pool[i].text, text) == 0) {
+			return pool[i].object;
+		}
+	}
+	if (used == sizeof(pool) / sizeof(pool[0])) {
+		abort();
+	}
+	pool[used].text = text;
+	pool[used].object = calloc(1, sizeof(*pool[used].object));
+	pool[used].object->type = TYPE_STRING;
+	pool[used].object->string = text;
+	return pool[used++].object;
+}
+#define CFSTR(s)                test_cfstr(s)
 static const struct test_cf true_object = { TYPE_BOOLEAN, 1, NULL }, false_object = { TYPE_BOOLEAN, 0, NULL };
+static const int kCFTypeDictionaryKeyCallBacks, kCFTypeDictionaryValueCallBacks, kCFTypeArrayCallBacks;
 #define kCFBooleanTrue          (&true_object)
 #define kCFBooleanFalse         (&false_object)
 
 static CFTypeID CFBooleanGetTypeID(void) { return TYPE_BOOLEAN; }
 static CFTypeID CFNumberGetTypeID(void) { return TYPE_NUMBER; }
 static CFTypeID CFStringGetTypeID(void) { return TYPE_STRING; }
+static CFTypeID CFDictionaryGetTypeID(void) { return TYPE_DICTIONARY; }
 static CFTypeID CFGetTypeID(CFTypeRef object) { return ((const struct test_cf *)object)->type; }
 static Boolean CFBooleanGetValue(CFBooleanRef b) { return b->number != 0; }
 static CFTypeRef CFRetain(CFTypeRef object) { return object; }
@@ -68,6 +101,8 @@ CFNumberGetValue(CFNumberRef number, CFNumberType type, void *out)
 {
 	if (type == kCFNumberDoubleType) {
 		*(double *)out = number->number;
+	} else if (type == kCFNumberIntType) {
+		*(int *)out = (int)number->number;
 	} else {
 		*(float *)out = (float)number->number;
 	}
@@ -81,7 +116,13 @@ CFNumberCreate(CFAllocatorRef allocator, CFNumberType type, const void *value)
 
 	(void)allocator;
 	n->type = TYPE_NUMBER;
-	n->number = type == kCFNumberDoubleType ? *(const double *)value : *(const float *)value;
+	if (type == kCFNumberDoubleType) {
+		n->number = *(const double *)value;
+	} else if (type == kCFNumberIntType) {
+		n->number = *(const int *)value;
+	} else {
+		n->number = *(const float *)value;
+	}
 	numbers_made++;
 	return n;
 }
@@ -89,10 +130,13 @@ CFNumberCreate(CFAllocatorRef allocator, CFNumberType type, const void *value)
 static void
 CFRelease(CFTypeRef object)
 {
-	if (object != kCFBooleanTrue && object != kCFBooleanFalse && CFGetTypeID(object) == TYPE_NUMBER) {
-		numbers_made--;
-		free((void *)object);
+	if (object == NULL || object == kCFBooleanTrue || object == kCFBooleanFalse) {
+		return;
 	}
+	if (CFGetTypeID(object) == TYPE_NUMBER) {
+		numbers_made--;
+	}
+	/* (the test keeps the objects: a dictionary copied their pointers, as CoreFoundation would have retained them) */
 }
 
 static Boolean
@@ -104,6 +148,82 @@ CFEqual(CFTypeRef a, CFTypeRef b)
 		return false;
 	}
 	return x->type == TYPE_STRING ? strcmp(x->string, y->string) == 0 : x->number == y->number;
+}
+
+static CFTypeRef
+CFDictionaryCreate(CFAllocatorRef allocator, const void **keys, const void **values, CFIndex count,
+    const void *key_callbacks, const void *value_callbacks)
+{
+	struct test_dict *d = calloc(1, sizeof(*d));
+
+	(void)allocator; (void)key_callbacks; (void)value_callbacks;
+	if (d == NULL || count < 0 || count > TEST_DICT_MAX) {
+		free(d);
+		return NULL;
+	}
+	d->type = TYPE_DICTIONARY;
+	d->count = count;
+	for (CFIndex i = 0; i < count; i++) {
+		d->keys[i] = keys[i];
+		d->values[i] = values[i];
+	}
+	return d;
+}
+
+static CFTypeRef
+CFArrayCreate(CFAllocatorRef allocator, const void **values, CFIndex count, const void *callbacks)
+{
+	struct test_dict *a = calloc(1, sizeof(*a));
+
+	(void)allocator; (void)callbacks;
+	if (a == NULL || count < 0 || count > TEST_DICT_MAX) {
+		free(a);
+		return NULL;
+	}
+	a->type = TYPE_ARRAY;
+	a->count = count;
+	for (CFIndex i = 0; i < count; i++) {
+		a->values[i] = values[i];
+	}
+	return a;
+}
+
+static CFIndex
+CFArrayGetCount(CFArrayRef array)
+{
+	return array->count;
+}
+
+static const void *
+CFArrayGetValueAtIndex(CFArrayRef array, CFIndex index)
+{
+	return index >= 0 && index < array->count ? array->values[index] : NULL;
+}
+
+static CFIndex
+CFDictionaryGetCount(CFDictionaryRef dictionary)
+{
+	return dictionary->count;
+}
+
+static CFTypeRef
+CFDictionaryGetValue(CFDictionaryRef dictionary, const void *key)
+{
+	for (CFIndex i = 0; i < dictionary->count; i++) {
+		if (CFEqual(dictionary->keys[i], key)) {
+			return dictionary->values[i];
+		}
+	}
+	return NULL;
+}
+
+static void
+CFDictionaryGetKeysAndValues(CFDictionaryRef dictionary, const void **keys, const void **values)
+{
+	for (CFIndex i = 0; i < dictionary->count; i++) {
+		keys[i] = dictionary->keys[i];
+		values[i] = dictionary->values[i];
+	}
 }
 
 static Boolean
@@ -121,6 +241,27 @@ static struct test_cf *
 number(double value)
 {
 	return (struct test_cf *)CFNumberCreate(NULL, kCFNumberDoubleType, &value);
+}
+
+/* a dictionary, on the stack: {"Brightness": slider, "Commit": 0, "CommitType": 0}, as iOS 26 hands it over */
+static struct test_dict
+brightness_dict(double slider)
+{
+	static const struct test_cf brightness_key = { TYPE_STRING, 0, "Brightness" };
+	static const struct test_cf commit_key = { TYPE_STRING, 0, "Commit" };
+	static const struct test_cf type_key = { TYPE_STRING, 0, "CommitType" };
+	static struct test_cf zero = { TYPE_NUMBER, 0, NULL }, b;
+	struct test_dict d = { .type = TYPE_DICTIONARY };
+
+	b = (struct test_cf){ TYPE_NUMBER, slider, NULL };
+	d.count = 3;
+	d.keys[0] = &brightness_key;
+	d.values[0] = &b;
+	d.keys[1] = &commit_key;
+	d.values[1] = &zero;
+	d.keys[2] = &type_key;
+	d.values[2] = &zero;
+	return d;
 }
 
 /* ---- the Objective-C runtime: CoreBrightness's two classes, with a method each that the library replaces ---- */
@@ -217,6 +358,9 @@ method_setImplementation(Method m, IMP imp)
 static void (*load_image_func)(const struct mach_header *);
 static void objc_addLoadImageFunc(void (*func)(const struct mach_header *)) { load_image_func = func; }
 
+/* what trace_key() calls to name a value that is not a CoreFoundation type */
+static const char *object_getClassName(id object) { (void)object; return "TestObject"; }
+
 /* ---- libdispatch: what is put on the main queue is not run ------------------------------------------------- */
 
 typedef void *dispatch_queue_t;
@@ -234,6 +378,11 @@ static struct {
 	{ "hw.backlight.level", 600, 0 },
 	{ "hw.backlight.auto", 0, 0 },
 	{ "hw.backlight.shown", 300, 0 },
+	{ "hw.backlight.night", 0, 0 },
+	{ "hw.backlight.night_cct", 2700, 0 },
+	{ "hw.backlight.night_mode", 0, 0 },
+	{ "hw.backlight.night_from", 22 * 60, 0 },
+	{ "hw.backlight.night_to", 7 * 60, 0 },
 };
 
 static int
@@ -245,6 +394,16 @@ sysctlbyname(const char *name, void *old, size_t *old_size, void *new, size_t ne
 		const char *text = name[0] == 'k' ? bootargs : backend;
 
 		if (old == NULL || *old_size < strlen(text) + 1) {
+			return -1;
+		}
+		memcpy(old, text, strlen(text) + 1);
+		*old_size = strlen(text) + 1;
+		return 0;
+	}
+	if (strcmp(name, "hw.backlight.als") == 0) {
+		const char *text = getenv("HAKIOS_TEST_ALS");        /* (unset: the kernel has not got it, as before) */
+
+		if (text == NULL || old == NULL || *old_size < strlen(text) + 1) {
 			return -1;
 		}
 		memcpy(old, text, strlen(text) + 1);
@@ -385,6 +544,33 @@ scenario_level(void)
 	}
 }
 
+/* iOS 26 hands the slider over as a dictionary {"Brightness": 0..1, "Commit": ..., "CommitType": ...} */
+static void
+scenario_dictionary(void)
+{
+	struct test_dict d = brightness_dict(0.25);
+	set_fn method = (set_fn)classes[CLIENT].methods[0].imp;
+
+	*sysctl_value("hw.backlight.level") = 77;
+	their_set.calls = 0;
+	CHECK(method(the_client, sel_registerName("setProperty:forKey:"), (id)(void *)&d,
+	    (id)(void *)CFSTR("DisplayBrightness")) == 1, "the answer");
+	CHECK(*sysctl_value("hw.backlight.level") == 250, "the dictionary's brightness: %d", *sysctl_value("hw.backlight.level"));
+	CHECK(their_set.calls == 1 && their_set.value == (id)(void *)&d, "CoreBrightness's own method not called with the dictionary");
+	/* a dictionary without Brightness, and a non-number Brightness, leave the panel alone */
+	d.count = 1;
+	d.keys[0] = (const void *)CFSTR("Commit");
+	d.values[0] = (const void *)CFSTR("yes");
+	*sysctl_value("hw.backlight.level") = 640;
+	set("DisplayBrightness", (struct test_cf *)(void *)&d);
+	CHECK(*sysctl_value("hw.backlight.level") == 640, "a dictionary without Brightness: %d", *sysctl_value("hw.backlight.level"));
+	d.count = 1;
+	d.keys[0] = (const void *)CFSTR("Brightness");
+	d.values[0] = (const void *)CFSTR("bright");
+	set("DisplayBrightness", (struct test_cf *)(void *)&d);
+	CHECK(*sysctl_value("hw.backlight.level") == 640, "a non-number Brightness: %d", *sysctl_value("hw.backlight.level"));
+}
+
 /*
  * A value no slider has -- not a number, infinite, past what an int holds -- never takes the panel dark by itself:
  * one past an end is that end, and one that is not a number is not passed on (the panel keeps its level).
@@ -464,15 +650,110 @@ scenario_copy(void)
 	CHECK(numbers_made == 0, "%d numbers made and not released", numbers_made);
 }
 
+/* Night Shift: the keys CBBlueLightClient asks for, the kernel's state and the status dictionary back */
+static void
+scenario_night(void)
+{
+	copy_fn copy = (copy_fn)classes[CLIENT].methods[1].imp;
+	set_fn set = (set_fn)classes[CLIENT].methods[0].imp;
+	SEL copy_sel = sel_registerName("copyPropertyForKey:");
+	SEL set_sel = sel_registerName("setProperty:forKey:");
+	const struct test_cf *answer;
+	const struct test_cf *value;
+	static const struct test_cf k_value = { TYPE_STRING, 0, "BlueReductionEnabledValue" };
+	static const struct test_cf k_option = { TYPE_STRING, 0, "BlueReductionEnabledOption" };
+	static const struct test_cf k_cct_value = { TYPE_STRING, 0, "BlueLightReductionCCTTargetValue" };
+	static const struct test_cf k_nsh = { TYPE_STRING, 0, "NightStartHour" };
+	static const struct test_cf k_nsm = { TYPE_STRING, 0, "NightStartMinute" };
+	static const struct test_cf k_dsh = { TYPE_STRING, 0, "DayStartHour" };
+	static const struct test_cf k_dsm = { TYPE_STRING, 0, "DayStartMinute" };
+	struct test_dict enabled = { .type = TYPE_DICTIONARY }, cct = { .type = TYPE_DICTIONARY };
+	struct test_dict schedule = { .type = TYPE_DICTIONARY };
+	struct test_cf one = { TYPE_NUMBER, 1, NULL }, zero = { TYPE_NUMBER, 0, NULL };
+	struct test_cf cct_value = { TYPE_NUMBER, 3000, NULL };
+	struct test_cf from_h = { TYPE_NUMBER, 21, NULL }, from_m = { TYPE_NUMBER, 30, NULL };
+	struct test_cf to_h = { TYPE_NUMBER, 6, NULL }, to_m = { TYPE_NUMBER, 45, NULL };
+
+	answer = (const struct test_cf *)copy(the_client, copy_sel, (id)(void *)CFSTR("SupportedColorFX"));
+	CHECK(answer != NULL && CFGetTypeID(answer) == TYPE_DICTIONARY, "SupportedColorFX not a dictionary");
+	if (answer != NULL && CFGetTypeID(answer) == TYPE_DICTIONARY) {
+		value = CFDictionaryGetValue((const struct test_dict *)(const void *)answer, CFSTR("SupportsNightMode"));
+
+		CHECK(value != NULL && value->type == TYPE_NUMBER && value->number == 1, "SupportsNightMode");
+	}
+	CFRelease(answer);
+	answer = (const struct test_cf *)copy(the_client, copy_sel, (id)(void *)CFSTR("BlueReductionAvailable"));
+	CHECK(answer == kCFBooleanTrue, "Night Shift not reported available");
+	answer = (const struct test_cf *)copy(the_client, copy_sel, (id)(void *)CFSTR("CBBlueReductionStatus"));
+	CHECK(answer != NULL && CFGetTypeID(answer) == TYPE_DICTIONARY, "no status dictionary");
+	if (answer != NULL && CFGetTypeID(answer) == TYPE_DICTIONARY) {
+		const struct test_dict *st = (const struct test_dict *)(const void *)answer;
+		CFTypeRef v = CFDictionaryGetValue(st, CFSTR("BlueReductionAvailable"));
+
+		CHECK(v != NULL && number_of(v, &(double){0}) && ((const struct test_cf *)v)->number != 0, "status says not available");
+		v = CFDictionaryGetValue(st, CFSTR("BlueReductionEnabled"));
+		CHECK(v != NULL && ((const struct test_cf *)v)->number == 0, "status says enabled at start");
+		v = CFDictionaryGetValue(st, CFSTR("BlueLightReductionSchedule"));
+		CHECK(v != NULL && CFGetTypeID(v) == TYPE_DICTIONARY, "status has no schedule");
+	}
+	CFRelease(answer);
+	/* enabling: the dictionary CBBlueLightClient sends; the kernel is told, CoreBrightness is left alone */
+	enabled.count = 2;
+	enabled.keys[0] = &k_value; enabled.values[0] = &one;
+	enabled.keys[1] = &k_option; enabled.values[1] = &zero;
+	their_set.calls = 0;
+	CHECK(set(the_client, set_sel, (id)(void *)&enabled, (id)(void *)CFSTR("BlueReductionEnabled")) == 1, "enable answer");
+	CHECK(*sysctl_value("hw.backlight.night") == 1, "night not on");
+	CHECK(their_set.calls == 0, "CoreBrightness's own setter called for Night Shift");
+	/* the colour-temperature slider */
+	cct.count = 1;
+	cct.keys[0] = &k_cct_value; cct.values[0] = &cct_value;
+	CHECK(set(the_client, set_sel, (id)(void *)&cct, (id)(void *)CFSTR("BlueLightReductionCCTTargetKey")) == 1, "CCT answer");
+	CHECK(*sysctl_value("hw.backlight.night_cct") == 3000, "CCT not told: %d", *sysctl_value("hw.backlight.night_cct"));
+	answer = (const struct test_cf *)copy(the_client, copy_sel, (id)(void *)CFSTR("BlueLightReductionCCTTargetKey"));
+	CHECK(answer != NULL && CFGetTypeID(answer) == TYPE_DICTIONARY, "no CCT target");
+	if (answer != NULL && CFGetTypeID(answer) == TYPE_DICTIONARY) {
+		value = CFDictionaryGetValue((const struct test_dict *)(const void *)answer, CFSTR("BlueLightReductionCCTTargetValue"));
+		CHECK(value != NULL && value->type == TYPE_NUMBER && fabs(value->number - 3000) < 1e-6, "CCT target %.1f",
+		    value != NULL ? value->number : -1);
+	}
+	CFRelease(answer);
+	/* the schedule, and the status of an enabled Night Shift */
+	schedule.count = 4;
+	schedule.keys[0] = &k_nsh; schedule.values[0] = &from_h;
+	schedule.keys[1] = &k_nsm; schedule.values[1] = &from_m;
+	schedule.keys[2] = &k_dsh; schedule.values[2] = &to_h;
+	schedule.keys[3] = &k_dsm; schedule.values[3] = &to_m;
+	CHECK(set(the_client, set_sel, (id)(void *)&schedule, (id)(void *)CFSTR("BlueLightReductionSchedule")) == 1, "schedule answer");
+	CHECK(*sysctl_value("hw.backlight.night_from") == 21 * 60 + 30, "from %d", *sysctl_value("hw.backlight.night_from"));
+	CHECK(*sysctl_value("hw.backlight.night_to") == 6 * 60 + 45, "to %d", *sysctl_value("hw.backlight.night_to"));
+	answer = (const struct test_cf *)copy(the_client, copy_sel, (id)(void *)CFSTR("BlueLightReductionCCTRange"));
+	CHECK(answer != NULL && CFGetTypeID(answer) == TYPE_ARRAY && CFArrayGetCount((CFArrayRef)answer) == 3, "CCT range");
+	if (answer != NULL && CFGetTypeID(answer) == TYPE_ARRAY) {
+		const struct test_cf *lo = CFArrayGetValueAtIndex((CFArrayRef)answer, 0);
+		const struct test_cf *hi = CFArrayGetValueAtIndex((CFArrayRef)answer, 2);
+
+		CHECK(lo != NULL && lo->type == TYPE_NUMBER && lo->number == 2300, "CCT range low");
+		CHECK(hi != NULL && hi->type == TYPE_NUMBER && hi->number == 6500, "CCT range high");
+	}
+	CFRelease(answer);
+	/* off again */
+	enabled.values[0] = &zero;
+	CHECK(set(the_client, set_sel, (id)(void *)&enabled, (id)(void *)CFSTR("BlueReductionEnabled")) == 1, "disable answer");
+	CHECK(*sysctl_value("hw.backlight.night") == 0, "night not off");
+}
+
 int
 main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
 		{ "hooked", scenario_hooked },
 		{ "level", scenario_level },
+		{ "dictionary", scenario_dictionary },
 		{ "not_a_number", scenario_not_a_number },
 		{ "auto", scenario_auto },
 		{ "copy", scenario_copy },
+		{ "night", scenario_night },
 	};
 
 	if (argc < 2) {

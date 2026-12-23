@@ -239,6 +239,14 @@ ml_io_map(vm_offset_t phys, vm_size_t size __unused)
 #define HAKIOS_MMIO_TEST 1
 #include "board/backlight.c"
 
+/* What the driver maps a slider level to on the tests' panel (raw 1 to 2047): the bottom of the slider is
+ * held at the floor (bl_dcs_lowest), so Darwin's lowest brightness is dim, not dark. */
+static uint32_t
+panel_raw(uint32_t level)
+{
+	return bl_level_to_raw(level, bl_dcs_lowest(1, 2047), 2047);
+}
+
 /* ---- the scenarios ------------------------------------------------------------------------------ */
 
 static int failures;
@@ -300,7 +308,7 @@ command_panel(void)
 	CHECK(c.gcc_disp_ahb & 1, "the clock controller's bus clock asked for");
 	CHECK(!(c.ahb & 0x80000000u), "the display registers' clock running");
 	WAIT_FOR(m.sent_n >= 1, 1000);
-	CHECK(m.sent_n >= 1 && last_sent() == bl_level_to_raw(500, 1, 2047), "boot level sent: %u", last_sent());
+	CHECK(m.sent_n >= 1 && last_sent() == panel_raw(500), "boot level sent: %u", last_sent());
 	set("level", 1000);
 	WAIT_FOR(last_sent() == 2047, 2000);
 	CHECK(last_sent() == 2047, "full: %u", last_sent());
@@ -308,13 +316,13 @@ command_panel(void)
 	CHECK(get("shown") == 1000, "shown %u", get("shown"));
 	CHECK(get("raw") == 2047, "raw %u", get("raw"));
 	set("level", 0);
-	WAIT_FOR(last_sent() == 1, 2000);
-	CHECK(last_sent() == 1, "lowest: %u", last_sent());
+	WAIT_FOR(last_sent() == bl_dcs_lowest(1, 2047), 2000);
+	CHECK(last_sent() == bl_dcs_lowest(1, 2047), "lowest: %u, not the floor %u", last_sent(), bl_dcs_lowest(1, 2047));
 	settle();
 	/* the ramp went down in steps, not in one jump, and never out of the panel's range */
 	CHECK(m.sent_n >= 4, "%u commands", m.sent_n);
 	for (unsigned i = 0; i < m.sent_n; i++) {
-		CHECK(m.sent[i] >= 1 && m.sent[i] <= 2047, "command %u: %u", i, m.sent[i]);
+		CHECK(m.sent[i] >= bl_dcs_lowest(1, 2047) && m.sent[i] <= 2047, "command %u: %u", i, m.sent[i]);
 	}
 	CHECK(m.ctrl == ctrl0, "the controller's setup as it was: %#x", m.ctrl);
 	CHECK(m.tpg == 0 && m.fifo_n == 0, "the TPG off and the FIFO empty after");
@@ -335,9 +343,9 @@ setup_put_back(void)
 	hakios_backlight_init();
 	WAIT_FOR(m.sent_n >= 1, 1000);
 	set("level", 900);
-	WAIT_FOR(last_sent() == bl_level_to_raw(900, 1, 2047), 3000);
+	WAIT_FOR(last_sent() == panel_raw(900), 3000);
 	settle();
-	CHECK(last_sent() == bl_level_to_raw(900, 1, 2047) && m.sent_n >= 2, "commands were sent: %u, the last %u", m.sent_n, last_sent());
+	CHECK(last_sent() == panel_raw(900) && m.sent_n >= 2, "commands were sent: %u, the last %u", m.sent_n, last_sent());
 	CHECK(m.errors == 0, "each to this controller alone, at high speed: %s", m.error);
 	CHECK(m.dma_ctrl == left, "and the setup is as the firmware left it: %#x", m.dma_ctrl);
 	/* a send cut off half way (the other cores stopped as it ran) leaves its own setup and words in the FIFO: the run's
@@ -541,11 +549,11 @@ one_command_lost(void)
 	m.deaf_for = 1;
 	boot_args = "backlight=2 bl_level=500";
 	hakios_backlight_init();
-	EVENTUALLY(get("raw") == bl_level_to_raw(500, 1, 2047), 2000, "the boot level, at the second try: raw %u, %u sent",
+	EVENTUALLY(get("raw") == panel_raw(500), 2000, "the boot level, at the second try: raw %u, %u sent",
 	    get("raw"), m.sent_n);
 	CHECK(logged("NOT SENT") && !logged("no more commands"), "the lost one said, and no more: %s", log_text);
 	set("level", 900);
-	EVENTUALLY(get("raw") == bl_level_to_raw(900, 1, 2047), 2000, "and a new level is sent: raw %u", get("raw"));
+	EVENTUALLY(get("raw") == panel_raw(900), 2000, "and a new level is sent: raw %u", get("raw"));
 	settle();
 	CHECK(m.errors == 0, "%s", m.error);
 }
@@ -557,7 +565,7 @@ one_command_lost(void)
 static void
 lit_again_after_a_failed_send(void)
 {
-	uint32_t lit = bl_level_to_raw(500, 1, 2047);
+	uint32_t lit = panel_raw(500);
 
 	phone("phone-cmd", false);
 	boot_args = "backlight=2 bl_level=500";
@@ -580,7 +588,7 @@ lit_again_after_a_failed_send(void)
 static void
 dark_once_told(void)
 {
-	uint32_t lit = bl_level_to_raw(500, 1, 2047);
+	uint32_t lit = panel_raw(500);
 
 	phone("phone-cmd", false);
 	boot_args = "backlight=2 bl_level=500";
@@ -636,23 +644,23 @@ controller_error(void)
 	m.int_status = 0x1000000;               /* (latched before the kernel ran) */
 	boot_args = "backlight=2 bl_level=500";
 	hakios_backlight_init();
-	EVENTUALLY(get("raw") == bl_level_to_raw(500, 1, 2047), 1000, "lit: %u", get("raw"));
+	EVENTUALLY(get("raw") == panel_raw(500), 1000, "lit: %u", get("raw"));
 	set("level", 900);
-	EVENTUALLY(get("raw") == bl_level_to_raw(900, 1, 2047), 2000, "sent: %u", get("raw"));
+	EVENTUALLY(get("raw") == panel_raw(900), 2000, "sent: %u", get("raw"));
 	settle();
 	CHECK(!logged("reports an error"), "the firmware's error not taken for a command's: %s", log_text);
 	m.erring = true;
 	set("level", 300);
-	EVENTUALLY(get("raw") == bl_level_to_raw(300, 1, 2047), 2000, "sent: %u", get("raw"));
+	EVENTUALLY(get("raw") == panel_raw(300), 2000, "sent: %u", get("raw"));
 	settle();
 	CHECK(times_logged("reports an error") == 1, "said once for %u commands: %s", m.sent_n, log_text);
 	m.erring = false;
 	set("level", 600);
-	EVENTUALLY(get("raw") == bl_level_to_raw(600, 1, 2047), 2000, "sent: %u", get("raw"));
+	EVENTUALLY(get("raw") == panel_raw(600), 2000, "sent: %u", get("raw"));
 	settle();
 	m.erring = true;
 	set("level", 700);
-	EVENTUALLY(get("raw") == bl_level_to_raw(700, 1, 2047), 2000, "sent: %u", get("raw"));
+	EVENTUALLY(get("raw") == panel_raw(700), 2000, "sent: %u", get("raw"));
 	settle();
 	CHECK(times_logged("reports an error") == 2, "said again after commands without it: %s", log_text);
 	CHECK(m.errors == 0, "%s", m.error);
@@ -786,14 +794,14 @@ asked_just_before_it_sleeps(void)
 	fake_before_wait = ask_for_300;         /* the next time the thread has nothing to do and goes to sleep for good */
 	set("level", 600);
 	EVENTUALLY(fake_before_wait == NULL, 5000, "the thread came to sleep once 600 was shown");
-	EVENTUALLY(get("shown") == 300 && last_sent() == bl_level_to_raw(300, 1, 2047), 5000, "and what was asked for in that moment is shown: %u",
+	EVENTUALLY(get("shown") == 300 && last_sent() == panel_raw(300), 5000, "and what was asked for in that moment is shown: %u",
 	    get("shown"));
 	/* the same moment with the display switched off: switched on again just before the thread sleeps, it is lit */
 	settle();
 	fake_before_wait = display_on;
 	set("power", 0);
 	EVENTUALLY(fake_before_wait == NULL, 5000, "the thread went dark and came to sleep");
-	EVENTUALLY(last_sent() == bl_level_to_raw(300, 1, 2047) && get("shown") == 300, 5000, "and the display that was switched on in that moment is lit: %u",
+	EVENTUALLY(last_sent() == panel_raw(300) && get("shown") == 300, 5000, "and the display that was switched on in that moment is lit: %u",
 	    last_sent());
 	settle();
 	CHECK(m.errors == 0, "%s", m.error);
@@ -842,7 +850,7 @@ display_power(void)
 	phone("phone-cmd", false);
 	boot_args = "backlight=2 bl_level=600";
 	hakios_backlight_init();
-	lit = bl_level_to_raw(600, 1, 2047);
+	lit = panel_raw(600);
 	WAIT_FOR(last_sent() == lit, 1000);
 	set("power", 0);                        /* the side button */
 	WAIT_FOR(last_sent() == 0, 1000);
@@ -851,11 +859,11 @@ display_power(void)
 	usleep(200000);
 	CHECK(last_sent() == 0, "still dark: %u", last_sent());
 	set("power", 1);
-	WAIT_FOR(last_sent() == bl_level_to_raw(900, 1, 2047), 2000);
-	CHECK(last_sent() == bl_level_to_raw(900, 1, 2047), "lit again at the new level: %u", last_sent());
+	WAIT_FOR(last_sent() == panel_raw(900), 2000);
+	CHECK(last_sent() == panel_raw(900), "lit again at the new level: %u", last_sent());
 	set("power", 2);                        /* the idle timer's dimming */
-	WAIT_FOR(last_sent() == bl_level_to_raw(150, 1, 2047), 2000);    /* (shown moves first, the command follows) */
-	CHECK(get("shown") == 150 && last_sent() == bl_level_to_raw(150, 1, 2047), "dimmed: %u", last_sent());
+	WAIT_FOR(get("shown") == 150 && last_sent() == panel_raw(150), 2000);    /* (shown moves first, the command follows) */
+	CHECK(get("shown") == 150 && last_sent() == panel_raw(150), "dimmed: %u at %u", last_sent(), get("shown"));
 	set("power", 1);
 	WAIT_FOR(get("shown") == 900, 2000);
 	CHECK(get("shown") == 900, "back: %u", get("shown"));
@@ -893,9 +901,9 @@ held_by_the_thermal_cap(void)
 	WAIT_FOR(get("shown") == 1000, 2000);
 	hakios_backlight_set_cap(600);
 	/* (shown moves first, the command follows: both waited for) */
-	WAIT_FOR(get("shown") == 600 && last_sent() == bl_level_to_raw(600, 1, 2047), 3000);
+	WAIT_FOR(get("shown") == 600 && last_sent() == panel_raw(600), 3000);
 	CHECK(get("cap") == 600 && get("shown") == 600, "held at the cap: cap %u, shown %u", get("cap"), get("shown"));
-	CHECK(last_sent() == bl_level_to_raw(600, 1, 2047), "and sent: %u", last_sent());
+	CHECK(last_sent() == panel_raw(600), "and sent: %u", last_sent());
 	hakios_backlight_set_cap(5000);         /* (more than the most: the most) */
 	WAIT_FOR(get("shown") == 1000 && last_sent() == 2047, 3000);
 	CHECK(get("cap") == 1000 && get("shown") == 1000, "lifted: cap %u, shown %u", get("cap"), get("shown"));
