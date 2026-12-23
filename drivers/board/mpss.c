@@ -126,8 +126,8 @@ static char last_write[96] = "nothing written";
 static bool leaving;                    /* on the way back to the loader after a panic: no lock is taken, nothing sleeps */
 
 /*
- * Every line goes to the log the loader reads from another core as well (as in board/wifi.c);
- * with modem=1 only the few that say how it went (tell()), the rest to the kernel's own log.
+ * When quiet, only tell() reaches the loader's log directly. With interrupts on lines go through
+ * printf (which reaches the loader's log too), so a line is written once, not to both logs at once.
  */
 extern void loader_log_putc(char c);
 
@@ -144,12 +144,13 @@ say_line(const char *line, bool aloud)
 		return;
 	}
 	lck_mtx_lock(&say_lock);
-	if (!quiet || aloud) {
+	if (ml_get_interrupts_enabled()) {
+		printf("%s", line);
+	} else if (!quiet || aloud) {
 		for (const char *c = line; *c != 0; c++) {
 			loader_log_putc(*c);
 		}
 	}
-	printf("%s", line);
 	lck_mtx_unlock(&say_lock);
 }
 

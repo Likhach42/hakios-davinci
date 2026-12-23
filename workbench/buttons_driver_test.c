@@ -37,6 +37,7 @@ vm_offset_t ml_io_map(vm_offset_t phys, vm_size_t size __unused) { return phys; 
 #define HAKIOS_MMIO_TEST 1
 #include "board/board.c"
 #include "board/buttons.c"
+#undef printf
 
 /* ---- what the driver reports: the records it posts to the input queue --------------------------- */
 

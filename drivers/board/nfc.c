@@ -70,7 +70,7 @@ static uint32_t poll_v;                 /* nfc_poll_v=1: NFC-V polled too, only 
 static bool powered, leaving;
 static struct hakios_nfc_info chip_info;        /* what CORE_RESET_NTF said (HAKIOS_NFC_INFO) */
 
-/* every line to the loader's log as well (and to the console when that may be written) */
+/* to the kernel's log (and from it to the loader's) when that may be written, else straight to the loader's */
 static int say(const char *format, ...) __printflike(1, 2);
 
 static int
@@ -83,11 +83,12 @@ say(const char *format, ...)
 	va_start(list, format);
 	length = vsnprintf(line, sizeof(line), format, list);
 	va_end(list);
-	for (const char *c = line; *c != 0; c++) {
-		loader_log_putc(*c);
-	}
 	if (!leaving && ml_get_interrupts_enabled()) {
 		printf("%s", line);
+	} else {
+		for (const char *c = line; *c != 0; c++) {
+			loader_log_putc(*c);
+		}
 	}
 	return length;
 }

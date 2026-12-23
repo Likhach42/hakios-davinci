@@ -36,6 +36,7 @@
 #include <kern/thread.h>
 #include <libkern/libkern.h>
 #include <mach/vm_param.h>
+#include <machine/machine_routines.h>
 #include <pexpert/pexpert.h>
 #include <stdarg.h>
 #include <stddef.h>
@@ -72,10 +73,13 @@ tell(const char *format, ...)
 	length = vsnprintf(line, sizeof(line), format, list);
 	va_end(list);
 	lck_mtx_lock(&tell_lock);
-	for (const char *c = line; *c != 0; c++) {
-		loader_log_putc(*c);
+	if (ml_get_interrupts_enabled()) {
+		printf("%s", line);
+	} else {
+		for (const char *c = line; *c != 0; c++) {
+			loader_log_putc(*c);
+		}
 	}
-	printf("%s", line);
 	lck_mtx_unlock(&tell_lock);
 	return length;
 }

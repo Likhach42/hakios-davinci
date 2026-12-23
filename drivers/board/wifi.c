@@ -162,6 +162,7 @@
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
 #include <mach/vm_param.h>
+#include <machine/machine_routines.h>
 #include <vm/memory_types.h>
 #include <pexpert/pexpert.h>
 #include <sys/errno.h>
@@ -230,11 +231,12 @@ say_line(const char *line, bool aloud)
 				kept_wrapped = true;
 			}
 		}
+	} else if (ml_get_interrupts_enabled()) {
+		printf("%s", line);
 	} else {
 		for (const char *c = line; *c != 0; c++) {
 			loader_log_putc(*c);
 		}
-		printf("%s", line);
 	}
 	lck_mtx_unlock(&say_lock);
 }

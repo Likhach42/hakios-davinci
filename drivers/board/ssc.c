@@ -34,6 +34,7 @@
 #include <kern/thread.h>
 #include <libkern/libkern.h>
 #include <mach/mach_time.h>
+#include <machine/machine_routines.h>
 #include <pexpert/pexpert.h>
 #include <stdarg.h>
 #include <sys/errno.h>
@@ -127,7 +128,7 @@ keep_sample(unsigned s, uint64_t hub_time, const uint32_t v[3], int32_t accuracy
 	return count;
 }
 
-/* A line to the loader's log (what the run's log keeps) and to the kernel's own. */
+/* A line to the kernel's log (which also feeds the loader's), or straight to the loader's with interrupts off. */
 extern void loader_log_putc(char c);
 static LCK_MTX_DECLARE(tell_lock, &ssc_lock_group);
 static int tell(const char *format, ...) __printflike(1, 2);
@@ -143,10 +144,13 @@ tell(const char *format, ...)
 	length = vsnprintf(line, sizeof(line), format, list);
 	va_end(list);
 	lck_mtx_lock(&tell_lock);
-	for (const char *c = line; *c != 0; c++) {
-		loader_log_putc(*c);
+	if (ml_get_interrupts_enabled()) {
+		printf("%s", line);
+	} else {
+		for (const char *c = line; *c != 0; c++) {
+			loader_log_putc(*c);
+		}
 	}
-	printf("%s", line);
 	lck_mtx_unlock(&tell_lock);
 	return length;
 }

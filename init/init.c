@@ -353,20 +353,7 @@ show_system(void)
 	check(strcmp(type, "Darwin") == 0 && memsize != 0, "sysctl: kernel identifies itself");
 }
 
-static void
-mode_string(unsigned mode, char *out)
-{
-	static const char bits[] = "rwxrwxrwx";
-
-	out[0] = (mode & S_IFMT) == S_IFDIR ? 'd' : (mode & S_IFMT) == S_IFLNK ? 'l' :
-	    (mode & S_IFMT) == S_IFCHR ? 'c' : (mode & S_IFMT) == S_IFBLK ? 'b' : (mode & S_IFMT) == S_IFSOCK ? 's' : '-';
-	for (int i = 0; i < 9; i++) {
-		out[1 + i] = (mode & (0400 >> i)) ? bits[i] : '-';
-	}
-	out[10] = 0;
-}
-
-/* ls -lR; returns the number of entries seen, or -1 */
+/* Walks the image (readdir, lstat, readlink) without listing every file; returns the number of entries seen, or -1 */
 static int
 list_tree(const char *path, int depth)
 {
@@ -384,7 +371,7 @@ list_tree(const char *path, int depth)
 	while ((n = getdirentries(fd, buf, sizeof(buf), &position)) > 0) {
 		for (ssize_t at = 0; at < n;) {
 			struct dirent *de = (struct dirent *)(buf + at);
-			char full[256], mode[12], target[128];
+			char full[256];
 			struct stat st;
 
 			if (de->d_reclen == 0) {
@@ -408,15 +395,11 @@ list_tree(const char *path, int depth)
 				close(fd);
 				return -1;
 			}
-			mode_string(st.st_mode, mode);
-			printf("  %s %2u %8lld %s", mode, st.st_nlink, st.st_size, full);
 			if ((st.st_mode & S_IFMT) == S_IFLNK) {
-				ssize_t t = readlink(full, target, sizeof(target) - 1);
+				char target[64];
 
-				target[t > 0 ? t : 0] = 0;
-				printf(" -> %s", target);
+				(void)readlink(full, target, sizeof(target));
 			}
-			printf("\n");
 			count++;
 			if (de->d_type == DT_DIR && depth > 0 && subdirs < 32 && strlen(full) < 64) {
 				strcpy(names[subdirs++], full);

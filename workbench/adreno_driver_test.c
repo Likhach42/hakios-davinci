@@ -218,6 +218,7 @@ in_memory(const void *table)
 #include "board/adreno.c"
 #undef get
 #undef set
+#undef printf
 
 static int failures;
 #define CHECK(cond, ...) do { if (!(cond)) { failures++; fprintf(stderr, "FAIL %s:%d: %s: ", __FILE__, __LINE__, #cond); \

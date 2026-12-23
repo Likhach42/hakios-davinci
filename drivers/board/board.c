@@ -130,11 +130,12 @@ hakios_board_init(void)
 		snprintf(line, sizeof(line), "board: not one of the %u this kernel knows (/chosen/darwin-board): no device "
 		    "of a phone is touched\n", hakios_board_count);
 	}
-	for (const char *c = line; *c != 0; c++) {
-		loader_log_putc(*c);
-	}
 	if (ml_get_interrupts_enabled()) {
 		printf("%s", line);
+	} else {
+		for (const char *c = line; *c != 0; c++) {
+			loader_log_putc(*c);
+		}
 	}
 }
 
