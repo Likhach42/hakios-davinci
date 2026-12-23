@@ -1,6 +1,7 @@
 /* Part of the loader (included by loader.c, not compiled alone): the commands taken over USB. */
 static void reboot_with_reason(uint32_t reason);
 static efi_status set_reboot_reason(uint32_t mode);
+static int bcb_boot_fastboot(void);
 static void
 fb_command(char *cmd)
 {
@@ -401,12 +402,21 @@ fb_command(char *cmd)
 			}
 			fb_reply("OKAY", "");
 		} else if (starts_with(cmd, "reboot-bootloader") || starts_with(cmd, "oem reboot-bootloader") ||
-		    starts_with(cmd, "reboot-fastboot") || starts_with(cmd, "oem reboot-fastboot") ||
-		    starts_with(cmd, "reboot bootloader") || starts_with(cmd, "reboot fastboot")) {
+		    starts_with(cmd, "reboot bootloader")) {
 			/* Qualcomm ABL reads IMEM 0x65c after the reset: 0x77665500 is its fastboot (bootloader) mode. */
 			fb_reply("OKAY", "");
 			delay_us(200000);
 			reboot_with_reason(2);
+		} else if (starts_with(cmd, "reboot-fastboot") || starts_with(cmd, "oem reboot-fastboot") ||
+		    starts_with(cmd, "reboot fastboot") || starts_with(cmd, "oem reboot fastboot")) {
+			/* Userspace fastbootd in recovery, not ABL's fastboot: BCB boot-fastboot in misc, then recovery. */
+			if (!bcb_boot_fastboot()) {
+				fb_reply("FAIL", "misc BCB write failed");
+				return;
+			}
+			fb_reply("OKAY", "");
+			delay_us(200000);
+			reboot_with_reason(1);
 		} else if (starts_with(cmd, "reboot-recovery") || starts_with(cmd, "oem reboot-recovery") ||
 		    starts_with(cmd, "reboot recovery")) {
 			/* ... and 0x77665502 is recovery (OrangeFox on this phone). */
@@ -466,6 +476,76 @@ set_reboot_reason(uint32_t mode)
 		print("reboot: PON soft spare reason %x -> %x\n", mode, st);
 	}
 	return st;
+}
+
+/*
+ * Bootloader Control Block (AOSP bootable/recovery bootloader_message): 2048 bytes at offset 0 of misc
+ * (command[32], status[32], recovery[768], stage[32], reserved[1184]). Recovery's get_args() reads
+ * "recovery\n--fastboot\n" out of recovery[] into its arguments (so --fastboot is parsed and a command
+ * file in /cache is not even read) and also knows command "boot-fastboot"; ro.fastbootd.available
+ * defaults to true, and StartFastboot() clears the BCB as soon as fastbootd starts. Only the first
+ * 2048 bytes are touched: from 2K on is the vendor's area (slot metadata, ...).
+ */
+static int
+bcb_boot_fastboot(void)
+{
+	static const char cmd_field[] = "boot-fastboot";
+	static const char rec_field[] = "recovery\n--fastboot\n";
+	efi_block_io *bio = partition_named("misc");
+	uint64_t bs, blocks, bytes;
+	efi_status st;
+
+	if (bio == NULL || bio->media == NULL || bio->media->read_only) {
+		print("fastbootd: misc not found or read-only\n");
+		return 0;
+	}
+	bs = bio->media->block_size;
+	if (bs == 0 || bs > BLOCK_BUFFER_SIZE) {
+		print("fastbootd: misc block size %x\n", bs);
+		return 0;
+	}
+	blocks = (2048 + bs - 1) / bs;
+	bytes = blocks * bs;
+	if (bytes > BLOCK_BUFFER_SIZE || blocks - 1 > bio->media->last_block) {
+		print("fastbootd: misc too small for BCB (bs %x, last block %x)\n", bs, bio->media->last_block);
+		return 0;
+	}
+	if (EFI_ERROR(bio->read_blocks(bio, bio->media->media_id, 0, bytes, block_buffer))) {
+		print("fastbootd: misc read failed\n");
+		return 0;
+	}
+	for (uint64_t i = 0; i < 2048; i++) {
+		block_buffer[i] = 0;
+	}
+	for (uint64_t i = 0; i < sizeof(cmd_field); i++) {
+		block_buffer[i] = (uint8_t)cmd_field[i];
+	}
+	for (uint64_t i = 0; i < sizeof(rec_field); i++) {
+		block_buffer[64 + i] = (uint8_t)rec_field[i];
+	}
+	st = bio->write_blocks(bio, bio->media->media_id, 0, bytes, block_buffer);
+	if (EFI_ERROR(st)) {
+		print("fastbootd: misc write status %x\n", st);
+		return 0;
+	}
+	if (EFI_ERROR(bio->read_blocks(bio, bio->media->media_id, 0, bytes, block_buffer))) {
+		print("fastbootd: misc verify read failed\n");
+		return 0;
+	}
+	for (uint64_t i = 0; i < sizeof(cmd_field); i++) {
+		if (block_buffer[i] != (uint8_t)cmd_field[i]) {
+			print("fastbootd: misc verify mismatch\n");
+			return 0;
+		}
+	}
+	for (uint64_t i = 0; i < sizeof(rec_field); i++) {
+		if (block_buffer[64 + i] != (uint8_t)rec_field[i]) {
+			print("fastbootd: misc verify mismatch in recovery field\n");
+			return 0;
+		}
+	}
+	print("fastbootd: BCB boot-fastboot written to misc (%x bytes)\n", bytes);
+	return 1;
 }
 
 static void
