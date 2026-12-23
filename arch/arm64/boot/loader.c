@@ -53,12 +53,21 @@
 #include "src/window.c"           /* the kernel's memory: the firmware's map and the block chosen from it */
 #include "src/pac.c"              /* pointer authentication of the kernel image: keys, and the image's pointers signed */
 #include "src/run.c"              /* the kernel loaded, given its device tree and boot arguments, and run */
+#include "src/usb_dwc3.c"         /* polled DWC3 gadget for the Qualcomm UEFI fallback */
 #include "src/usb.c"              /* the USB command channel: a small server of the fastboot protocol */
 #include "src/dsu_write.c"        /* the system image written through its extents, and nowhere else */
 #include "src/dsu.c"              /* the Darwin system image as an Android DSU image ("oem dsu") */
 #include "src/download.c"         /* where a download over USB goes, and how much of it fits */
 #include "src/commands.c"         /* the commands taken over USB */
 #include "src/ramfb.c"            /* QEMU's display in the shape of the phone's screen */
+
+/* Called from patched vendor USB code to trace registers on the loader's screen/log. */
+__attribute__((used)) volatile uint32_t vendor_log_ready = 0x58474c56u;
+__attribute__((noinline, used)) void
+vendor_log(uint64_t tag, uint64_t a, uint64_t b, uint64_t c)
+{
+	print("V%x %x %x %x\n", tag, a, b, c);
+}
 
 efi_status EFIAPI
 efi_main(efi_handle image, efi_system_table *st)
@@ -71,10 +80,6 @@ efi_main(efi_handle image, efi_system_table *st)
 	IMAGE = image;
 
 	BS->set_watchdog_timer(0, 0, 0, NULL);
-	console_banner();
-	print("XNULOADER v3  |  UEFI recovery\n");
-	print("CurrentEL=%x MIDR=%x MMFR0=%x CNTFRQ=%d image=%x\n", READ_SYSREG(CurrentEL) >> 2, READ_SYSREG(MIDR_EL1),
-	    READ_SYSREG(ID_AA64MMFR0_EL1), READ_SYSREG(CNTFRQ_EL0), (uint64_t)(uintptr_t)&__ImageBase);
 
 	PLAT = &platform_qemu_virt;
 	if (EFI_ERROR(BS->locate_protocol(&gop_guid, NULL, (void **)&GOP)) || GOP->mode == NULL ||
@@ -93,16 +98,36 @@ efi_main(efi_handle image, efi_system_table *st)
 		 * don't probe QEMU MMIO just because no board profile matched. */
 		if (PLAT == &platform_qemu_virt && SCREEN.base == platform_qemu_virt.fb_base)
 			ramfb_phone_screen();
-		else if (PLAT == &platform_qemu_virt)
+	}
+	console_banner(PLAT->description != NULL ? PLAT->description : PLAT->name);
+	print("XNULOADER v3  |  UEFI recovery\n");
+	print("CurrentEL=%x MIDR=%x MMFR0=%x CNTFRQ=%d image=%x\n", READ_SYSREG(CurrentEL) >> 2, READ_SYSREG(MIDR_EL1),
+	    READ_SYSREG(ID_AA64MMFR0_EL1), READ_SYSREG(CNTFRQ_EL0), (uint64_t)(uintptr_t)&__ImageBase);
+	if (GOP != NULL) {
+		if (PLAT == &platform_qemu_virt && SCREEN.base != platform_qemu_virt.fb_base)
 			print("display: unknown framebuffer; keeping the firmware mode\n");
 		print("display %d x %d at %x\n", (uint64_t)SCREEN.width, (uint64_t)SCREEN.height, SCREEN.base);
 	}
 	print("platform %s\n", PLAT->name);
+	{
+		uint64_t v0 = READ_SYSREG(CNTVCT_EL0), p0 = READ_SYSREG(CNTPCT_EL0);
+		BS->stall(100000);
+		print("stall 100ms: cntvct=%x cntpct=%x\n", READ_SYSREG(CNTVCT_EL0) - v0, READ_SYSREG(CNTPCT_EL0) - p0);
+	}
 
+	/* Everything below goes to the RAM log for "oem log", not to the UEFI text console:
+	 * USB's logs and 40-line scrolls otherwise crawl on the phone panel. */
+	screen_quiet = 1;
 	install_exception_hook();
 	wdt_arm();
-
+#ifndef WDT_TEST_NO_TIMER
+	wdt_start_timer();
+#endif
+#ifndef WDT_TEST_NO_KEEPALIVE
+	wdt_start_keepalive();
+#endif
 	int have_payload = parse_payload(&pi, 0);
+	hold_parse(have_payload ? pi.cmdline : "");
 	/* ABL/U-Boot may start the loader without an XNUP payload. That is a
 	 * recoverable packaging or transfer error, not a reason to cold-reset the
 	 * phone: bring up the same fastboot channel used by --usb payloads so the
@@ -112,20 +137,46 @@ efi_main(efi_handle image, efi_system_table *st)
 	}
 	if ((!have_payload || pi.usb_mode) && usb_start()) {
 		flush_log();
+#ifdef USB_HOLD_TEST
+		hold_forever();
+#else
 		usb_command_loop();
+#endif
 	}
 	if (!have_payload) {
 		print("USB recovery unavailable; holding in loader\n");
-		flush_log();
-		for (;;) {
-			wdt_pet();
-			BS->stall(100000);
-		}
+		hold_forever();
 	}
 
-	/* One-shot mode: run the kernel that came with the image, then reset. */
+	/* One-shot mode: run the kernel that came with the image and keep the result on screen
+	 * (no reset here: a photo of the panic / log is worth more than a silent reboot). On a
+	 * phone the USB command channel is brought up first too, so the run can be followed,
+	 * stopped and fetched over fastboot while it lasts and after it ends, without the host
+	 * having to send "oem run". A phone with no host still runs the kernel at once. */
 	if (have_payload) {
-		run_kernel(0, 0);
+		int usb_ready = 0;
+
+		if (PLAT != &platform_qemu_virt) {
+			usb_ready = usb_start();
+			if (usb_ready) {
+				flush_log();
+			}
+		}
+		set_result("running", 0, 0);
+		int result = run_kernel(0, 0);
+		if (!result) {
+			set_result("not-started", 0, 0);
+		}
+		print("\nloader: kernel finished (result %d), watchdog armed=%d; %s.\n",
+		    result, wdt_armed, usb_ready ? "taking commands over USB" : "holding");
+		if (usb_ready) {
+#ifdef USB_HOLD_TEST
+			hold_forever();
+#else
+			usb_command_loop();
+#endif
+		}
+		hold_forever();
 	}
 	reboot();
 	return 0;

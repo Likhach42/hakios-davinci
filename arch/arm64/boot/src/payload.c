@@ -172,12 +172,12 @@ payload_damaged(struct payload_info *pi)
 static int
 parse_payload(struct payload_info *pi, int verbose)
 {
-	struct payload_header *ph = (struct payload_header *)PAYLOAD_BASE;
+	struct payload_header *ph = (struct payload_header *)(uintptr_t)payload_at;
 
 	memset(pi, 0, sizeof(*pi));
 	pi->cmdline = "";
 	if (ph->magic != PAYLOAD_MAGIC) {
-		print("no payload at %x (magic %x)\n", PAYLOAD_BASE, (uint64_t)ph->magic);
+		print("no payload at %x (magic %x)\n", payload_at, (uint64_t)ph->magic);
 		return 0;
 	}
 	if ((uint64_t)ph->size > PAYLOAD_MAX_SIZE - sizeof(*ph)) {

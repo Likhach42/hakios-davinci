@@ -152,19 +152,15 @@ __asm__ (
 __attribute__((noreturn)) static void
 jump_to_kernel(uint64_t entry, uint64_t boot_args_pa)
 {
+	/* Last thing before the MMU goes off: write this stack back to RAM.
+	 * Only mapped pages: EDK2 may leave guard pages unmapped and a dc cvac
+	 * on one is a data abort on a real core. */
+	uint64_t sp_now;
+	__asm__ volatile ("mov %0, sp" : "=r" (sp_now));
+	clean_mapped_dcache(sp_now - 0x800, sp_now + 0x4000);
+
 	__asm__ volatile (
                 "msr daifset, #0xf\n"
-                /* Last thing before the MMU goes off: write this stack back to RAM
-                 * (dirty cache lines do not survive, and we come back to this frame). */
-                "mov x2, sp\n"
-                "sub x2, x2, #0x400\n"
-                "bic x2, x2, #63\n"
-                "add x3, x2, #0x4000\n"
-                "1: dc cvac, x2\n"
-                "add x2, x2, #64\n"
-                "cmp x2, x3\n"
-                "b.lo 1b\n"
-                "dsb sy\n"
                 "mrs x2, sctlr_el1\n"
                 "bic x2, x2, #0x1\n"    /* M: MMU off */
                 "bic x2, x2, #0x4\n"    /* C: data cache off */

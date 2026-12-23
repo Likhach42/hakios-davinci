@@ -63,7 +63,7 @@ static int64_t
 run_on_other_cpu(uint64_t mpidr, uint64_t entry, uint64_t boot_args_pa, const struct kernel_live *live, uint64_t slide,
     uint64_t budget)
 {
-	uint64_t daif = 0, group1 = 0, started, last_pet, last_battery, last_beat_at, last_beat = 0, noted = 0;
+	uint64_t daif = 0, group1 = 0, started, last_pet, last_battery, last_beat_at, last_beat = 0, noted = 0, last_log_seen = 0;
 	int64_t status;
 	int arrived = 0, watching_only = 0;
 
@@ -170,8 +170,27 @@ run_on_other_cpu(uint64_t mpidr, uint64_t entry, uint64_t boot_args_pa, const st
 			last_battery = READ_SYSREG(CNTVCT_EL0);
 		}
 		if (arrived && live != NULL) {
-			if (live->heartbeat != last_beat) {
+			uint64_t progress = 0;
+			if (live->log_len != 0) {
+				uint32_t len, at = 0;
+				uint8_t wrapped = 0;
+				flush_dcache((uint64_t)(uintptr_t)live->log_len + slide, (uint64_t)(uintptr_t)live->log_len + slide + 4);
+				len = *(volatile uint32_t *)(live->log_len + slide);
+				if (live->log_wrapped != 0) {
+					flush_dcache((uint64_t)(uintptr_t)live->log_wrapped + slide, (uint64_t)(uintptr_t)live->log_wrapped + slide + 1);
+					wrapped = *(volatile uint8_t *)(live->log_wrapped + slide);
+				}
+				if (wrapped && live->log_ring_at != 0) {
+					flush_dcache((uint64_t)(uintptr_t)live->log_ring_at + slide, (uint64_t)(uintptr_t)live->log_ring_at + slide + 4);
+					at = *(volatile uint32_t *)(live->log_ring_at + slide);
+					progress = 0x100000000ull + at;
+				} else {
+					progress = len;
+				}
+			}
+			if (live->heartbeat != last_beat || progress != last_log_seen) {
 				last_beat = live->heartbeat;
+				last_log_seen = progress;
 				last_beat_at = READ_SYSREG(CNTVCT_EL0);
 			} else if (seconds_since(last_beat_at) >= SILENCE_SECONDS) {
 				log_of_hung_kernel(live, slide);

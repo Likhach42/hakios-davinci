@@ -101,7 +101,7 @@ def pack(shim, image, dtb, payload, uefi):
                          f'it. Send big images over USB instead (bench ramdisk)')
     blob = shim + image + payload
     blob += b'\0' * (-len(blob) % 16)
-    return boot_image(gzip.compress(blob, 6, mtime=0) + dtb, uefi.get('header_version', 1))
+    return boot_image(gzip.compress(blob, 9, mtime=0) + dtb, uefi.get('header_version', 1))
 
 
 def main():

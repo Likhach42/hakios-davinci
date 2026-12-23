@@ -8,6 +8,7 @@ static efi_handle IMAGE;
 
 static char log_buf[32768];
 static uint32_t log_len;
+static uint64_t payload_at = PAYLOAD_BASE;   /* where the initial payload is; moved into the window when it would cover it */
 
 void *
 memset(void *dst, int c, size_t n)

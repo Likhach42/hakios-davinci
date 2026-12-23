@@ -3,7 +3,9 @@
 A UEFI application that plays iBoot's part for the kernel: it finds the payload (kernel, images, boot
 arguments) in RAM, picks XNU's memory window, builds the Apple-format device tree and `boot_args`,
 and jumps to the kernel. It stays resident: when the kernel is done it returns here with its log, and
-the loader takes commands over USB (the fastboot protocol) for the next run.
+the loader takes commands over USB (the fastboot protocol) for the next run. On a phone it also brings
+the USB channel up before a one-shot payload's kernel starts, so the run can be followed, stopped and
+fetched over fastboot without a host command having to start it (the emulator leaves USB out).
 
 | File | What it is |
 | --- | --- |
@@ -60,6 +62,7 @@ as when it was one file.
 | `src/window.c` | The kernel's memory: the firmware's map and the block chosen from it. |
 | `src/pac.c` | Pointer authentication of the kernel image: keys, and the image's pointers signed. |
 | `src/run.c` | The kernel loaded, given its device tree and boot arguments, and run. |
+| `src/usb_dwc3.c` | Polled DWC3 USB device controller for the Qualcomm UEFI fallback path. |
 | `src/usb.c` | The USB command channel: a small server of the fastboot protocol. |
 | `src/dsu_write.c` | The system image written through its extents, and nowhere else. |
 | `src/dsu.c` | The Darwin system image as an Android DSU image ("oem dsu"). |

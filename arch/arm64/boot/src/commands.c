@@ -1,4 +1,6 @@
 /* Part of the loader (included by loader.c, not compiled alone): the commands taken over USB. */
+static void reboot_with_reason(uint32_t reason);
+static efi_status set_reboot_reason(uint32_t mode);
 static void
 fb_command(char *cmd)
 {
@@ -14,7 +16,11 @@ fb_command(char *cmd)
 		} else if (starts_with(cmd, "oem stop")) {
 			/* the kernel looks at this once a second and comes back as it does when its time is up */
 			if (busy) {
-				((struct kernel_live *)(uintptr_t)running_live)->stop = 1;
+				struct kernel_live *live = (struct kernel_live *)(uintptr_t)running_live;
+
+				live->stop = 1;
+				/* the kernel runs on another core: make the word visible in memory, not just in this core's cache */
+				clean_dcache((uint64_t)(uintptr_t)&live->stop, (uint64_t)(uintptr_t)&live->stop + sizeof(live->stop));
 			}
 			fb_reply("OKAY", "");
 		} else if (starts_with(cmd, "getvar:")) {
@@ -111,6 +117,21 @@ fb_command(char *cmd)
 			staged_data = (const char *)(uintptr_t)at;
 			staged_len = len;
 			fb_reply("OKAY", "");
+		} else if (starts_with(cmd, "oem reason ")) {
+			/* "oem reason MODE" (hex): write the reboot reason and stay up, to see the status in the log */
+			const char *c = cmd + 11;
+			uint64_t mode;
+
+			if (!number_given(&c, 16, &mode) || *c != 0) {
+				fb_reply("FAIL", "oem reason MODE, in hex");
+				return;
+			}
+			efi_status st = set_reboot_reason((uint32_t)mode);
+			if (EFI_ERROR(st)) {
+				fb_reply("FAIL", "set reason failed");
+			} else {
+				fb_reply("OKAY", "");
+			}
 		} else if (starts_with(cmd, "oem dsu") && !busy) {
 			dsu_command(cmd);
 		} else if (starts_with(cmd, "oem ramdisk crc") && !busy) {
@@ -132,6 +153,7 @@ fb_command(char *cmd)
 				}
 			}
 			log_len = 0;            /* (the log of a run fills it: these lines would be dropped) */
+			kernel_part_len = 0;
 			print("ramdisk crc: %d bytes at %x\n", resident_rd_size, win_base + RESIDENT_RD_OFFSET);
 			for (uint64_t at = 0; at < resident_rd_size; at += RAMDISK_CRC_CHUNK) {
 				uint64_t n = resident_rd_size - at < RAMDISK_CRC_CHUNK ? resident_rd_size - at : RAMDISK_CRC_CHUNK;
@@ -182,6 +204,7 @@ fb_command(char *cmd)
 			if (!download_ramdisk_append) {
 				parse_payload(&pi, 0);
 				log_len = 0;
+				kernel_part_len = 0;
 			}
 			if ((!download_ramdisk_append && !choose_window(&pi)) || win_size <= RESIDENT_RD_OFFSET + RESIDENT_RD_RESERVE) {
 				fb_reply("FAIL", "no memory window");
@@ -192,7 +215,7 @@ fb_command(char *cmd)
 		} else if (starts_with(cmd, "download:")) {
 			const char *size_text = cmd + 9;
 			uint64_t total = 0, got = 0, before, limit;
-			uint8_t *dest = (uint8_t *)PAYLOAD_BASE;
+			uint8_t *dest = (uint8_t *)(uintptr_t)payload_at;
 			int to_ramdisk = download_to_ramdisk;
 			efi_block_io *patch_data = to_ramdisk ? NULL : dsu_patch_data;
 			const char *no_room = download_room(to_ramdisk, download_ramdisk_append, download_ramdisk_patch, resident_rd_size,
@@ -229,7 +252,7 @@ fb_command(char *cmd)
 			}
 			if (!to_ramdisk && (got != total || patch_data != NULL)) {
 				/* the payload's area holds no payload now -- part of one, or the patch's bytes: "oem run" says so */
-				((struct payload_header *)PAYLOAD_BASE)->magic = 0;
+				((struct payload_header *)(uintptr_t)payload_at)->magic = 0;
 			}
 			if (got == total && patch_data != NULL) {
 				efi_block_io *data = patch_data;
@@ -363,6 +386,7 @@ fb_command(char *cmd)
 			/* read only: the storage's units, the GPT partitions and super's liblp metadata into the
 			   log (then "oem log" and fetch it) -- for choosing where the Darwin system image can live */
 			log_len = 0;
+			kernel_part_len = 0;
 			ufs_survey();
 			fb_reply("OKAY", "");
 		} else if (starts_with(cmd, "oem memmap")) {
@@ -376,30 +400,92 @@ fb_command(char *cmd)
 				compose_logs(NULL, 0);
 			}
 			fb_reply("OKAY", "");
-		} else if (starts_with(cmd, "reboot-bootloader") || starts_with(cmd, "oem reboot-bootloader")) {
-			/*
-			 * Into the phone's own fastboot, as its bootloader does it (Qualcomm ABL, RebootDevice(FASTBOOT_MODE)):
-			 * a platform-specific reset with the data "RESET_PARAM" and the reason 2. Where Android is gone, a
-			 * plain restart ends on nothing that answers USB.
-			 */
-			static struct {
-				uint16_t name[12];
-				uint8_t reason;
-			} __attribute__((packed)) data = {
-				{ 'R', 'E', 'S', 'E', 'T', '_', 'P', 'A', 'R', 'A', 'M', 0 }, 2 /* FASTBOOT_MODE */
-			};
-
+		} else if (starts_with(cmd, "reboot-bootloader") || starts_with(cmd, "oem reboot-bootloader") ||
+		    starts_with(cmd, "reboot-fastboot") || starts_with(cmd, "oem reboot-fastboot") ||
+		    starts_with(cmd, "reboot bootloader") || starts_with(cmd, "reboot fastboot")) {
+			/* Qualcomm ABL reads IMEM 0x65c after the reset: 0x77665500 is its fastboot (bootloader) mode. */
 			fb_reply("OKAY", "");
-			BS->stall(200000);
-			ST->rt->reset_system(3 /* EfiResetPlatformSpecific */, 0, sizeof(data), &data);
-			ST->rt->reset_system(0 /* EfiResetCold */, 0, 0, NULL);
+			delay_us(200000);
+			reboot_with_reason(2);
+		} else if (starts_with(cmd, "reboot-recovery") || starts_with(cmd, "oem reboot-recovery") ||
+		    starts_with(cmd, "reboot recovery")) {
+			/* ... and 0x77665502 is recovery (OrangeFox on this phone). */
+			fb_reply("OKAY", "");
+			delay_us(200000);
+			reboot_with_reason(1);
 		} else if (starts_with(cmd, "reboot") || starts_with(cmd, "oem reboot")) {
+			/* ... and 0x77665501 boots the normal boot partition. */
 			fb_reply("OKAY", "");
-			BS->stall(200000);
-			ST->rt->reset_system(0 /* EfiResetCold */, 0, 0, NULL);
+			delay_us(200000);
+			reboot_with_reason(0x22);
 		} else {
 			fb_reply("FAIL", "unknown command");
 		}
+	}
+}
+
+/*
+ * The reboot reason: Qualcomm's stock ResetRuntimeDxe (drivers/reset) turns the
+ * reset data "RESET_PARAM"+byte that ABL's fastboot commands pass into a write
+ * of that byte to the PMIC PON soft spare register (SetSpareReg(0, 3, reason<<1,
+ * 0xfe), through the PwrOn protocol 9ba45b66-efa4-441c-a3e4-ed2224786be2).
+ * ABL reads it back at boot: 1 recovery, 2 fastboot, 0x22 normal. Mu-Silicium's
+ * UEFI uses the generic EDK2 ResetRuntimeDxe, which ignores that data; the PMIC
+ * protocol is there, so the loader writes the register itself. The IMEM word
+ * (0x77665500/02/01) is kept as well, as Android's msm-poweroff.c writes it.
+ */
+static const efi_guid pmic_pwr_on_guid = {
+	0x9ba45b66, 0xefa4, 0x441c, { 0xa3, 0xe4, 0xed, 0x22, 0x24, 0x78, 0x6b, 0xe2 }
+};
+
+static efi_status
+set_reboot_reason(uint32_t mode)
+{
+	efi_status st;
+	void *iface = NULL;
+
+	if (PLAT != NULL && PLAT->restart_reason != 0) {
+		uint32_t magic = mode == 2 ? 0x77665500u : mode == 1 ? 0x77665502u : 0x77665501u;
+		volatile uint32_t *p = (volatile uint32_t *)(uintptr_t)PLAT->restart_reason;
+		uint32_t old = *p;
+
+		*p = magic;
+		__asm__ volatile ("dsb ish" ::: "memory");
+		clean_dcache((uint64_t)(uintptr_t)p, (uint64_t)(uintptr_t)p + sizeof(*p));
+		__asm__ volatile ("dsb ish" ::: "memory");
+		print("reboot: IMEM reason at %x: %x -> %x\n", PLAT->restart_reason, old, *p);
+	}
+	st = BS->locate_protocol(&pmic_pwr_on_guid, NULL, &iface);
+	print("reboot: PwrOn protocol locate: %x iface %p\n", st, iface);
+	if (!EFI_ERROR(st) && iface != NULL) {
+		typedef efi_status (EFIAPI *pmic_set_spare_fn)(uint32_t index, uint32_t spare, uint8_t value, uint8_t mask);
+		pmic_set_spare_fn set_spare = (pmic_set_spare_fn)((void *const *)iface)[5];    /* +0x28, as ResetRuntimeDxe calls it */
+
+		print("reboot: SetSpareReg(0, 3, %x, fe) via %p\n", (mode & 0xff) << 1, set_spare);
+		st = set_spare(0, 3, (uint8_t)((mode & 0xff) << 1), 0xfe);
+		print("reboot: PON soft spare reason %x -> %x\n", mode, st);
+	}
+	return st;
+}
+
+static void
+reboot_with_reason(uint32_t mode)
+{
+	efi_status st = set_reboot_reason(mode);
+
+	print("reboot: set reason %x status %x\n", mode, st);
+	flush_log();
+	if (PLAT != NULL && PLAT->restart_reason != 0) {
+		uint64_t ret = scm_raw(0x42000902ULL /* TZ_OWNER_SIP, TZ_SVC_POWER, SPMI disable+deassert PS_HOLD */, 1, 0);
+
+		print("reboot: SCM DEASSERT_PS_HOLD returned %x\n", ret);
+		*((volatile uint32_t *)(uintptr_t)0x0c264000ULL) = 0;
+		__asm__ volatile ("dsb sy" ::: "memory");
+		for (uint64_t t = READ_SYSREG(CNTVCT_EL0); READ_SYSREG(CNTVCT_EL0) - t < 2 * READ_SYSREG(CNTFRQ_EL0);) {
+		}
+	}
+	ST->rt->reset_system(0 /* EfiResetCold */, 0, 0, NULL);
+	for (;;) {
 	}
 }
 
@@ -448,7 +534,12 @@ usb_poll_command(void)
 static void
 usb_command_loop(void)
 {
+	/* No IRQ handler is installed for the DWC3/PHY lines; a pending level IRQ
+	 * after host activity would trap into EDK2's default vector and wedge us. */
+	__asm__ volatile ("msr daifset, #0xf" ::: "memory");
+	/* Keep ConOut quiet while commands are served; RAM log has the history. */
 	screen_quiet = 1;
+	print("usb: command loop start connected=%d\n", (uint64_t)usb_connected);
 	for (;;) {
 		char cmd[128];
 		int64_t n;

@@ -448,8 +448,11 @@ compose_live_log(const struct kernel_live *live, uint64_t slide)
 			    secondary_probe[5], secondary_probe[6]);
 		}
 	}
-	compose_logs(NULL, 0);
-	n = staged_len;
+	/* Loader's log from the start, then this live kernel's log right after it (not an older
+	 * saved kernel part in between). */
+	memcpy(out_buf, log_buf, log_len);
+	n = log_len;
+	kernel_part_at = n;
 #define PUT(from, size) do { \
 	uint64_t take = (size); \
 	if (n >= room) { \
@@ -473,5 +476,7 @@ compose_live_log(const struct kernel_live *live, uint64_t slide)
 		PUT(log + live->log_head, ring_at);
 	}
 #undef PUT
+	kernel_part_len = n - kernel_part_at;
+	staged_data = out_buf;
 	staged_len = n;
 }
