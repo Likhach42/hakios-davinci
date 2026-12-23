@@ -12,15 +12,18 @@
 struct adreno_speed { uint32_t khz, level; };
 struct adreno_board_profile {
 	const char *board, *model, *firmware_directory;
+	const char *gmu_firmware, *sqe_firmware, *zap_mdt, *zap_b02;
 	const char *alt_model;                  /* what the speed bins alt_bins are sold as (NULL: none) */
 	uint32_t alt_bins[2];
 	uint32_t chip_id, gmem_bytes, primitive_fifo, hang_cycles;
 	uint32_t uche_cmdq_config;              /* 0: not written */
 	uint32_t speed_fuse, gaming_fuse, highest_bank_bit;
 	uint32_t gcc_debug_gpucc;
+	uint32_t zap_memory, zap_memory_size, smmu_size, smmu_stream_mask;
 	bool zap_must_authenticate;             /* stop when TrustZone does not confirm the zap shader */
+	bool legacy_gmu, sm7150_clocks, no_lpac;
 	uint32_t speed_count, default_speed;    /* speeds[0] is "off": the board's speeds follow from 1 */
-	struct adreno_speed speeds[6];
+	struct adreno_speed speeds[11];
 };
 
 /* A642's patch high nibble encodes target, not patch: GMU expects it in [31:28]. */
@@ -41,12 +44,16 @@ adreno_profile_for_board(void)
 	struct adreno_board_profile *p = &adreno_of_board;
 
 	if (!hakios_board_has(HAKIOS_HAS_GPU_A660) || board->gpu.chip_id == 0 || board->gpu.speed_count == 0 ||
-	    board->gpu.speed_count > 5) {
+	    board->gpu.speed_count > 10) {
 		return NULL;
 	}
 	p->board = board->name;
 	p->model = board->gpu.model;
 	p->firmware_directory = board->gpu.firmware;
+	p->gmu_firmware = board->gpu.gmu_firmware != NULL ? board->gpu.gmu_firmware : "a660_gmu.bin";
+	p->sqe_firmware = board->gpu.sqe_firmware != NULL ? board->gpu.sqe_firmware : "a660_sqe.fw";
+	p->zap_mdt = board->gpu.zap_mdt != NULL ? board->gpu.zap_mdt : "a660_zap.mdt";
+	p->zap_b02 = board->gpu.zap_b02 != NULL ? board->gpu.zap_b02 : "a660_zap.b02";
 	p->alt_model = board->gpu.alt_model;
 	p->alt_bins[0] = board->gpu.alt_bins[0];
 	p->alt_bins[1] = board->gpu.alt_bins[1];
@@ -59,7 +66,14 @@ adreno_profile_for_board(void)
 	p->gaming_fuse = board->gpu.gaming_fuse;
 	p->highest_bank_bit = board->gpu.highest_bank_bit;
 	p->gcc_debug_gpucc = board->gpu.gcc_debug_gpucc;
+	p->zap_memory = board->gpu.zap_memory != 0 ? board->gpu.zap_memory : 0x8b71a000u;
+	p->zap_memory_size = board->gpu.zap_memory_size != 0 ? board->gpu.zap_memory_size : 0x2000u;
+	p->smmu_size = board->gpu.smmu_size != 0 ? board->gpu.smmu_size : 0x20000u;
+	p->smmu_stream_mask = board->gpu.smmu_stream_mask;
 	p->zap_must_authenticate = board->gpu.zap_must_authenticate != 0;
+	p->legacy_gmu = board->gpu.legacy_gmu != 0;
+	p->sm7150_clocks = board->gpu.sm7150_clocks != 0;
+	p->no_lpac = board->gpu.no_lpac != 0;
 	p->speed_count = board->gpu.speed_count + 1u;
 	p->default_speed = board->gpu.default_speed;
 	p->speeds[0] = (struct adreno_speed){ 0, 0 };
