@@ -364,6 +364,15 @@ fb_command(char *cmd)
 			} else {
 				fb_reply("FAIL", "upload cut short");
 			}
+		} else if (starts_with(cmd, "oem charger-thumb")) {
+			/* BMP preview frame(s) captured during offline charger mode (0: ~2 s, 2: ~4 s) */
+			int slot = starts_with(cmd, "oem charger-thumb2") ? 1 : 0;
+
+			if (!charger_thumb_stage(slot)) {
+				fb_reply("FAIL", "no charger thumbnail captured");
+				return;
+			}
+			fb_reply("OKAY", "");
 		} else if (starts_with(cmd, "oem screenshot")) {
 			/* default: stage a ready BMP file ("get_staged shot.bmp"); "oem screenshot raw": raw B,G,R,x pixels */
 			if (SCREEN.base == 0) {
@@ -663,6 +672,10 @@ usb_poll_command(void)
 	if (USB == NULL) {
 		return;         /* this run was not started over USB */
 	}
+	if (usb_need_restart) {
+		usb_gadget_service_restart();
+		return;
+	}
 	watch_stage(WATCH_USB_RX, 0);
 	if (!usb_rx_queued && usb_connected && !EFI_ERROR(USB->send(USB_EP_OUT, 511, usb_rx_buf))) {
 		usb_rx_queued = 1;
@@ -687,6 +700,9 @@ usb_poll_command(void)
 	watch_stage(WATCH_USB_COMMAND, (uint32_t)(uint8_t)cmd[0] | (uint32_t)(uint8_t)cmd[1] << 8 | (uint32_t)(uint8_t)cmd[2] << 16 |
 	    (uint32_t)(uint8_t)cmd[3] << 24);
 	fb_command(cmd);
+	if (usb_need_restart) {
+		usb_gadget_service_restart();
+	}
 }
 
 static void
@@ -702,11 +718,16 @@ usb_command_loop(void)
 		char cmd[128];
 		int64_t n;
 
+		usb_gadget_service_restart();
 		if (!usb_connected) {
 			usb_wait(0xff); /* returns on the next cable state change */
 			continue;
 		}
 		n = usb_rx(usb_rx_buf, 511);
+		if (usb_need_restart) {
+			usb_gadget_service_restart();
+			continue;
+		}
 		if (n <= 0) {
 			continue;
 		}
@@ -716,5 +737,8 @@ usb_command_loop(void)
 		memcpy(cmd, usb_rx_buf, (size_t)n);
 		cmd[n] = 0;
 		fb_command(cmd);
+		if (usb_need_restart) {
+			usb_gadget_service_restart();
+		}
 	}
 }

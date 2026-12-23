@@ -17,9 +17,25 @@ exception_marker(void)
 	clean_dcache((uint64_t)(uintptr_t)p, (uint64_t)(uintptr_t)p + 16ULL * 4320ULL);
 }
 
+static void reboot_with_reason(uint32_t reason);
+static volatile int exc_in_progress;
+
 static void EFIAPI
 exception_handler(int64_t type, uint64_t *ctx)
 {
+	if (exc_in_progress) {
+		/* Fault inside the handler itself: no print/flush/BS, go straight to hardware reset. */
+		if (PLAT != NULL && PLAT->restart_reason != 0) {
+			*(volatile uint32_t *)(uintptr_t)PLAT->restart_reason = 0x77665500u;
+			__asm__ volatile ("dsb sy" ::: "memory");
+		}
+		wdt_set_ms(1000);
+		(void)scm_raw(0x42000902ULL, 1, 0);
+		for (;;) {
+			__asm__ volatile ("wfi");
+		}
+	}
+	exc_in_progress = 1;
 	exception_marker();
 	print("\nUEFI EXCEPTION type=%d elr=%x esr=%x far=%x lr=%x sp=%x spsr=%x\n", (uint64_t)type, ctx[EXC_CTX_ELR],
 	    ctx[EXC_CTX_ESR], ctx[EXC_CTX_FAR], ctx[EXC_CTX_LR], ctx[EXC_CTX_SP], ctx[EXC_CTX_SPSR]);
@@ -34,6 +50,12 @@ exception_handler(int64_t type, uint64_t *ctx)
 	print("x24=%x x25=%x x26=%x x27=%x x28=%x x29=%x x30=%x\n",
 	    ctx[24], ctx[25], ctx[26], ctx[27], ctx[28], ctx[29], ctx[30]);
 	flush_log();
+	if (running_live == NULL) {
+		/* Loader alone faulted (charger screen, fastboot loop, bring-up): land in live ABL fastboot. */
+		print("exception: kernel not running; rebooting to bootloader fastboot (reason 2)\n");
+		flush_log();
+		reboot_with_reason(2);
+	}
 	for (;;) {
 		host_last_cmd = READ_SYSREG(CNTVCT_EL0);
 		wdt_armed = 1;

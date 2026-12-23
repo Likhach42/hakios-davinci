@@ -35,13 +35,13 @@ charger_poll(void)
 	charger_shared.sequence++;
 	__asm__ volatile ("dmb ish" ::: "memory");
 	if (CHARGER_EX != NULL) {
-		presence_status = CHARGER_EX->get_battery_presence(CHARGER_EX, &present);
+		presence_status = CHARGER_EX->get_battery_presence(&present);
 		s = presence_status;
 		if (!EFI_ERROR(s) && present) flags |= LOADER_BATTERY_PRESENT;
-		charger_status = CHARGER_EX->get_charger_presence(CHARGER_EX, &plugged);
+		charger_status = CHARGER_EX->get_charger_presence(&plugged);
 		s = charger_status;
 		if (!EFI_ERROR(s) && plugged) flags |= LOADER_BATTERY_CHARGER_PRESENT;
-		voltage_status = CHARGER_EX->get_battery_voltage(CHARGER_EX, &voltage);
+		voltage_status = CHARGER_EX->get_battery_voltage(&voltage);
 		s = voltage_status;
 		if (!EFI_ERROR(s) && voltage >= 2500 && voltage <= 5000) {
 			have_voltage = 1;
@@ -50,7 +50,7 @@ charger_poll(void)
 		}
 	}
 	if (QCOM_CHARGER != NULL) {
-		gauge_status = QCOM_CHARGER->get_charging_action(QCOM_CHARGER, &action, &status, 0);
+		gauge_status = QCOM_CHARGER->get_charging_action(&action, &status, 1);
 		s = gauge_status;
 		if (!EFI_ERROR(s)) {
 			charger_shared.charger_action = action;
@@ -78,8 +78,23 @@ charger_poll(void)
 					flags |= LOADER_BATTERY_VALID;
 				}
 			}
-			charger_shared.current_ma = status.charge_current_ma;
-			charger_shared.temperature_c = status.battery_temperature_c;
+			if (status.charge_current_ma >= -20000 && status.charge_current_ma <= 20000) {
+				charger_shared.current_ma = status.charge_current_ma;
+			}
+			if (status.battery_temperature_c >= -40 && status.battery_temperature_c <= 120) {
+				charger_shared.temperature_c = status.battery_temperature_c;
+			}
+			{
+				static int raw_words_said;
+				const uint32_t *w = (const uint32_t *)&status;
+
+				if (!raw_words_said) {
+					raw_words_said = 1;
+					print("battery: raw status %x %x %x %x %x %x %x %x %x %x\n",
+					    (uint64_t)w[0], (uint64_t)w[1], (uint64_t)w[2], (uint64_t)w[3], (uint64_t)w[4],
+					    (uint64_t)w[5], (uint64_t)w[6], (uint64_t)w[7], (uint64_t)w[8], (uint64_t)w[9]);
+				}
+			}
 		}
 	}
 	if (!have_soc && have_voltage) {

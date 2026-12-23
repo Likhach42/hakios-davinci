@@ -20,6 +20,12 @@ static int download_to_ramdisk;     /* set by "oem ramdisk" for the one download
 static int download_ramdisk_append; /* ... "oem ramdisk append": after what is there (an image over 4 GB, in pieces) */
 static uint8_t *usb_rx_buf, *usb_tx_buf;
 static int usb_connected;
+static int usb_rx_queued;       /* usb_poll_command() has left the receive for the next command with the controller */
+static usb_device_descriptor_set usb_desc_set;
+static int usb_need_restart;
+static uint64_t usb_last_restart_ms;
+static int usb_ok_since_restart = 1;
+static int usb_gadget_service_restart(void);
 
 static const uint8_t usb_dev_desc[18] = { 18, 1, 0x10, 0x02, 0, 0, 0, 64, 0xd1, 0x18, 0x0d, 0xd0, 0x00, 0x01, 1, 2, 3, 1 };
 static const uint8_t usb_ss_dev_desc[18] = { 18, 1, 0x00, 0x03, 0, 0, 0, 9, 0xd1, 0x18, 0x0d, 0xd0, 0x00, 0x01, 1, 2, 3, 1 };
@@ -391,7 +397,6 @@ usb_start(void)
 	usb_dump_gcc("gcc0");
 	usb_fix_clocks();
 	static const void *strings[5] = { usb_str0, usb_str_mfr, usb_str_prod, usb_str_serial, usb_str_iface };
-	static usb_device_descriptor_set set;
 	void *event;
 
 	if (EFI_ERROR(BS->locate_protocol(&usb_guid, NULL, (void **)&USB))) {
@@ -427,14 +432,14 @@ usb_start(void)
 	} else {
 		print("usb: HakiOS protocol at %x\n", (uint64_t)(uintptr_t)USB);
 	}
-	set.device_descriptor = usb_dev_desc;
-	set.descriptors = &cfg;
-	set.ss_device_descriptor = usb_ss_dev_desc;
-	set.ss_descriptors = &ss_cfg;
-	set.device_qualifier = usb_qualifier;
-	set.bos = usb_bos;
-	set.string_count = 5;
-	set.strings = strings;
+	usb_desc_set.device_descriptor = usb_dev_desc;
+	usb_desc_set.descriptors = &cfg;
+	usb_desc_set.ss_device_descriptor = usb_ss_dev_desc;
+	usb_desc_set.ss_descriptors = &ss_cfg;
+	usb_desc_set.device_qualifier = usb_qualifier;
+	usb_desc_set.bos = usb_bos;
+	usb_desc_set.string_count = 5;
+	usb_desc_set.strings = strings;
 	{
 		volatile uint32_t *r = (volatile uint32_t *)(uintptr_t)0x0a600000UL;
 		uint32_t p = r[0xc2c0 / 4];
@@ -448,7 +453,7 @@ usb_start(void)
 	/* Keep the slow UEFI ConOut off the USB event path; print() still records
 	 * everything into the RAM log for "oem log" / get_staged. */
 	screen_quiet = 1;
-	efi_status s = USB->start_ex(&set);
+	efi_status s = USB->start_ex(&usb_desc_set);
 	print("usb: start_ex=%x\n", (uint64_t)s);
 	if (EFI_ERROR(s)) {
 		print("usb: start failed %x\n", s);
@@ -486,16 +491,77 @@ usb_start(void)
 }
 
 /*
+ * Restart the gadget after a stuck transfer: stop the controller, drop VBUS/session so the host
+ * sees a real disconnect, clear the software state and run start_ex again. Throttled so a dead
+ * cable or host cannot make us reset DWC3 in a tight loop.
+ */
+static int
+usb_gadget_service_restart(void)
+{
+	uint64_t freq = READ_SYSREG(CNTFRQ_EL0);
+	uint64_t now_ms, interval_ms;
+	efi_status s;
+
+	if (!usb_need_restart || USB == NULL || USB->start_ex == NULL || usb_desc_set.device_descriptor == NULL) {
+		return 0;
+	}
+	now_ms = READ_SYSREG(CNTVCT_EL0) / (freq / 1000ULL);
+	interval_ms = usb_ok_since_restart ? 5000ULL : 30000ULL;
+	if (usb_last_restart_ms != 0 && now_ms - usb_last_restart_ms < interval_ms) {
+		return 0;
+	}
+	usb_need_restart = 0;
+	usb_last_restart_ms = now_ms;
+	print("usb: restarting gadget (prev ok=%d)\n", (uint64_t)usb_ok_since_restart);
+	usb_ok_since_restart = 0;
+
+	if (USB->stop != NULL) {
+		USB->stop();
+	}
+	usb_rx_queued = 0;
+	usb_connected = 0;
+	for (int i = 0; i < 8; i++) {
+		wdt_pet();
+		if (running_live != NULL && block_enabled) {
+			block_poll();
+		}
+		delay_us(10000);
+	}
+	if (usb_rx_buf == NULL || usb_tx_buf == NULL) {
+		if (USB->allocate_transfer_buffer == NULL ||
+		    EFI_ERROR(USB->allocate_transfer_buffer(USB_CHUNK, (void **)&usb_rx_buf)) ||
+		    EFI_ERROR(USB->allocate_transfer_buffer(USB_CHUNK, (void **)&usb_tx_buf))) {
+			print("usb: restart: no transfer buffers\n");
+			return 0;
+		}
+	}
+	s = USB->start_ex(&usb_desc_set);
+	print("usb: gadget restart start_ex=%x\n", (uint64_t)s);
+	if (!EFI_ERROR(s)) {
+		usb_ok_since_restart = 1;
+		return 1;
+	}
+	return 0;
+}
+
+/*
  * Pump controller events until a transfer on `endpoint` finishes.
- * Returns the byte count, or -1 if the transfer was cancelled or the cable
- * state changed. Keeps the watchdog fed while idle.
+ * Returns the byte count, -1 if the transfer failed/was cancelled or the
+ * cable state changed, or -2 on a stuck-transfer timeout (usb_need_restart set).
+ * Keeps the watchdog fed and (while a kernel runs) block_poll() called.
  */
 static int64_t
 usb_wait(uint8_t endpoint)
 {
 	/* static: a long transfer is many short waits, and the watchdog must be fed across them */
 	static uint64_t last_pet;
-	uint64_t freq = READ_SYSREG(CNTFRQ_EL0), began = READ_SYSREG(CNTVCT_EL0);
+	uint64_t freq = READ_SYSREG(CNTFRQ_EL0), wait_start = READ_SYSREG(CNTVCT_EL0);
+	uint64_t last_beat = wait_start, timeout_ticks = 0;
+
+	if (endpoint == USB_EP_IN || endpoint == USB_EP_OUT) {
+		/* With a kernel running this core is its storage service: never hang here. */
+		timeout_ticks = (running_live != NULL ? 4ULL : 10ULL) * freq;
+	}
 
 	for (;;) {
 		uint32_t msg = UsbDeviceEventNoEvent;
@@ -503,10 +569,6 @@ usb_wait(uint8_t endpoint)
 		usb_device_event_data data;
 
 		if (running_live != NULL) {
-			/*
-			 * While the kernel runs this core is also its storage service: a fastboot transfer
-			 * (oem log, get_staged, a screenshot) must not leave the kernel's reads waiting.
-			 */
 			watch_stage(WATCH_USB_WAIT, endpoint);
 			if (block_enabled) {
 				watch_stage(WATCH_BLOCK, 0);
@@ -519,17 +581,19 @@ usb_wait(uint8_t endpoint)
 			usb_connected = (data.device_state == UsbDeviceStateConnected);
 			return -1;
 		}
-		if (READ_SYSREG(CNTVCT_EL0) - began > freq) {
+		if (timeout_ticks != 0 && READ_SYSREG(CNTVCT_EL0) - wait_start > timeout_ticks) {
+			print("usb: transfer timeout ep=%x after %d s\n", (uint64_t)endpoint,
+			    (uint64_t)(timeout_ticks / freq));
+			usb_need_restart = 1;
+			return -2;
+		}
+		if (READ_SYSREG(CNTVCT_EL0) - last_beat > freq) {
 			static int beats;
+			last_beat = READ_SYSREG(CNTVCT_EL0);
 			if (beats < 10) {
 				beats++;
 				print("usb: wait ep=%x connected=%d\n", (uint64_t)endpoint, usb_connected);
 			}
-			began = READ_SYSREG(CNTVCT_EL0);
-		}
-		/* with a kernel running, a host that went away must not keep this core from watching it */
-		if (running_live != NULL && READ_SYSREG(CNTVCT_EL0) - began > 3 * freq) {
-			return -1;
 		}
 		if (msg == UsbDeviceEventTransferNotification && data.transfer.endpoint_index == endpoint) {
 			return data.transfer.status == UsbDeviceTransferStatusCompleteOK ? (int64_t)data.transfer.bytes_completed : -1;
@@ -544,17 +608,21 @@ usb_wait(uint8_t endpoint)
 	}
 }
 
-static int usb_rx_queued;       /* usb_poll_command() has left the receive for the next command with the controller */
-
 static int64_t
 usb_rx(uint8_t *buf, uint64_t len)
 {
+	int64_t n;
+
 	if (usb_rx_queued) {
 		usb_rx_queued = 0;      /* (every command is received the same way, into the same buffer) */
 	} else if (EFI_ERROR(USB->send(USB_EP_OUT, len, buf))) {
 		return -1;
 	}
-	return usb_wait(USB_EP_OUT);
+	n = usb_wait(USB_EP_OUT);
+	if (n > 0) {
+		usb_ok_since_restart = 1;
+	}
+	return n;
 }
 
 static int64_t

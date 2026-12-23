@@ -44,6 +44,7 @@ as when it was one file.
 | `src/return.c` | The reset, the way back from the kernel, the jump into it. |
 | `src/othercore.c` | The kernel on another core: the stub it starts in, its log read while it runs. |
 | `src/charger.c` | The battery, read through the firmware's charger protocols. |
+| `src/charger_mode.c` | Offline charging animation on a cold boot from a charger plug (`PmicPon` `USB_CHG`/`DC_CHG` with no `HARD_RESET`/`KPDPWR`/`RTC`/`PON1`/`CBLPWR` bits and no PMIC warm reset, so an ordinary reboot with a cable attached does not enter it), or `charger_anim=1` to force once (`charger_anim=0` disables); exits to normal boot after `charger_anim_sec` seconds (default 30 s auto, 12 s forced) or on cable unplug (never shuts down, no `ConIn`). |
 | `src/ufs_survey.c` | `ufs=1`: what the phone's storage holds, read only. |
 | `src/block_page.h` | The page through which the kernel asks for the storage's blocks, as both sides lay it out. |
 | `src/ufs_block.c` | `ufs=2`: the kernel reads the phone's storage through the loader: the page's place, the controller, the firmware's tables. |
@@ -55,7 +56,7 @@ as when it was one file.
 | `src/charger_start.c` | The firmware's charger protocols found, the first reading (`charger.c` reads). |
 | `src/othercore_start.c` | The kernel on another core: started through the firmware's power interface, watched. |
 | `src/watchdog.c` | The hypervisor's watchdog. |
-| `src/exception.c` | A fault of the loader into the log instead of onto the screen. |
+| `src/exception.c` | A fault of the loader into the log instead of onto the screen; when no kernel is running (`running_live == NULL`) it saves the log and reboots into ABL bootloader fastboot (`reason 2`) instead of hanging forever, and a second fault inside the handler itself triggers an immediate hardware reset. |
 | `src/payload.c` | The payload: kernel, images and boot arguments, found and taken apart. |
 | `src/nvram.c` | The NVRAM image the kernel is given. |
 | `src/unit.c` | This unit's identity: serial number, MLB serial, ECID, the Wi-Fi and Bluetooth addresses, the boot manifest's hash, all from one seed (`identity=` among the boot arguments, which `tools/identity.py` keeps per phone; a random one without it). |
@@ -63,7 +64,7 @@ as when it was one file.
 | `src/pac.c` | Pointer authentication of the kernel image: keys, and the image's pointers signed. |
 | `src/run.c` | The kernel loaded, given its device tree and boot arguments, and run. |
 | `src/usb_dwc3.c` | Polled DWC3 USB device controller for the Qualcomm UEFI fallback path. |
-| `src/usb.c` | The USB command channel: a small server of the fastboot protocol. |
+| `src/usb.c` | The USB command channel: a small server of the fastboot protocol. A transfer that neither completes nor reports a state change within its timeout (4 s while a kernel runs, 10 s in the pre-kernel command loop) is given up instead of hanging forever, and the gadget is restarted (`stop` -> 80 ms VBUS drop with `block_poll`/watchdog feeding -> `start_ex` on the same transfer buffers), throttled to once per 5 s after working transfers and once per 30 s while failing. |
 | `src/dsu_write.c` | The system image written through its extents, and nowhere else. |
 | `src/dsu.c` | The Darwin system image as an Android DSU image ("oem dsu"). |
 | `src/download.c` | Where a download over USB goes, and how much of it fits. |

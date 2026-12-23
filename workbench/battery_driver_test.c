@@ -1133,6 +1133,67 @@ time_asked_for_none(void)
 	CHECK(told()->charge_uah == 2500000 && s("battery_soc") == 63, "the rest as ever");
 }
 
+/* ---- the HVDCP 9 V / 18 W charge policy (battery_qc_policy_values, battery_qc_result_is_qc) ------------------- */
+
+static void
+qc_never_high_off_9v(void)
+{
+	for (int soc = -10; soc <= 110; soc++) {
+		for (unsigned t = 0; t < 256; t++) {
+			int icl = 0, fccc = 0;
+
+			battery_qc_policy_values(soc, false, (uint8_t)t, &icl, &fccc);
+			if (icl != 1500 || fccc != 1950) {
+				failures++;
+				fprintf(stderr, "FAIL off-9V raised limits at soc=%d t=%u: ICL=%d FCCC=%d\n", soc, t, icl, fccc);
+				return;
+			}
+			battery_qc_policy_values(soc, true, (uint8_t)t, &icl, &fccc);
+			if ((t & 0x3f) != 0 && (icl > 1500 || fccc > 1950)) {
+				failures++;
+				fprintf(stderr, "FAIL thermal-limited window raised limits at soc=%d t=%u: ICL=%d FCCC=%d\n", soc, t, icl, fccc);
+				return;
+			}
+		}
+	}
+}
+
+static void
+qc_profile_on_9v_tiers(void)
+{
+	int icl = 0, fccc = 0;
+
+	battery_qc_policy_values(20, true, 0, &icl, &fccc);
+	CHECK(icl == 2000 && fccc == 3200, "low SOC on 9 V cool: ICL 2000 FCCC 3200 (%d, %d)", icl, fccc);
+	battery_qc_policy_values(59, true, 0, &icl, &fccc);
+	CHECK(icl == 2000 && fccc == 3200, "59%% on 9 V: FCCC 3200 (%d)", fccc);
+	battery_qc_policy_values(60, true, 0, &icl, &fccc);
+	CHECK(icl == 2000 && fccc == 2400, "60%% taper: FCCC 2400 (%d)", fccc);
+	battery_qc_policy_values(79, true, 0, &icl, &fccc);
+	CHECK(icl == 2000 && fccc == 2400, "79%% taper: FCCC 2400 (%d)", fccc);
+	battery_qc_policy_values(80, true, 0, &icl, &fccc);
+	CHECK(icl == 2000 && fccc == 1600, "80%% taper: FCCC 1600 (%d)", fccc);
+	battery_qc_policy_values(100, true, 0, &icl, &fccc);
+	CHECK(icl == 2000 && fccc == 1600, "full on 9 V: FCCC 1600 (%d)", fccc);
+}
+
+static void
+qc_apsd_qc_classification(void)
+{
+	CHECK(battery_qc_result_is_qc(0x03, 0x08), "QC_CHARGER status bit means HVDCP even with result DCP");
+	CHECK(battery_qc_result_is_qc(0x01, 0x28), "result 0x28 is HVDCP2");
+	CHECK(battery_qc_result_is_qc(0x01, 0x48), "result 0x48 is HVDCP3");
+	CHECK(!battery_qc_result_is_qc(0x01, 0x88), "0x88 masked to 0x08 is plain DCP, not HVDCP");
+	CHECK(battery_qc_result_is_qc(0x01, 0xa8), "0xa8 masked to 0x28 is HVDCP2");
+	CHECK(battery_qc_result_is_qc(0x01, 0xc8), "0xc8 masked to 0x48 is HVDCP3");
+	CHECK(!battery_qc_result_is_qc(0x01, 0x68), "0x68 with both QC bits is not a clean HVDCP result byte");
+	CHECK(!battery_qc_result_is_qc(0x01, 0x01), "SDP is not QC (never raised to 9 V)");
+	CHECK(!battery_qc_result_is_qc(0x01, 0x04), "CDP is not QC");
+	CHECK(!battery_qc_result_is_qc(0x01, 0x08), "plain 5 V DCP is not QC");
+	CHECK(!battery_qc_result_is_qc(0x01, 0x10), "FLOAT is not QC");
+	CHECK(!battery_qc_result_is_qc(0x01, 0x00), "UNKNOWN is not QC");
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1152,6 +1213,8 @@ main(int argc, char **argv)
 		{ "time_arithmetic", time_arithmetic }, { "time_to_empty", time_to_empty }, { "time_to_full", time_to_full },
 		{ "time_not_said", time_not_said }, { "time_without_a_charge", time_without_a_charge },
 		{ "time_asked_for_none", time_asked_for_none },
+		{ "qc_never_high_off_9v", qc_never_high_off_9v }, { "qc_profile_on_9v_tiers", qc_profile_on_9v_tiers },
+		{ "qc_apsd_qc_classification", qc_apsd_qc_classification },
 	};
 
 	if (argc < 2) {

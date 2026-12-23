@@ -307,13 +307,14 @@ struct loader_battery {
  * voltage (mV), [5] temperature (C). `rest` is oversized on purpose so a firmware that writes
  * more than the fields we name cannot smash the stack.
  */
+/* 40 bytes as passed by QcomChargerApp (memset 0x28): SOC % at +8 and voltage mV at +16 confirmed by the app's format string */
 struct qcom_battery_status {
-	uint32_t status0, status1;
-	int32_t state_of_charge;
-	int32_t charge_current_ma;
-	int32_t battery_voltage_mv;
-	int32_t battery_temperature_c;
-	uint32_t rest[26];
+	uint32_t status0, status1;             /* +0 flags/pad, +4 VbatThresholdForDisp (mV, default 3700) */
+	int32_t state_of_charge;               /* +8 CurrSoc, percent */
+	int32_t charge_current_ma;             /* +12 (checked against plausible range before use) */
+	int32_t battery_voltage_mv;            /* +16 BatteryVolt, mV */
+	int32_t battery_temperature_c;         /* +20 (checked against plausible range before use) */
+	uint32_t rest[5];                      /* +24..+36 (40 bytes total) */
 };
 
 static struct loader_battery charger_shared __attribute__((aligned(0x2000))) = {

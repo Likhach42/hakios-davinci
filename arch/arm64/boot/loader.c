@@ -51,6 +51,7 @@
 #include "src/nvram.c"            /* the NVRAM image the kernel is given */
 #include "src/unit.c"             /* this unit's identity: serial numbers, ECID, addresses, from one seed */
 #include "src/window.c"           /* the kernel's memory: the firmware's map and the block chosen from it */
+#include "src/charger_mode.c"     /* offline charging animation on a cold charger-plug boot (drawn on SCREEN) */
 #include "src/pac.c"              /* pointer authentication of the kernel image: keys, and the image's pointers signed */
 #include "src/run.c"              /* the kernel loaded, given its device tree and boot arguments, and run */
 #include "src/usb_dwc3.c"         /* polled DWC3 gadget for the Qualcomm UEFI fallback */
@@ -128,6 +129,7 @@ efi_main(efi_handle image, efi_system_table *st)
 #endif
 	int have_payload = parse_payload(&pi, 0);
 	hold_parse(have_payload ? pi.cmdline : "");
+	charger_mode_maybe_run(have_payload ? pi.cmdline : NULL);
 	/* ABL/U-Boot may start the loader without an XNUP payload. That is a
 	 * recoverable packaging or transfer error, not a reason to cold-reset the
 	 * phone: bring up the same fastboot channel used by --usb payloads so the
@@ -158,7 +160,7 @@ efi_main(efi_handle image, efi_system_table *st)
 
 		if (PLAT != &platform_qemu_virt) {
 			usb_ready = usb_start();
-			if (usb_ready) {
+			if (usb_ready && !chmode_keep_logdump) {
 				flush_log();
 			}
 		}

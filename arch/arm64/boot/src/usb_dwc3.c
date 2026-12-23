@@ -977,6 +977,8 @@ static efi_status dwc3_stop(void)
 			dwc3_ep_command(ep, DWC3_DEPCMD_ENDTRANSFER | DWC3_DEPCMD_HIPRI_FORCERM |
 			    DWC3_DEPCMD_PARAM((dwc3_reg(DWC3_DEPCMD(ep)) >> 16) & 0x7f), 0, 0, 0);
 		}
+		d->ep[ep].in_progress = 0;
+		d->ep[ep].length = 0;
 	}
 	dwc3_wreg(DWC3_DEVTEN, 0);
 	dwc3_dctl_update(DWC3_DCTL_RUN_STOP, 0);
@@ -985,6 +987,9 @@ static efi_status dwc3_stop(void)
 	    dwc3_rd(DWC3_QSCRATCH + QSCRATCH_HS_PHY_CTRL) & ~(UTMI_OTG_VBUS_VALID | SW_SESSVLD_SEL));
 	dwc3_wr(DWC3_QSCRATCH + QSCRATCH_SS_PHY_CTRL,
 	    dwc3_rd(DWC3_QSCRATCH + QSCRATCH_SS_PHY_CTRL) & ~LANE0_PWR_PRESENT);
+	d->pending_out_valid = 0;
+	d->configured = 0;
+	dwc3_evq_head = dwc3_evq_tail = 0;
 	return 0;
 }
 static efi_status dwc3_abort_xfer(uint8_t endpoint)
