@@ -7,15 +7,29 @@
 	.text
 	.align 2
 
-/* The kernel enters here with sp pointing at argc, argv[], NULL, envp[], NULL. */
+/* The kernel enters here with sp pointing at argc, argv[], NULL, envp[], NULL.
+ * A dynamically linked program goes through dyld first, which calls its LC_MAIN
+ * entry as a function: x0 = argc, x1 = argv, x2 = envp, x3 = apple; sp is not
+ * the argument array then.  ld64.lld currently makes every Mach-O executable
+ * dynamic (it does not implement -static), so accept both entries. */
 	.globl _start
 _start:
+	cbnz	x1, Ldyld
 	mov	x0, sp
 	and	sp, x0, #0xfffffffffffffff0
 	mov	x29, #0
 	mov	x30, #0
 	bl	___mini_start
 	brk	#1
+Ldyld:
+	adrp	x9, _environ@PAGE
+	str	x2, [x9, _environ@PAGEOFF]
+	mov	x9, sp
+	and	sp, x9, #0xfffffffffffffff0
+	mov	x29, #0
+	mov	x30, #0
+	bl	_main
+	bl	__exit
 
 /* long mini_syscall(long number, long a, long b, long c, long d, long e, long f) */
 	.globl _mini_syscall

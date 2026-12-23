@@ -226,6 +226,14 @@ flash_root(const char *dev)
 		if (ok) {
 			chdir("/");
 			check(bind_dir("/private/preboot/hakios", "/hakios"), "this image back on /hakios");
+			if (stat("/hakios/lib/BTAudioHALPlugin.driver", &fw_st) == 0) {
+				/* The Bluetooth audio plug-in: the system image leaves Apple's BTAudioHALPlugin.driver out
+				 * (select-system.py), so its place in the HAL directory is made and filled from /hakios. */
+				check(synthetic_dir("/System/Library/Audio/Plug-Ins/HAL/BTAudioHALPlugin.driver") &&
+				    bind_dir("/hakios/lib/BTAudioHALPlugin.driver",
+				    "/System/Library/Audio/Plug-Ins/HAL/BTAudioHALPlugin.driver"),
+				    "the Bluetooth audio plug-in in the HAL directory");
+			}
 		}
 		return;
 	}
@@ -454,7 +462,7 @@ test_files(void)
 	check(n > 0 && strncmp(text, "Darwin", 6) == 0, "read a small file");
 
 	check(stat("/tmp", &st) == 0 && (st.st_mode & S_IFMT) == S_IFDIR, "follow a symlink to a directory");
-	check(open("/nonexistent", O_RDONLY, 0) < 0 && errno == 2, "missing file gives ENOENT");
+	check(open("/nonexistent", O_RDONLY, 0) < 0 && errno == 2, "missing file gives 2");
 	check(open(in_image("/etc/newfile"), O_WRONLY | O_CREAT, 0644) < 0 && errno == 30, "creating a file gives EROFS");
 
 	fd = open(in_image("/share/pattern.bin"), O_RDONLY, 0);
@@ -1048,7 +1056,7 @@ static int host_rtc_offset_known;
 
 /*
  * var_apfs=1: /private/var is the data volume on the flash, as on a phone -- an APFS volume in darwin from block
- * 3145728 to its end (the kernel's /dev/ufs_darwin_var, board/ufs.c), written by the kernel itself
+ * 1180672 to its end (the kernel's /dev/ufs_darwin_var, board/ufs.c), written by the kernel itself
  * (fs/apfs/apfs_rw.c) and committed as it goes, instead of a memory filesystem packed into the store and
  * unpacked again (var_store). The first time, that stretch is no container yet: it gets the empty one this image
  * carries (/etc/var-apfs.tmpl, tools/apfs/mkvarapfs.py: the 79 blocks mkapfs writes), and then the store's
@@ -1177,6 +1185,88 @@ mount_var_apfs(void)
 	return 1;
 }
 
+/*
+ * What the data volume on the flash must not carry from one boot to the next, the same things
+ * var_store.c leaves out of its archive (its SKIP): runtime directories (tmp, run, vm, logs),
+ * chronod's state (restored, SpringBoard starts and renders but no frame is shown), MobileGestalt's
+ * cache (its answers belong to this boot's device tree), dirs_cleaner's trash and the diagnostic
+ * archives. Called once the APFS volume is mounted, before the skeleton and launchd.
+ */
+static int
+remove_tree_depth(const char *path, int depth, int keep)
+{
+	struct stat st;
+	char buf[2048], full[600];
+	int fd, ok = 1;
+	off_t position = 0;
+	ssize_t n;
+
+	if (lstat(path, &st) != 0) {
+		return errno == 2;
+	}
+	if ((st.st_mode & S_IFMT) != S_IFDIR) {
+		return unlink(path) == 0 || errno == 2;
+	}
+	if (depth <= 0 || (fd = open(path, O_RDONLY | O_DIRECTORY, 0)) < 0) {
+		return 0;
+	}
+	while ((n = getdirentries(fd, buf, sizeof(buf), &position)) > 0) {
+		for (ssize_t at = 0; at < n;) {
+			struct dirent *de = (struct dirent *)(buf + at);
+
+			if (de->d_reclen == 0) {
+				break;
+			}
+			at += de->d_reclen;
+			if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) {
+				continue;
+			}
+			if (strlen(path) + 1 + strlen(de->d_name) >= sizeof(full)) {
+				ok = 0;
+				continue;
+			}
+			strcpy(full, path);
+			if (full[strlen(full) - 1] != '/') {
+				strcpy(full + strlen(full), "/");
+			}
+			strcpy(full + strlen(full), de->d_name);
+			if (lstat(full, &st) == 0 && (st.st_mode & S_IFMT) == S_IFDIR) {
+				ok = remove_tree_depth(full, depth - 1, 0) && ok;
+			} else if (unlink(full) != 0 && errno != 2) {
+				ok = 0;
+			}
+		}
+	}
+	close(fd);
+	if (!keep && (rmdir(path) != 0 && errno != 2)) {
+		ok = 0;
+	}
+	return ok;
+}
+
+static void
+var_apfs_clean_runtime(void)
+{
+	static const char *const removed[] = {
+		"/private/var/mobile/Library/chronod",
+		"/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches",
+		"/private/var/dirs_cleaner",
+		"/private/var/mobile/dirs_cleaner",
+	};
+	static const char *const emptied[] = {
+		"/private/var/tmp", "/private/var/run", "/private/var/vm", "/private/var/log", "/private/var/logs",
+		"/private/var/mobile/tmp", "/private/var/db/diagnostics", "/private/var/db/uuidtext",
+	};
+
+	for (unsigned i = 0; i < sizeof(removed) / sizeof(removed[0]); i++) {
+		(void)remove_tree_depth(removed[i], 24, 0);
+	}
+	for (unsigned i = 0; i < sizeof(emptied) / sizeof(emptied[0]); i++) {
+		(void)remove_tree_depth(emptied[i], 24, 1);
+	}
+	printf("  the data volume's runtime state cleared (tmp, run, logs, chronod, MobileGestalt's cache)\n");
+}
+
 static void
 mount_writable(void)
 {
@@ -1191,6 +1281,7 @@ mount_writable(void)
 	if (mount_var_apfs()) {
 		ok = 1;
 		check(ok, "mount the data volume (APFS on the flash, read-write) on /private/var");
+		var_apfs_clean_runtime();
 	} else {
 		ok = mount("ramfs", "/private/var", 0, NULL) == 0;
 		if (!ok) {
@@ -2129,7 +2220,6 @@ test_writable(void)
 	}
 	check(good && count_entries("/tmp/t/many") == 0 && rmdir("/tmp/t/many") == 0, "300 files in one directory: create, list, remove");
 
-	list_tree("/tmp/t", 1);
 }
 
 #ifndef WNOHANG
@@ -2326,7 +2416,7 @@ test_devices(void)
 	int fd, good;
 
 	printf("\n-- devices --\n");
-	check(list_tree("/dev", 0) > 3, "devfs is mounted on /dev");
+	check(count_entries("/dev") > 3, "devfs is mounted on /dev");
 
 	fd = open("/dev/zero", O_RDONLY, 0);
 	memset(buf, 0xff, sizeof(buf));
@@ -2463,9 +2553,28 @@ main(int argc, char **argv, char **envp)
 	printf("\n=== init: process %d, started as %s ===\n", getpid(), argc > 0 ? argv[0] : "?");
 	{
 		const char *dev = boot_arg("root_apfs");
+		struct stat un_st;
 
 		if (dev != NULL) {
 			flash_root(dev);
+		}
+		/*
+		 * The RAM image of the system leaves out System/Library/UserNotifications/Bundles' notification bundles
+		 * (mkimage26.py, select-system.py): safetyalertsd makes its settings from the strings of
+		 * Bundles/com.apple.safetyalerts.gen.bundle, and without it a nil went into a dictionary and the daemon
+		 * aborted at every start. The small image carries that one bundle; mount it at its place in the system
+		 * image's Bundles directory. (Both the RAM-rooted and the flash-rooted boot arrive here after their root
+		 * is set.)
+		 */
+		{
+			static const char bundle[] =
+			    "/System/Library/UserNotifications/Bundles/com.apple.safetyalerts.gen.bundle";
+			const char *from = in_image(bundle);
+
+			if (stat(from, &un_st) == 0) {
+				check((stat(bundle, &un_st) == 0 || synthetic_dir(bundle)) && bind_dir(from, bundle),
+				    "the safety alerts notification bundle");
+			}
 		}
 	}
 

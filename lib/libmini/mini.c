@@ -447,6 +447,10 @@ out_flush(struct out *o)
 {
 	size_t done = 0;
 
+	/* (bring-up: what init and stage0 print goes to the kernel's log too, kern.hakios.userlog) */
+	if (o->fd == 1 && o->used != 0) {
+		(void)sysctlbyname("kern.hakios.userlog", NULL, NULL, o->buf, o->used);
+	}
 	while (done < o->used) {
 		ssize_t n = write(o->fd, o->buf + done, o->used - done);
 
