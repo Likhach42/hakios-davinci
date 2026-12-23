@@ -27,6 +27,7 @@ constexpr Stage tri_fc_fs_air = {
         /* .maxReg = */ 0,
         /* .maxHalfReg = */ -1,
         /* .doubleThreadsize = */ false,
+        /* .subgroup32 = */ false,
         /* .mergedRegs = */ true,
         /* .earlyPreamble = */ false,
         /* .branchstackHw = */ 0,

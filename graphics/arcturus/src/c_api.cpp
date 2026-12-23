@@ -417,6 +417,51 @@ arcturus_engine_kernel* arcturus_engine_kernel_compile_bitcode_stage_in(const vo
     return arcturus_engine_kernel_compile_bitcode_constants(bitcode, size, constants, count);
 }
 
+static arcturus_engine_kernel* kernelBitcodeVariant(const void* bitcode, size_t size, const arcturus_engine_constant* constants, unsigned count,
+                                                   const arcturus_engine_stage_in* stageIn, uint32_t unnormSamplers, const unsigned* gridGroups,
+                                                   const unsigned* gridThreads, const unsigned* gridFullLocal) {
+    KernelStageInput input;
+    if (stageIn != nullptr) {
+        for (unsigned i = 0; i < stageIn->num_attributes && i < 31; i++) {
+            const auto& a = stageIn->attributes[i];
+            input.attributes.push_back(KernelStageInput::Attribute{a.location, a.format, a.offset, a.buffer_index});
+        }
+        for (unsigned i = 0; i < stageIn->num_layouts && i < 31; i++) {
+            const auto& l = stageIn->layouts[i];
+            input.layouts.push_back(KernelStageInput::Layout{l.buffer_index, l.stride, l.step_function, l.step_rate});
+        }
+        input.indexType = stageIn->index_type;
+        input.indexBufferIndex = stageIn->index_buffer_index;
+    }
+    StageInScope scope(stageIn != nullptr ? &input : nullptr);
+    std::string why;
+    std::unique_ptr<CompiledKernel> k = compileAir(bitcode, size, &why, constantsOf(constants, count), unnormSamplers, gridGroups, gridThreads, gridFullLocal);
+    if (k == nullptr) {
+        failed(why);
+        return nullptr;
+    }
+    auto* r = new arcturus_engine_kernel;
+    r->kernel = std::move(k);
+    return r;
+}
+
+arcturus_engine_kernel* arcturus_engine_kernel_compile_bitcode_unnorm(const void* bitcode, size_t size, const arcturus_engine_constant* constants,
+                                                                      unsigned count, const arcturus_engine_stage_in* stageIn,
+                                                                      uint32_t unnormSamplers) {
+    return kernelBitcodeVariant(bitcode, size, constants, count, stageIn, unnormSamplers, nullptr, nullptr, nullptr);
+}
+
+arcturus_engine_kernel* arcturus_engine_kernel_compile_bitcode_variant(const void* bitcode, size_t size, const arcturus_engine_constant* constants,
+                                                                       unsigned count, const arcturus_engine_stage_in* stageIn,
+                                                                       uint32_t unnormSamplers, const unsigned gridGroups[3],
+                                                                       const unsigned gridThreads[3], const unsigned gridFullLocal[3]) {
+    return kernelBitcodeVariant(bitcode, size, constants, count, stageIn, unnormSamplers, gridGroups, gridThreads, gridFullLocal);
+}
+
+static arcturus_engine_kernel* kernelBitcodeVariant(const void* bitcode, size_t size, const arcturus_engine_constant* constants, unsigned count,
+                                                   const arcturus_engine_stage_in* stageIn, uint32_t unnormSamplers, const unsigned* gridGroups,
+                                                   const unsigned* gridThreads, const unsigned* gridFullLocal);
+
 arcturus_engine_kernel* arcturus_engine_kernel_compile_bitcode_constants(const void* bitcode, size_t size, const arcturus_engine_constant* constants, unsigned count) {
     std::string why;
     std::unique_ptr<CompiledKernel> k = compileAir(bitcode, size, &why, constantsOf(constants, count));
@@ -492,7 +537,7 @@ void arcturus_engine_kernel_threadgroup_size(arcturus_engine_kernel* k, unsigned
 }
 
 unsigned arcturus_engine_kernel_max_threads(arcturus_engine_kernel*) { return compute::kMaxLocalThreads; }
-unsigned arcturus_engine_kernel_execution_width(arcturus_engine_kernel* k) { return k->kernel->kernel.doubleThreadsize ? 128 : 64; }
+unsigned arcturus_engine_kernel_execution_width(arcturus_engine_kernel* k) { return k->kernel->kernel.subgroup32 ? 32 : (k->kernel->kernel.doubleThreadsize ? 128 : 64); }
 unsigned arcturus_engine_kernel_threadgroup_memory(arcturus_engine_kernel* k) { return k->kernel->threadgroupBytes; }
 
 static arcturus_engine_buffer* bufferNewImpl(arcturus_engine_device* d, uint64_t length, bool zero) {
@@ -1307,6 +1352,22 @@ int arcturus_engine_cb_dispatch2(arcturus_engine_cb* cb, arcturus_engine_kernel*
                         [&](const Bindings& b) { return cb->cb->dispatch(k->kernel->kernel, g, t, b); });
 }
 
+int arcturus_engine_cb_dispatch_grid(arcturus_engine_cb* cb, arcturus_engine_kernel* k, const unsigned groups[3], const unsigned threads[3],
+                                    const unsigned basePixel[3], const unsigned wholeGroups[3],
+                                    arcturus_engine_buffer* const* buffers, const uint64_t* offsets, unsigned count,
+                                    arcturus_engine_texture* const* textures, unsigned textureCount,
+                                    arcturus_engine_sampler* const* samplers, unsigned samplerCount) {
+    syncAll(cb);
+    const uint32_t g[3] = {groups[0], groups[1], groups[2]}, t[3] = {threads[0], threads[1], threads[2]};
+    compute::Options o;
+    for (int i = 0; i < 3; i++) {
+        o.baseGroup[i] = basePixel != nullptr ? basePixel[i] : 0;
+        o.numWorkGroups[i] = wholeGroups != nullptr ? wholeGroups[i] : 0;
+    }
+    return dispatchWith(cb, k, buffers, offsets, count, textures, textureCount, samplers, samplerCount,
+                        [&](const Bindings& b) { return cb->cb->dispatch(k->kernel->kernel, g, t, b, nullptr, o); });
+}
+
 int arcturus_engine_cb_dispatch_indirect(arcturus_engine_cb* cb, arcturus_engine_kernel* k, arcturus_engine_buffer* args, uint64_t argsOffset, const unsigned threads[3],
                                       arcturus_engine_buffer* const* buffers, const uint64_t* offsets, unsigned count,
                                       arcturus_engine_texture* const* textures, unsigned textureCount,
@@ -1795,6 +1856,7 @@ int drawCommon(arcturus_engine_cb* cb, arcturus_engine_program* p, const struct 
         if (pass->depth_state_set) d.depth = DepthState{pass->depth_compare, pass->depth_write != 0};
         d.cullMode = pass->cull_mode;
         d.winding = pass->winding;
+        d.depthClamp = pass->depth_clamp != 0;
         if (pass->stencil_state_set) {
             auto face = [](const arcturus_engine_render_pass::arcturus_engine_stencil_face& f) {
                 return StencilFace{f.compare, f.stencil_fail, f.depth_fail, f.pass, f.read_mask, f.write_mask};

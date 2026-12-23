@@ -178,6 +178,32 @@ bool link(const Stage& vs, const Stage& fs, Linkage* out, std::string* why) {
         }
         for (uint32_t i = 0; i < 4; i++) l.varmask[i] = varyingsOnly[i];
     }
+    // --- clip/cull distances after the point size (tu_pipeline.cc:949-961): the VS's VARYING_SLOT_CLIP_DIST0/1
+    // outputs live at their own VPC locations; compmask is the clip/cull mask (4 per group), and the hardware reads
+    // them through VPC_VS_CLIP_CNTL and GRAS_VS_CL_CNTL.  The VPC varmask remains the FS's varyings only.
+    l.clipMask = vs.clipMask;
+    l.cullMask = vs.cullMask;
+    {
+        uint32_t cc = vs.clipMask | vs.cullMask;
+        int k0 = findOutput(vs, 17), k1 = findOutput(vs, 18);
+        bool need0 = (cc & 0xf) != 0 && k0 >= 0;
+        bool need1 = (cc >> 4) != 0 && k1 >= 0;
+        if (l.maxLoc + (need0 ? 1 : 0) + (need1 ? 1 : 0) > kMaxLocations) {
+            return refuse(why, "clip/cull distances of the vertex stage run past the VPC's " + std::to_string(kMaxLocations) + " locations");
+        }
+        if (need0) {
+            l.clip0Loc = l.maxLoc;
+            if (!linkAdd(l, 17, vs.outputs[k0].regid, uint8_t(cc & 0xf), uint8_t(l.maxLoc)))
+                return refuse(why, "the link has no room left for the clip distances");
+            l.varmask[0] = varyingsOnly[0]; l.varmask[1] = varyingsOnly[1]; l.varmask[2] = varyingsOnly[2]; l.varmask[3] = varyingsOnly[3];
+        }
+        if (need1) {
+            l.clip1Loc = l.maxLoc;
+            if (!linkAdd(l, 18, vs.outputs[k1].regid, uint8_t(cc >> 4), uint8_t(l.maxLoc)))
+                return refuse(why, "the link has no room left for the clip distances");
+            l.varmask[0] = varyingsOnly[0]; l.varmask[1] = varyingsOnly[1]; l.varmask[2] = varyingsOnly[2]; l.varmask[3] = varyingsOnly[3];
+        }
+    }
     // --- the colour outputs: 0xf per target written (SP_FS_RENDER_COMPONENTS / RB_RENDER_COMPONENTS, tu_shader.cc:1877-1891)
     for (uint32_t i = 0; i < fs.numColorOutputs && i < kMaxColorOutputs; i++) {
         if (fs.colorRegid[i] != a6xx::kRegidNone) l.mrtComponents |= 0xfu << (i * 4);

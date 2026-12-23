@@ -74,6 +74,7 @@ enum class PixelFormat : uint32_t {
     kBGRA8UnormSrgb = 81,
     kRG32Float = 105,
     kRGBA16Float = 115,
+    kRGB9E5Float = 93,     // three unsigned floats packed in 32 bits (shared 5-bit exponent), red in the low bits
     kRG11B10Float = 92,
     kRGB10A2Unorm = 90,    // red in the low 10 bits, alpha in the top 2 (Gallium's R10G10B10A2_UNORM)
     kBGR10A2Unorm = 94,    // blue in the low 10 bits (B10G10R10A2_UNORM): the same layout, the swap WXYZ    // three unsigned floats packed in 32 bits, red in the low 11 (Gallium's R11G11B10_FLOAT): an HDR target

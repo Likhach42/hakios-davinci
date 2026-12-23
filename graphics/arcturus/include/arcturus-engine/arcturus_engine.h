@@ -90,7 +90,7 @@ bool arcturus_engine_chip_known(uint32_t chip);
 /* (for the tests: a device on the fake GPU, which runs the packets in this process) */
 arcturus_engine_device *arcturus_engine_open_fake(void);
 void arcturus_engine_close(arcturus_engine_device *device);
-/* the chip id (0x06030500 on the phone: the kernel's GPU_ID is 0, the chip id is what names the GPU) */
+/* the chip id (0x06010800 on the phone: the kernel's GPU_ID is 0, the chip id is what names the GPU) */
 uint64_t arcturus_engine_gpu_id(arcturus_engine_device *device);
 /* whether kernels can be compiled in this build (MESA=1); without it arcturus_engine_kernel_compile* refuse by name */
 int arcturus_engine_has_compiler(void);
@@ -137,6 +137,14 @@ typedef struct arcturus_engine_stage_in {
 /* as arcturus_engine_kernel_compile_bitcode_constants, a kernel with [[stage_in]] fetching as STAGE_IN says (may be NULL) */
 arcturus_engine_kernel *arcturus_engine_kernel_compile_bitcode_stage_in(const void *bitcode, size_t size,
     const arcturus_engine_constant *constants, unsigned count, const arcturus_engine_stage_in *stage_in);
+/* the same, with the sampler slots in UNNORM_SAMPLERS (bit i: [[sampler(i)]]) sampling in Metal's pixel coordinates */
+arcturus_engine_kernel *arcturus_engine_kernel_compile_bitcode_unnorm(const void *bitcode, size_t size,
+    const arcturus_engine_constant *constants, unsigned count, const arcturus_engine_stage_in *stage_in, uint32_t unnorm_samplers);
+/* the same, also for a dispatchThreads nonuniform grid: GRID_GROUPS, GRID_THREADS and GRID_FULL_LOCAL (each three
+ * u32s, may be NULL) are the whole grid's threadgroup counts, thread counts and requested threadsPerThreadgroup */
+arcturus_engine_kernel *arcturus_engine_kernel_compile_bitcode_variant(const void *bitcode, size_t size,
+    const arcturus_engine_constant *constants, unsigned count, const arcturus_engine_stage_in *stage_in,
+    uint32_t unnorm_samplers, const unsigned grid_groups[3], const unsigned grid_threads[3], const unsigned grid_full_local[3]);
 void arcturus_engine_kernel_free(arcturus_engine_kernel *kernel);
 const char *arcturus_engine_kernel_name(arcturus_engine_kernel *kernel);
 /* the argument buffer at [[buffer(SET)]] of the function in BITCODE, as MTLFunction's -newArgumentEncoderWithBufferIndex:
@@ -474,6 +482,7 @@ struct arcturus_engine_render_pass {
 	/* -setCullMode: and -setFrontFacingWinding:, each draw reads them: CULL_MODE an MTLCullMode (None 0, Front 1, Back 2),
 	 * WINDING the front face's MTLWinding (Clockwise 0, Metal's default; CounterClockwise 1). Zero is Metal's default for both */
 	unsigned cull_mode, winding;
+	unsigned depth_clamp;                     /* MTLDepthClipMode: Clip 0 (clipped), Clamp 1 (z clamped to the viewport's depth range) */
 	unsigned color0_slice;                    /* color0's layer, face or plane drawn into (MTLRenderPassAttachmentDescriptor.slice) */
 	unsigned depth_level;                     /* the depth attachment's mip level drawn into */
 	unsigned depth_slice;                     /* a depth 2D array's layer drawn into (MTLRenderPassDepthAttachmentDescriptor.slice) */
@@ -629,6 +638,14 @@ int arcturus_engine_cb_dispatch(arcturus_engine_cb *cb, arcturus_engine_kernel *
  * a declared texture or sampler missing, a texture whose dimension or element class is not the kernel's, one made without
  * write usage where the kernel writes. arcturus_engine_cb_dispatch is this with no textures and no samplers. */
 int arcturus_engine_cb_dispatch2(arcturus_engine_cb *cb, arcturus_engine_kernel *kernel, const unsigned groups[3], const unsigned threads[3],
+    arcturus_engine_buffer *const *buffers, const uint64_t *offsets, unsigned count,
+    arcturus_engine_texture *const *textures, unsigned texture_count,
+    arcturus_engine_sampler *const *samplers, unsigned sampler_count);
+/* as dispatch2 for a piece of a nonuniform dispatchThreads grid: BASE_GROUP (pixel origin, three u32s) is added to
+ * thread_position_in_grid, WHOLE_GROUPS (three u32s, NULL or zeros: the dispatched groups) is what the driver params
+ * report as the grid's threadgroup counts */
+int arcturus_engine_cb_dispatch_grid(arcturus_engine_cb *cb, arcturus_engine_kernel *kernel, const unsigned groups[3], const unsigned threads[3],
+    const unsigned base_pixel[3], const unsigned whole_groups[3],
     arcturus_engine_buffer *const *buffers, const uint64_t *offsets, unsigned count,
     arcturus_engine_texture *const *textures, unsigned texture_count,
     arcturus_engine_sampler *const *samplers, unsigned sampler_count);

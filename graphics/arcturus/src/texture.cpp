@@ -86,6 +86,7 @@ constexpr FormatInfo kFormats[] = {
     {PixelFormat::kBGR10_XR, FMT6_8_8_8_8_UNORM, 4, WXYZ, false, false, kElemFloat, "BGR10_XR"},
     {PixelFormat::kBGR10_XR_sRGB, FMT6_8_8_8_8_UNORM, 4, WXYZ, false, true, kElemFloat, "BGR10_XR_sRGB"},
     {PixelFormat::kRG11B10Float, FMT6_11_11_10_FLOAT, 4, WZYX, false, false, kElemFloat, "RG11B10Float"},
+    {PixelFormat::kRGB9E5Float, FMT6_9_9_9_E5_FLOAT, 4, WZYX, false, false, kElemFloat, "RGB9E5Float"},
     {PixelFormat::kRGB10A2Unorm, FMT6_10_10_10_2_UNORM, 4, WZYX, true, false, kElemFloat, "RGB10A2Unorm", false, false, false, 1, 1, FMT6_10_10_10_2_UNORM_DEST},
     {PixelFormat::kBGR10A2Unorm, FMT6_10_10_10_2_UNORM, 4, WXYZ, true, false, kElemFloat, "BGR10A2Unorm", false, false, false, 1, 1, FMT6_10_10_10_2_UNORM_DEST},
     {PixelFormat::kRGBA32Uint, FMT6_32_32_32_32_UINT, 16, WZYX, true, false, kElemUint, "RGBA32Uint"},
@@ -402,19 +403,15 @@ bool Texture::plan(const TextureDesc& desc, const FormatInfo** infoOut, uint64_t
     }
     // (a slice texture is sampled or stored by a kernel, and may be drawn into a slice at a time: the slices are 2D layouts
     // like any target, and a kernel's store reaches slice z through the storage view's ARRAY_PITCH -- a 1D array's
-    // through its rows, storageDescriptor says why. A cube is not stored: a kernel addressing one is refused at its
-    // dispatch, so its usage stays what is served)
-    const uint32_t sliceUsage = desc.type == TextureType::kCube || desc.type == TextureType::kCubeArray
-                                    ? kTextureUsageRead | kTextureUsageRenderTarget
-                                                               : kTextureUsageRead | kTextureUsageWrite | kTextureUsageRenderTarget;
+    // through its rows, storageDescriptor says why. A cube is stored as the 2D array of its six faces too.)
+    const uint32_t sliceUsage = kTextureUsageRead | kTextureUsageWrite | kTextureUsageRenderTarget;
     // (a depth 2D array -- a shadow map's cascades -- is each layer a tiled depth plane, drawn into and sampled: one level,
     // no stencil plane; what the depth check above already asked of its usage)
     const bool depthArray = info->depth && !info->stencil && desc.type == TextureType::k2DArray && desc.mipLevels == 1 && desc.samples == 1;
     if (slices && !depthArray && (info->depth || info->twoPlane || info->blockW > 1 || (desc.usage & (kTextureUsageRead | kTextureUsageWrite)) == 0 ||
                    (desc.usage & ~sliceUsage) != 0)) {
         refuse(why, std::string("a ") + (desc.type == TextureType::k3D ? "3D " : desc.type == TextureType::kCube ? "cube " : "2D array ") + info->name + " texture with usage " + n(desc.usage) +
-                        ": one of an uncompressed colour format, sampled (1)" + (desc.type == TextureType::kCube ? "" : " or stored by a kernel (2)") +
-                        ", and drawn into a slice at a time too (4), is served");
+                        ": one of an uncompressed colour format, sampled (1) or stored by a kernel (2), and drawn into a slice at a time too (4), is served");
         return false;
     }
     const uint32_t memoryWidth = desc.width * desc.samples;   // the width of its memory: a multisample texture's samples side by side
@@ -1343,6 +1340,23 @@ std::shared_ptr<Texture> Texture::view(const std::shared_ptr<Texture>& parent, P
         t->layerPitch_ = p.layerPitch_ != 0 ? p.layerPitch_ : (layered ? p.sliceBytes() : 0);
         return t;
     }
+    // a run of mip levels of a 2D texture (or one layer of a layered one) as a 2D texture of its own: the sub-chain
+    // starts at level BASE_LEVEL's rows (its pitch and offset), and the hardware's MIPLVLS walks the chain from there.
+    // The view's level 0 is the parent's BASE_LEVEL and its width and height are that level's.
+    if (type == TextureType::k2D && slices == 1 && !p.info().depth && levels > 1 &&
+        (p.type() == TextureType::k2D || layered)) {
+        const TextureLevel L = p.level(baseLevel);
+        d.width = L.width;
+        d.height = L.height;
+        d.mipLevels = levels;
+        d.depth = 1;
+        uint32_t pitchAlign = 0;
+        while (pitchAlign < log2u(info->bytesPerPixel) && L.pitch % (64u << (pitchAlign + 1)) == 0) pitchAlign++;
+        std::shared_ptr<Texture> t = adopt(new Texture(p.buffer_, d, info, L.pitch,
+                                                        p.offset_ + uint64_t(baseSlice) * p.sliceBytes() + L.offset, pitchAlign));
+        t->layerPitch_ = p.sliceBytes();
+        return t;
+    }
     // one level as a 2D texture: level L's rows, at its pitch, are a one-level 2D layout of their own (the TP reads a
     // single level by PITCH alone); of a layered parent that has the one level, slice BASE_SLICE's rows
     // -- and one layer of a 1D array (or a level of a 1D texture) as a 1D texture, the same rows one high
@@ -1415,7 +1429,7 @@ std::shared_ptr<Texture> Texture::view(const std::shared_ptr<Texture>& parent, P
         t->layerPitch_ = p.sliceBytes();
         return t;
     }
-    refuse(why, asked + ": served are every level from 0 in the texture's own type, one level (or one slice of a one-level array or cube) as 2D, "
+    refuse(why, asked + ": served are a run of levels of a 2D texture as a 2D sub-chain, every level from 0 in the texture's own type, one level (or one slice of a one-level array or cube) as 2D, "
                         "one layer of a 1D array as 1D, one level of a 2D texture as a one-slice 2D array, and a run of a one-level array's "
                         "or cube's slices as an array of their kind, six as a cube or sixes as a cube array");
     return nullptr;
@@ -1459,11 +1473,15 @@ bool makeSampler(const SamplerDesc& d, Sampler* out, std::string* why) {
     if (d.minFilter > 2 || d.magFilter > 2) {
         return refuse(why, "sampler filters min " + n(d.minFilter) + " mag " + n(d.magFilter) + ": Nearest (0), Linear (1) or bicubic (2)");
     }
-    // bicubic is the TP's own cubic filter, which this chip has (freedreno_devices.py a6xx_gen4 has_tex_filter_cubic;
-    // turnip's VK_FILTER_CUBIC_EXT, tu6_tex_filter)
+    // bicubic is the TP's own cubic filter, which this chip (a6xx gen1) does not have (freedreno_devices.py:
+    // has_tex_filter_cubic is gen3 and later; turnip's VK_FILTER_CUBIC_EXT, tu6_tex_filter). RenderBox/IconRendering
+    // asks for it for some app icons; refusing makes iconservicesagent abort in the middle of generating them, so use
+    // the nearest filter the TP has instead: linear.
+    const uint32_t minFilter = !a6xx::kHasTexFilterCubic && d.minFilter == 2 ? 1 : d.minFilter;
+    const uint32_t magFilter = !a6xx::kHasTexFilterCubic && d.magFilter == 2 ? 1 : d.magFilter;
     auto filter = [](uint32_t m) { return m == 2 ? A6XX_TEX_CUBIC : m == 1 ? A6XX_TEX_LINEAR : A6XX_TEX_NEAREST; };
-    f.min = filter(d.minFilter);
-    f.mag = filter(d.magFilter);
+    f.min = filter(minFilter);
+    f.mag = filter(magFilter);
     // MTLSamplerMipFilter: NotMipmapped 0 ("sampled as if it only had a single mipmap level", MTLSampler.h) is Gallium's
     // PIPE_TEX_MIPFILTER_NONE, which sets MIPFILTER_LINEAR_FAR (fd6_texture.cc:279-280; turnip: "disables mipmapping");
     // Nearest 1 sets neither bit; Linear 2 sets MIPFILTER_LINEAR_NEAR (fd6_texture.cc:265-270)

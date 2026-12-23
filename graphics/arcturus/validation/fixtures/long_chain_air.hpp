@@ -4213,6 +4213,7 @@ constexpr Kernel long_chain_air = {
     /* .maxReg = */ 47,
     /* .maxHalfReg = */ -1,
     /* .doubleThreadsize = */ false,
+    /* .subgroup32 = */ false,
     /* .mergedRegs = */ true,
     /* .earlyPreamble = */ false,
     /* .branchstackHw = */ 0,

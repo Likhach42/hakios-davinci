@@ -132,6 +132,7 @@ struct air_resource {
                       * EXCEPT for an argument-buffer member, where it is the
                       * index this frontend allocated: see argbuf_set below */
    unsigned size;    /* air.buffer_size when given, else 0 */
+   unsigned align;   /* air.arg_type_align_size when given, else 0 */
    bool read, write;
 
    /* Whether the TRANSLATED SHADER stores through this binding -- a different
@@ -443,6 +444,10 @@ struct air_shader_info {
     * runtime_address_bindings[k], 0 when nothing is bound there. */
    unsigned num_runtime_addresses;
    unsigned runtime_address_bindings[8];
+
+   /* a kernel using simdgroup_matrix_8x8_*: its matrices live in one 32-lane SIMD group, which this GPU (64 lanes)
+    * gives a driver subgroup size of 32 and an execution width of 32 */
+   bool uses_simdgroup_matrix;
 };
 
 /* The word, field by field. A runtime that holds only `sampler_state` can call
@@ -584,6 +589,14 @@ struct air_to_nir_options {
 
    /* a kernel's [[stage_in]]: NULL refuses one (the pipeline did not say) */
    const struct air_stage_in *stage_in;
+
+   /* dispatchThreads's nonuniform grid (NULL in ordinary dispatches): the whole grid's threadgroup counts, thread
+    * counts, and the requested full threadsPerThreadgroup (each three u32s). A piece of the grid runs with its own
+    * local size and a pixel origin in the driver params; these make thread_position_in_grid and
+    * threadgroup_position_in_grid report positions in the whole grid */
+   const uint32_t *grid_groups;
+   const uint32_t *grid_threads;
+   const uint32_t *grid_full_local;
 
    /* Translate an air.visible library function by generating an entry point
     * that calls it: argument i read from device buffer 0 at byte 16*i, the

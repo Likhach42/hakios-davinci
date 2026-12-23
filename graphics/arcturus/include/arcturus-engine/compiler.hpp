@@ -28,6 +28,7 @@ struct Resource {
     enum Kind { kConstantBuffer, kDeviceBuffer, kThreadgroupBuffer, kTexture, kImage, kSampler } kind;
     uint32_t index;         // Metal's [[buffer(n)]], [[texture(n)]], [[sampler(n)]]
     uint32_t sizeBytes;     // air.buffer_size when the metadata gives one (a `constant T&`), else 0
+    uint32_t align = 0;     // air.arg_type_align_size: the alignment Metal requires of a buffer binding's offset
     bool read, write;       // Apple's declaration (air.read, air.write, air.read_write)
     bool irWrite;           // whether the translated code stores through it, which is a different fact
     // textures, images and samplers (the other kinds leave these at their zeros): the shape the kernel's instructions
@@ -101,6 +102,7 @@ struct CompiledStage {
     std::vector<std::pair<uint32_t, Sampler>> inlineSamplers;   // as CompiledKernel's
     uint32_t iboBase = 0;                    // compileStage's IBO_BASE, as it took effect (0 for a stage with no device buffers)
     bool writesMemory = true;                // the NIR stores to or does atomics on a device buffer (or global memory); false only when it was looked at and does not
+    bool spilled = false;                    // ir3's spill pass added private memory (pvtmemSize grew past the shader's own scratch)
     std::string name;
     std::string listing;
 };
@@ -231,6 +233,6 @@ std::unique_ptr<CompiledProgram> linkProgram(std::shared_ptr<CompiledStage> vs, 
 // One AIR module (the bitcode of one function, as metallib.hpp hands it out, or a .bc) compiled for this chip.
 // nullptr with *why: the front end's refusal, named by stage ("intrinsic: air.simd_sum not handled"), or ir3's, or
 // "not a compute kernel", or that no compiler is in this build.
-std::unique_ptr<CompiledKernel> compileAir(const void* bitcode, size_t size, std::string* why, const FunctionConstants& constants = {});
+std::unique_ptr<CompiledKernel> compileAir(const void* bitcode, size_t size, std::string* why, const FunctionConstants& constants = {}, uint32_t unnormSamplers = 0, const uint32_t* gridGroups = nullptr, const uint32_t* gridThreads = nullptr, const uint32_t* gridFullLocal = nullptr);
 
 }  // namespace arcturus::engine

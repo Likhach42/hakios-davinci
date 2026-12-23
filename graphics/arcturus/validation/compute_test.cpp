@@ -162,8 +162,8 @@ TEST(a_dispatch_gets_private_memory_and_the_threadgroup_memory_its_encoder_sets)
     auto at = [&](uint32_t reg) { size_t i = e.findReg(reg); return i == size_t(-1) ? 0xdeadbeefu : e.stream.words()[i]; };
     CHECK_EQ(at(REG_A6XX_SP_CS_PVT_MEM_PARAM), A6XX_SP_CS_PVT_MEM_PARAM_MEMSIZEPERITEM(512));
     CHECK_EQ(at(REG_A6XX_SP_CS_PVT_MEM_PARAM + 1), uint32_t(scratch->gpuAddress()));
-    CHECK_EQ(at(REG_A6XX_SP_CS_PVT_MEM_PARAM + 3), (512u * 4096u) >> 12);
-    CHECK_EQ(at(REG_A6XX_SP_CS_PVT_MEM_HW_STACK_OFFSET), (512u * 4096u) >> 11);
+    CHECK_EQ(at(REG_A6XX_SP_CS_PVT_MEM_PARAM + 3), (512u * 2048u) >> 12);
+    CHECK_EQ(at(REG_A6XX_SP_CS_PVT_MEM_HW_STACK_OFFSET), (512u * 2048u) >> 11);
     // through a command buffer the queue's own is bound, and the fake takes the dispatch
     auto cb = r.queue->commandBuffer();
     CHECK(cb->dispatch(k, kGroups16, nullptr, {Binding{out.get(), 0}}));
@@ -171,7 +171,8 @@ TEST(a_dispatch_gets_private_memory_and_the_threadgroup_memory_its_encoder_sets)
     cb->waitUntilCompleted();
     CHECK(cb->status() == CommandBuffer::kCompleted);
     // threadgroup memory: the kernel's own (none here: the 2 KiB floor, field 1), then 8 KiB set by the encoder (field
-    // 7, (8192 - 1) / 1024) in both copies, then more than 32 KiB refused
+    // 7, (8192 - 1) / 1024) in the SP's register (the A618 has no LPAC, so no HLSQ_CS_CTRL_REG1 copy), then more than
+    // 32 KiB refused
     const auto sharedField = [](uint32_t v) { return (v & A6XX_SP_CS_CTRL_REG1_SHARED_SIZE__MASK) >> A6XX_SP_CS_CTRL_REG1_SHARED_SIZE__SHIFT; };
     Encoded own(r, kernels::fill_id, kGroups16, nullptr, b);
     CHECK_EQ(sharedField(own.stream.words()[own.findReg(REG_A6XX_SP_CS_CTRL_REG1)]), 1u);
@@ -180,7 +181,8 @@ TEST(a_dispatch_gets_private_memory_and_the_threadgroup_memory_its_encoder_sets)
     Encoded big(r, kernels::fill_id, kGroups16, nullptr, tg);
     CHECK(big.ok);
     CHECK_EQ(sharedField(big.stream.words()[big.findReg(REG_A6XX_SP_CS_CTRL_REG1)]), 7u);
-    CHECK_EQ(sharedField(big.stream.words()[big.findReg(REG_A6XX_HLSQ_CS_CTRL_REG1)]), 7u);
+    CHECK_EQ(big.findReg(REG_A6XX_HLSQ_CS_CTRL_REG1), size_t(-1));
+    CHECK_EQ(big.findReg(REG_A6XX_SP_CS_CNTL_0), size_t(-1));
     tg.sharedBytes = 32 * 1024 + 1;
     Encoded over(r, kernels::fill_id, kGroups16, nullptr, tg);
     CHECK(!over.ok);
@@ -423,7 +425,7 @@ TEST(the_fake_refuses_a_program_preload_of_128_units) {
     s.packet(CP_LOAD_STATE6_FRAG, words, 3);
     CHECK_EQ(raw.submit(s.words()), ETIMEDOUT);
     CHECK_EQ(r.fake->stats().faults, 1u);
-    CHECK(r.fake->stats().lastFault.find("128 hangs this GPU") != std::string::npos);
+    CHECK(r.fake->stats().lastFault.find("more than this GPU's instruction cache of 64") != std::string::npos);
 }
 
 TEST(the_fake_refuses_exec_cs_without_a_program) {
@@ -529,18 +531,27 @@ TEST(an_event_with_the_timestamp_bit_writes_a_timestamp_not_the_value) {
     CHECK_EQ(r2.fake->stats().faults, 0u);
 }
 
-TEST(the_fake_refuses_id_registers_whose_two_copies_differ) {
+TEST(the_fake_refuses_a_threadsize_that_disagrees_and_the_a618_has_no_lpac_copies) {
     Rig r;
     auto out = buffer(r, 4096, 0);
     Encoded e(r, kernels::fill_id, kGroups16, nullptr, {Binding{out.get(), 0}});
     CHECK(e.ok);
     std::vector<uint32_t> words = e.stream.words();
-    // find the SP_CS_CNTL_0 write and change its local id register
+    // the A618 (no LPAC) has only the HLSQ copy of the id registers: no SP_CS_CNTL_0/1 writes
+    bool spCopies = false;
+    for (size_t i = 0; i < words.size();) {
+        pm4::Header h = pm4::decode(words[i]);
+        if (h.kind == pm4::Header::kRegisters && (h.reg == a6xx::REG_A6XX_SP_CS_CNTL_0 || h.reg == a6xx::REG_A6XX_HLSQ_CS_CTRL_REG1))
+            spCopies = true;
+        i += 1 + h.count;
+    }
+    CHECK(!spCopies);
+    // find the HLSQ_CS_CNTL_1 write and change its thread size
     bool changed = false;
     for (size_t i = 0; i < words.size();) {
         pm4::Header h = pm4::decode(words[i]);
-        if (h.kind == pm4::Header::kRegisters && h.reg == a6xx::REG_A6XX_SP_CS_CNTL_0) {
-            words[i + 1] ^= a6xx::A6XX_SP_CS_CNTL_0_LOCALIDREGID(0x4);
+        if (h.kind == pm4::Header::kRegisters && h.reg == a6xx::REG_A6XX_HLSQ_CS_CNTL_0) {
+            words[i + 2] ^= a6xx::A6XX_HLSQ_CS_CNTL_1_THREADSIZE(a6xx::THREAD128);
             changed = true;
         }
         i += 1 + h.count;
@@ -548,7 +559,7 @@ TEST(the_fake_refuses_id_registers_whose_two_copies_differ) {
     CHECK(changed);
     Raw raw(r);
     CHECK_EQ(raw.submit(words), ETIMEDOUT);
-    CHECK(r.fake->stats().lastFault.find("copies of the id registers") != std::string::npos);
+    CHECK(r.fake->stats().lastFault.find("disagree about the thread size") != std::string::npos);
 }
 
 // --- textures and samplers in a dispatch -------------------------------------------------------------------------------------
@@ -1301,7 +1312,7 @@ TEST(a_kernel_longer_than_the_instruction_cache_gets_the_instrlen_workaround) {
         labels(e, &before, &after);
         CHECK_EQ(before, size_t(1));
         CHECK_EQ(after, size_t(1));
-        // and it still runs on the fake, its preload capped at 127
+        // and it still runs on the fake, its preload capped at 64
         auto cb = r.queue->commandBuffer();
         CHECK(cb->dispatch(kernels::long_chain_air, kGroups16, local, {Binding{out.get(), 0}, Binding{c.get(), 0}}));
         cb->commit();
@@ -1309,16 +1320,18 @@ TEST(a_kernel_longer_than_the_instruction_cache_gets_the_instrlen_workaround) {
         CHECK(cb->status() == CommandBuffer::kCompleted);
     }
     {
-        Encoded e(r, kernels::chain160_air, kGroups16, local, b);
+        // a kernel that fits the 64-unit cache gets none of the workaround
+        Encoded e(r, kernels::fill_id_air, kGroups16, local, b);
         CHECK(e.ok);
+        CHECK(kernels::fill_id_air.instrlen <= a6xx::kInstrCacheSize);
         CHECK(e.findReg(a6xx::REG_A6XX_SP_FS_INSTRLEN) == size_t(-1));
         size_t before = 0, after = 0;
         labels(e, &before, &after);
         CHECK_EQ(before + after, size_t(0));
         // the same kernel with its preload cut below its length is fetched past the preload, and gets it
         compute::Options cut;
-        cut.preloadCap = 64;
-        Encoded f(r, kernels::chain160_air, kGroups16, local, b, cut);
+        cut.preloadCap = 1;
+        Encoded f(r, kernels::fill_id_air, kGroups16, local, b, cut);
         CHECK(f.ok);
         CHECK(f.findReg(a6xx::REG_A6XX_SP_FS_INSTRLEN) != size_t(-1));
     }

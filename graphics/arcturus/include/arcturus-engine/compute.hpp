@@ -5,7 +5,7 @@
 //
 // What one dispatch is made of:
 //   - the program: the kernel's words in a buffer of their own, named by SP_CS_OBJ_START and preloaded with
-//     CP_LOAD_STATE6_FRAG (ST6_SHADER), at most 127 units of it: 128 hangs this generation (instr_cache_size);
+//     CP_LOAD_STATE6_FRAG (ST6_SHADER), at most 64 units of it on this chip (instr_cache_size; the rest is fetched);
 //   - the constants: the kernel's immediates (direct), the driver params (direct), the pushed UBO ranges (indirect,
 //     straight out of the bound buffer), each a CP_LOAD_STATE6_FRAG (ST6_CONSTANTS) into the constant file, every one
 //     within the kernel's constlen or the dispatch is refused;
@@ -73,7 +73,7 @@ struct Bindings {
 namespace compute {
 
 constexpr uint32_t kMaxLocalThreads = 1024;     // the hardware's threadgroup limit, and the NDRANGE fields' (10 bits)
-constexpr uint32_t kMaxSharedBytes = 32 * 1024; // threadgroup memory a group can have (freedreno_devices.py: the A635's cs_shared_mem_size)
+constexpr uint32_t kMaxSharedBytes = 32 * 1024; // threadgroup memory a group can have (freedreno_devices.py: the A618's cs_shared_mem_size)
 // What a dispatch owns in GPU memory besides the program, one 16 KiB page on the phone whatever the size (gpu.cpp rounds
 // to it): the IBO descriptors (64 bytes each; NIBO is 7 bits and SSBO slots go up to Metal's 31 buffers plus 16 images),
 // the texture table (TEX_CONST, 64 bytes each, 64-aligned: SP_CS_TEX_CONST's alignment), the sampler table (TEX_SAMP,
@@ -110,7 +110,7 @@ static_assert(kTableIbosAt + kMaxIbos * 64 <= kTableTexConstAt && kTableTexConst
 struct Options {
     bool prelude = true;        // SP_MODE_CONTROL, SP_PERFCTR_ENABLE, SP_FLOAT_CNTL, as computerator opens with
     bool invalidateCmd = true;  // HLSQ_INVALIDATE_CMD before the program
-    bool hlsqCopies = true;     // the gen4 (has_lpac) copies: HLSQ_CS_CTRL_REG1, SP_CS_CNTL_0/1
+    bool hlsqCopies = false;    // the gen4 (has_lpac) copies: HLSQ_CS_CTRL_REG1, SP_CS_CNTL_0/1; off on the A618 (gen1)
     bool pvtmemZero = true;     // the private-memory registers written as zero (Gallium does; computerator leaves them)
     bool invalidate = true;     // CP_EVENT_WRITE CACHE_INVALIDATE before the dispatch (Gallium's barrier)
     bool marker = true;         // CP_SET_MARKER RM6_COMPUTE
@@ -133,6 +133,11 @@ struct Options {
     // A cap below a6xx::kInstrCacheSize (Mesa's instr_cache_size for this chip) on the program units CP_LOAD_STATE6
     // preloads; 0 is none. For a probe that has the GPU fetch the rest past the preload of a program that would fit.
     uint32_t preloadCap = 0;
+    // a piece of a nonuniform dispatchThreads grid: the pixel origin added to thread_position_in_grid (stored in the
+    // driver params' base_group, which ordinary dispatches leave zero), and the whole grid's threadgroup counts when
+    // nonzero (num_work_groups; otherwise GROUPS)
+    uint32_t baseGroup[3] = {0, 0, 0};
+    uint32_t numWorkGroups[3] = {0, 0, 0};
 };
 
 // The whole dispatch into STREAM: KERNEL over GROUPS work groups of LOCAL threads each, BUFFERS bound by index,

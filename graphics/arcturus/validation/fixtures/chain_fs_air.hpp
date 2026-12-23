@@ -4042,6 +4042,7 @@ constexpr Stage chain_fs_air = {
         /* .maxReg = */ 7,
         /* .maxHalfReg = */ -1,
         /* .doubleThreadsize = */ false,
+        /* .subgroup32 = */ false,
         /* .mergedRegs = */ true,
         /* .earlyPreamble = */ false,
         /* .branchstackHw = */ 0,

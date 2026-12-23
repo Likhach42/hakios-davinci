@@ -62,6 +62,7 @@ constexpr Kernel tex_sample_wide_air = {
     /* .maxReg = */ 3,
     /* .maxHalfReg = */ -1,
     /* .doubleThreadsize = */ false,
+    /* .subgroup32 = */ false,
     /* .mergedRegs = */ true,
     /* .earlyPreamble = */ false,
     /* .branchstackHw = */ 1,

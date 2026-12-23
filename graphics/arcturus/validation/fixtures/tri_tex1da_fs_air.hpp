@@ -35,6 +35,7 @@ constexpr Stage tri_tex1da_fs_air = {
         /* .maxReg = */ 3,
         /* .maxHalfReg = */ -1,
         /* .doubleThreadsize = */ false,
+        /* .subgroup32 = */ false,
         /* .mergedRegs = */ true,
         /* .earlyPreamble = */ false,
         /* .branchstackHw = */ 1,

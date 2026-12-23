@@ -417,6 +417,7 @@ private:
         uint32_t ordinal = 0, draws = 0;
         size_t tuneIdx = ~size_t(0); // index in profiled_ so closePass updates tuneKey to the actual closed tier
         bool promoted = false;      // GMEM by what its like cost (CommandQueue::likeVerdict), its draws under the bar or not
+        bool fallback = false;      // a draw used the unspecialised uber shader (being compiled): its pass time is not the pass's
         uint32_t fetches = 0;       // its draws that read their attachments (a framebuffer fetch): gmemWeight
         uint32_t barriers = 0;      // ...those that had the fetch barrier (render.cpp:1709): in tiles a run's first, in sysmem each
         uint32_t missed = 0;        // attachments a draw needed that the plan had no bin for (GmemPlan::unplanned): it ended here

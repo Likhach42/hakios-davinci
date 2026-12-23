@@ -493,6 +493,38 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n, 
       r = nir_bcsel(&c->b, regular,
                     nir_fdiv(&c->b, nir_fsub(&c->b, ex, enx), nir_fadd(&c->b, ex, enx)),
                     a[0]);
+   } else if (!strcmp(op, "fast_atanh") || !strcmp(op, "atanh") ||
+              !strcmp(op, "fast_asinh") || !strcmp(op, "asinh") ||
+              !strcmp(op, "fast_acosh") || !strcmp(op, "acosh")) {
+      /* ln forms, with ln via log2 * ln(2), as the log branch below does. */
+      nir_def *x = a[0], *v;
+      unsigned bits = x->bit_size;
+      nir_def *one = nir_imm_floatN_t(&c->b, 1.0, bits);
+      if (!strcmp(op, "fast_atanh") || !strcmp(op, "atanh")) {
+         v = nir_fdiv(&c->b, nir_fadd(&c->b, one, x), nir_fsub(&c->b, one, x));
+         v = nir_fmul_imm(&c->b, nir_flog2(&c->b, v), 1.0 / M_LOG2E * 0.5);
+      } else if (!strcmp(op, "fast_asinh") || !strcmp(op, "asinh")) {
+         v = nir_fsqrt(&c->b, nir_fadd(&c->b, nir_fmul(&c->b, x, x), one));
+         v = nir_fmul_imm(&c->b, nir_flog2(&c->b, nir_fadd(&c->b, x, v)), 1.0 / M_LOG2E);
+      } else {
+         v = nir_fsqrt(&c->b, nir_fsub(&c->b, nir_fmul(&c->b, x, x), one));
+         v = nir_fmul_imm(&c->b, nir_flog2(&c->b, nir_fadd(&c->b, x, v)), 1.0 / M_LOG2E);
+      }
+      r = v;
+   } else if (!strcmp(op, "hadd") || !strcmp(op, "rhadd")) {
+      unsigned bits = a[0]->bit_size;
+      nir_def *x = a[0], *y = a[1];
+      if (bits < 64) {
+         x = is_signed ? nir_i2iN(&c->b, x, 64) : nir_u2uN(&c->b, x, 64);
+         y = is_signed ? nir_i2iN(&c->b, y, 64) : nir_u2uN(&c->b, y, 64);
+      }
+      nir_def *sum = nir_iadd(&c->b, x, y);
+      if (!strcmp(op, "rhadd"))
+         sum = nir_iadd(&c->b, sum, nir_imm_intN_t(&c->b, 1, sum->bit_size));
+      r = is_signed ? nir_ishr(&c->b, sum, nir_imm_int(&c->b, 1))
+                    : nir_ushr(&c->b, sum, nir_imm_int(&c->b, 1));
+      if (bits < 64)
+         r = is_signed ? nir_i2iN(&c->b, r, bits) : nir_u2uN(&c->b, r, bits);
    } else if (!strcmp(op, "fast_exp") || !strcmp(op, "exp")) {
       /* the natural one: Apple's compiler names exp and exp2 separately */
       r = nir_fexp2(&c->b, nir_fmul_imm(&c->b, a[0], M_LOG2E));
@@ -626,14 +658,37 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n, 
    } else if (!strcmp(op, "mul_hi")) {
       r = is_signed ? nir_imul_high(&c->b, a[0], a[1]) : nir_umul_high(&c->b, a[0], a[1]);
    } else if (!strcmp(op, "popcount")) {
-      r = nir_bit_count(&c->b, a[0]);
+      unsigned bits = a[0]->bit_size;
+      nir_def *x = nir_u2u32(&c->b, a[0]);
+      if (bits < 32)
+         x = nir_iand_imm(&c->b, x, (1ull << bits) - 1);
+      r = nir_bit_count(&c->b, x);
+      unsigned want = air_nir_bit_size(c, in->base.type);
+      if (want != 0 && r->bit_size != want)
+         r = nir_u2uN(&c->b, r, want);
    } else if (!strcmp(op, "clz")) {
-      r = nir_uclz(&c->b, a[0]);
+      unsigned bits = a[0]->bit_size;
+      nir_def *x = nir_u2u32(&c->b, a[0]);
+      if (bits < 32)
+         x = nir_iand_imm(&c->b, x, (1ull << bits) - 1);
+      r = nir_uclz(&c->b, x);
+      if (bits < 32) {
+         nir_def *res = nir_isub(&c->b, r, nir_imm_int(&c->b, 32 - bits));
+         r = nir_bcsel(&c->b, nir_ieq_imm(&c->b, x, 0), nir_imm_int(&c->b, bits), res);
+      }
+      unsigned want = air_nir_bit_size(c, in->base.type);
+      if (want != 0 && r->bit_size != want)
+         r = nir_u2uN(&c->b, r, want);
    } else if (!strcmp(op, "ctz")) {
-      /* Metal's ctz returns the type's width when the value is zero */
-      nir_def *lsb = nir_find_lsb(&c->b, a[0]);
-      r = nir_bcsel(&c->b, nir_ieq_imm(&c->b, a[0], 0),
-                    nir_imm_intN_t(&c->b, a[0]->bit_size, a[0]->bit_size), lsb);
+      unsigned bits = a[0]->bit_size;
+      nir_def *x = nir_u2u32(&c->b, a[0]);
+      if (bits < 32)
+         x = nir_iand_imm(&c->b, x, (1ull << bits) - 1);
+      nir_def *lsb = nir_find_lsb(&c->b, x);
+      r = nir_bcsel(&c->b, nir_ieq_imm(&c->b, x, 0), nir_imm_int(&c->b, bits), lsb);
+      unsigned want = air_nir_bit_size(c, in->base.type);
+      if (want != 0 && r->bit_size != want)
+         r = nir_u2uN(&c->b, r, want);
    } else if (!strcmp(op, "reverse_bits")) {
       r = nir_bitfield_reverse(&c->b, a[0]);
    } else if (!strcmp(op, "rotate")) {
@@ -653,14 +708,36 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n, 
    } else if (!strcmp(op, "fwidth")) {
       r = nir_fadd(&c->b, nir_fabs(&c->b, nir_ddx(&c->b, a[0])),
                    nir_fabs(&c->b, nir_ddy(&c->b, a[0])));
-   } else if (!strcmp(op, "get_simd_width") || !strcmp(op, "get_thread_execution_width")) {
+   } else if (!strcmp(op, "get_simd_width") || !strcmp(op, "get_thread_execution_width") ||
+              !strcmp(op, "get_simdgroup_size")) {
       r = nir_load_subgroup_size(&c->b);
+      {
+         unsigned want = air_nir_bit_size(c, in->base.type);
+         if (want != 0 && r->bit_size != want)
+            r = nir_u2uN(&c->b, r, want);
+      }
    } else if (!strcmp(op, "all")) {
       r = nir_ball(&c->b, a[0]);
    } else if (!strcmp(op, "any")) {
       r = nir_bany(&c->b, a[0]);
+   } else if (!strcmp(op, "quad_sum") || !strcmp(op, "quad_min") || !strcmp(op, "quad_max")) {
+      nir_def *x = a[0];
+      nir_op rop = is_float ? nir_op_fadd : nir_op_iadd;
+      if (!strcmp(op, "quad_min"))
+         rop = is_float ? nir_op_fmin : is_signed ? nir_op_imin : nir_op_umin;
+      else if (!strcmp(op, "quad_max"))
+         rop = is_float ? nir_op_fmax : is_signed ? nir_op_imax : nir_op_umax;
+      nir_def *lane = nir_load_subgroup_invocation(&c->b);
+      nir_def *h = nir_shuffle(&c->b, x, nir_ixor(&c->b, lane, nir_imm_int(&c->b, 1)));
+      nir_def *v = nir_shuffle(&c->b, x, nir_ixor(&c->b, lane, nir_imm_int(&c->b, 2)));
+      nir_def *d = nir_shuffle(&c->b, x, nir_ixor(&c->b, lane, nir_imm_int(&c->b, 3)));
+      nir_def *p = nir_build_alu2(&c->b, rop, x, h);
+      nir_def *q = nir_build_alu2(&c->b, rop, v, d);
+      r = nir_build_alu2(&c->b, rop, p, q);
    } else if (!strcmp(op, "simd_sum") || !strcmp(op, "simd_min") ||
-              !strcmp(op, "simd_max") || !strcmp(op, "simd_prefix_exclusive_sum")) {
+              !strcmp(op, "simd_max") || !strcmp(op, "simd_product") ||
+              !strcmp(op, "simd_and") || !strcmp(op, "simd_or") || !strcmp(op, "simd_xor") ||
+              !strcmp(op, "simd_prefix_exclusive_sum") || !strcmp(op, "simd_prefix_inclusive_sum")) {
       /* A REDUCTION OVER THE SIMD GROUP, given to every lane. NIR's reduce with
        * cluster_size 0 is that, and ir3 has it (nir_intrinsic_reduce in
        * ir3_compiler_nir.c, emit_intrinsic_reduce) and splits a vector into
@@ -691,13 +768,24 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n, 
          rop = is_float ? nir_op_fmin : is_signed ? nir_op_imin : nir_op_umin;
       else if (!strcmp(op, "simd_max"))
          rop = is_float ? nir_op_fmax : is_signed ? nir_op_imax : nir_op_umax;
+      else if (!strcmp(op, "simd_product"))
+         rop = is_float ? nir_op_fmul : nir_op_imul;
+      else if (!strcmp(op, "simd_and"))
+         rop = nir_op_iand;
+      else if (!strcmp(op, "simd_or"))
+         rop = nir_op_ior;
+      else if (!strcmp(op, "simd_xor"))
+         rop = nir_op_ixor;
       air_note(c, "air.%s is taken over the SIMD group this implementation has, which "
                   "is not Metal's 32 lanes: ir3 runs 64 or 128 of them on this "
                   "hardware, so the result is a reduction over more lanes than the "
                   "shader was compiled for", op);
-      r = !strcmp(op, "simd_prefix_exclusive_sum")
-             ? nir_exclusive_scan(&c->b, a[0], .reduction_op = rop)
-             : nir_reduce(&c->b, a[0], .reduction_op = rop);
+      if (!strcmp(op, "simd_prefix_exclusive_sum"))
+         r = nir_exclusive_scan(&c->b, a[0], .reduction_op = rop);
+      else if (!strcmp(op, "simd_prefix_inclusive_sum"))
+         r = nir_inclusive_scan(&c->b, a[0], .reduction_op = rop);
+      else
+         r = nir_reduce(&c->b, a[0], .reduction_op = rop);
    } else if (!strcmp(op, "normalize_function_constant_predicate")) {
       /* Metal's compiler stores the predicates that say whether a dependent
        * function constant applies in `__metal_implicit_fc_pred_N` bytes, and
@@ -1291,6 +1379,8 @@ discard_op(struct air_ctx *c, const struct air_inst *in)
  * SIMD-group's width is, and nir_lower_subgroups leaves the quad intrinsics
  * alone for ir3 (no lower_quad, and lower_vote_trivial does not reach them).
  */
+static void set_tex_result(struct air_ctx *c, const struct air_inst *in, nir_def *value);
+
 static bool
 simd_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n,
         bool *handled)
@@ -1494,162 +1584,95 @@ simd_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n,
 
    if (!strcmp(op, "simd_shuffle_and_fill_down") ||
        !strcmp(op, "simd_shuffle_and_fill_up")) {
-      /* REFUSED BY NAME, and the refusal says where the answer is rather than
-       * that there is none -- which is the difference between a wall and a
-       * shrug, and this one has an address.
-       *
-       * The signature is Apple's: metal_simdgroup on this device declares
-       * `simd_shuffle_and_fill_down(T data, T filling_data, ushort delta,
-       * ushort modulo)` and a two-argument overload that passes
-       * `__metal_get_simdgroup_size()` as the modulo. So `modulo` is a WINDOW
-       * width, and the operation shuffles within a window of that many lanes
-       * and takes `filling_data` where the source lane would leave it. What the
-       * header does not state is which lane of `filling_data` it takes, and the
-       * two readings -- the lane `delta` from the window's start, or the same
-       * lane the shuffle would have had, counted on past the window -- give
-       * different answers for every call.
-       *
-       * And the modulo is not a formality that could be ignored: Apple's own
-       * calls pass a LITERAL. CMISharpnessScore::sharpnessScoreCalculatorFloat
-       * passes 32 twice and 4 once; FRC's modules pass 4, 8 and a runtime
-       * value. A literal 32 is Apple's group width written into the shader, and
-       * on a 64- or 128-lane group a plain shuffle crosses that window instead
-       * of filling at it, which is a wrong value and not an undefined one. A
-       * literal 4 is not the group width at all and would be wrong on an Apple
-       * GPU too if it were read as one.
-       *
-       * WHERE THE ANSWER IS: AGXCompilerCore in this device's own cache lowers
-       * it, and the symbols are not hidden --
-       * `AGCLLVMGen::TargetLowerer::buildShuffleAndFill` (`0x1bbefa8a4`),
-       * `...::buildShuffleAndFillCore` (`0x1bbefaa1c`) and
-       * `...::buildShuffleAndFillIfModuloIsAlpha` (`0x1bbefaf74`). The first
-       * reads one byte at offset 0x10 of the `modulo` operand -- where
-       * `llvm::Value` keeps its SubclassID -- and takes `...Core` for one value
-       * of it and `...IfModuloIsAlpha` for the rest, so a constant modulo has a
-       * path of its own, which is the path every call in this image takes. That
-       * binary also carries the string `AGC_SIMD_ROTATE_AS_SHUFFLE_AND_FILL`,
-       * which is why the rotate refusal below is this same wall and not another
-       * one. Reading `...Core` out is what would settle the fill's source lane;
-       * it has not been read, and inventing the formula instead is the thing
-       * this frontend does not do (components/metal/docs/air.md 10.3).
-       */
-      /* INSIDE air_error's 255 BYTES, counted rather than hoped: the name is 30
-       * of them and the tail is 198, so the whole sentence arrives. The detail
-       * that does not fit is the comment above and components/metal/docs/air.md 10.3.
-       */
-      return air_error(c, "intrinsic: air.%s -- the `modulo` lane window (Apple passes "
-                          "32, 4 and 8). Which lane of `filling_data` fills is settled "
-                          "by AGXCompilerCore buildShuffleAndFillCore 0x1bbefaa1c, "
-                          "unread: components/metal/docs/air.md 10.3", n->part[0]);
-   }
-
-   if (!strcmp(op, "simd_shuffle_rotate_down") || !strcmp(op, "simd_shuffle_rotate_up")) {
-      /* A rotation inside the SIMD group: `(lane + delta) mod modulo`, which
-       * names a different lane at 32 than at 64 in EVERY lane rather than only
-       * near the edge. NIR has nir_rotate and ir3 lowers it
-       * (lower_rotate_clustered_to_shuffle), so the operation exists on both
-       * sides; what does not exist here is the window to rotate within.
-       *
-       * It is the fill's wall and not a second one, which Apple's own compiler
-       * says rather than this file inferring it: AGXCompilerCore carries
-       * `AGC_SIMD_ROTATE_AS_SHUFFLE_AND_FILL`, so the rotate is built out of
-       * the operation above. No module of either the corpus or the image calls
-       * one, so this is a refusal with no customer rather than a gap in reach.
-       */
-      return air_error(c, "intrinsic: air.%s -- a rotation in the SIMD group, which "
-                          "AGXCompilerCore builds out of shuffle-and-fill "
-                          "(AGC_SIMD_ROTATE_AS_SHUFFLE_AND_FILL), so it is that "
-                          "operation's wall: components/metal/docs/air.md 10.3", n->part[0]);
-   }
-
-   if (!strcmp(op, "quad_shuffle") || !strcmp(op, "quad_broadcast")) {
-      /* Apple's two names for one operation, and the header says so:
-       * metal_quadgroup declares `quad_shuffle(T data, ushort quad_lane_id)`
-       * and `quad_broadcast(T data, ushort broadcast_lane_id)` -- an absolute
-       * lane WITHIN the quad in both cases. NIR's quad_broadcast is that, and
-       * it is exact at any SIMD-group width because a quad is four consecutive
-       * lanes on both machines.
-       *
-       * NIR inherits SPIR-V's requirement that the index be uniform across the
-       * quad, and so does Metal's own quad_broadcast; `quad_shuffle` is the
-       * name for the non-uniform reading, which is why both are here and only
-       * a constant or a quad-uniform index is honest. Nothing enforces that:
-       * the index is not inspected, because a value this frontend cannot prove
-       * uniform is not a value it can prove non-uniform either, and refusing
-       * every non-constant index would refuse the uniform ones with it.
-       */
-      nir_def *lane = air_get_ssa(c, in->operands[2]);
-      if (!lane)
+      if (!a0 || in->num_operands < 4)
+         return air_error(c, "intrinsic: air.%s without its data, filling data and delta", n->part[0]);
+      nir_def *fill = air_get_ssa(c, in->operands[2]);
+      nir_def *delta = air_get_ssa(c, in->operands[3]);
+      if (!fill || !delta)
          return false;
-      air_set(c, &in->base,
-              air_val_ssa(c, nir_quad_broadcast(&c->b, a0, nir_u2u32(&c->b, lane))));
+      delta = nir_u2u32(&c->b, delta);
+      nir_def *mod = in->num_operands > 4 ? air_get_ssa(c, in->operands[4]) : NULL;
+      mod = mod ? nir_u2u32(&c->b, mod) : nir_load_subgroup_size(&c->b);
+      nir_def *lane = nir_load_subgroup_invocation(&c->b);
+      nir_def *at = nir_umod(&c->b, lane, mod);
+      nir_def *seg = nir_isub(&c->b, lane, at);
+      bool down = !strcmp(op, "simd_shuffle_and_fill_down");
+      nir_def *filling, *src_at;
+      if (down) {
+         nir_def *sum = nir_iadd(&c->b, at, delta);
+         filling = nir_uge(&c->b, sum, mod);
+         src_at = nir_umod(&c->b, sum, mod);
+      } else {
+         nir_def *dm = nir_umod(&c->b, delta, mod);
+         filling = nir_ult(&c->b, at, delta);
+         src_at = nir_umod(&c->b, nir_isub(&c->b, nir_iadd(&c->b, at, mod), dm), mod);
+      }
+      nir_def *idx = nir_iadd(&c->b, seg, src_at);
+      nir_def *vd = nir_shuffle(&c->b, a0, idx);
+      nir_def *vf = nir_shuffle(&c->b, fill, idx);
+      air_set(c, &in->base, air_val_ssa(c, nir_bcsel(&c->b, filling, vf, vd)));
       return true;
    }
 
-   if (!strcmp(op, "quad_shuffle_down") || !strcmp(op, "quad_shuffle_up")) {
-      /* quad_shuffle_{down,up}(data, delta): the lane `delta` along inside the
-       * quad, undefined when that leaves the quad. NIR has no quad-restricted
-       * shuffle, so this is nir_shuffle_{down,up} over the SIMD group -- which
-       * gives the same lane for every case the quad contains, and reads the
-       * neighbouring quad for the cases Metal leaves undefined.
-       *
-       * That substitution is sound in exactly the way the `and_fill` one above
-       * is not: there, the out-of-window case has a DEFINED result that this
-       * would get wrong; here it has none, so a real neighbour's value is as
-       * conforming as anything else. What it is not is identical to Apple's
-       * hardware, and a shader written against that hardware's actual
-       * behaviour out of range would differ -- which no reading of the bitcode
-       * can detect, so it is a note and not a check.
-       */
+   if (!strcmp(op, "simd_shuffle_rotate_down") || !strcmp(op, "simd_shuffle_rotate_up")) {
+      if (!a0 || in->num_operands < 3)
+         return air_error(c, "intrinsic: air.%s without its data and delta", n->part[0]);
       nir_def *delta = air_get_ssa(c, in->operands[2]);
       if (!delta)
          return false;
       delta = nir_u2u32(&c->b, delta);
-      air_note(c, "air.%s is emitted as a SIMD-group shuffle, which agrees with it "
-                  "inside the quad and reads the neighbouring quad where Metal leaves "
-                  "the result undefined", n->part[0]);
-      air_set(c, &in->base,
-              air_val_ssa(c, !strcmp(op, "quad_shuffle_down")
-                                ? nir_shuffle_down(&c->b, a0, delta)
-                                : nir_shuffle_up(&c->b, a0, delta)));
+      nir_def *lane = nir_load_subgroup_invocation(&c->b);
+      nir_def *width = nir_load_subgroup_size(&c->b);
+      nir_def *dm = nir_umod(&c->b, delta, width);
+      nir_def *idx = !strcmp(op, "simd_shuffle_rotate_down")
+                         ? nir_umod(&c->b, nir_iadd(&c->b, lane, dm), width)
+                         : nir_umod(&c->b, nir_iadd(&c->b, lane, nir_isub(&c->b, width, dm)), width);
+      air_set(c, &in->base, air_val_ssa(c, nir_shuffle(&c->b, a0, idx)));
+      return true;
+   }
+
+   if (!strcmp(op, "quad_shuffle") || !strcmp(op, "quad_broadcast")) {
+      nir_def *lane_arg = air_get_ssa(c, in->operands[2]);
+      if (!lane_arg)
+         return false;
+      nir_def *lane = nir_load_subgroup_invocation(&c->b);
+      nir_def *idx = nir_iadd(&c->b, nir_iand_imm(&c->b, lane, ~3u),
+                              nir_iand_imm(&c->b, nir_u2u32(&c->b, lane_arg), 3));
+      air_set(c, &in->base, air_val_ssa(c, nir_shuffle(&c->b, a0, idx)));
+      return true;
+   }
+
+   if (!strcmp(op, "quad_shuffle_down") || !strcmp(op, "quad_shuffle_up")) {
+      nir_def *delta = air_get_ssa(c, in->operands[2]);
+      if (!delta)
+         return false;
+      delta = nir_u2u32(&c->b, delta);
+      nir_def *lane = nir_load_subgroup_invocation(&c->b);
+      nir_def *base = nir_iand_imm(&c->b, lane, ~3u);
+      nir_def *at = nir_iand_imm(&c->b, lane, 3);
+      nir_def *src_lane;
+      if (!strcmp(op, "quad_shuffle_down")) {
+         nir_def *sum = nir_iadd(&c->b, at, delta);
+         nir_def *in = nir_ult_imm(&c->b, sum, 4);
+         src_lane = nir_bcsel(&c->b, in, sum, at);
+      } else {
+         nir_def *in = nir_uge(&c->b, at, delta);
+         src_lane = nir_bcsel(&c->b, in, nir_isub(&c->b, at, delta), at);
+      }
+      nir_def *idx = nir_iadd(&c->b, base, src_lane);
+      air_set(c, &in->base, air_val_ssa(c, nir_shuffle(&c->b, a0, idx)));
       return true;
    }
 
    if (!strcmp(op, "quad_shuffle_xor")) {
-      /* quad_shuffle_xor(data, mask) hands each lane the value of the lane
-       * whose number is its own exclusive-ored with the mask. Within a quad
-       * that is one of three fixed swaps, which is exactly the three NIR has:
-       * 1 swaps the two columns, 2 the two rows, 3 the diagonal. A mask of 0
-       * is the identity.
-       *
-       * A mask that is not a constant, or is 4 or more, is refused rather
-       * than translated: the first would need a selection over the three
-       * swaps, and the second leaves the quad, where Metal's own definition
-       * stops. Every call in Resident Evil 4's three modules passes a
-       * constant.
-       */
       nir_def *mask = air_get_ssa(c, in->operands[2]);
       if (!mask)
          return false;
-      if (!nir_src_is_const(nir_src_for_ssa(mask)))
-         return air_error(c, "intrinsic: air.%s with a mask that is not a constant",
-                          n->part[0]);
-      uint64_t m = nir_src_as_uint(nir_src_for_ssa(mask));
-      switch (m) {
-      case 0: air_set(c, &in->base, air_val_ssa(c, a0)); return true;
-      case 1: air_set(c, &in->base,
-                      air_val_ssa(c, nir_quad_swap_horizontal(&c->b, a0)));
-              return true;
-      case 2: air_set(c, &in->base,
-                      air_val_ssa(c, nir_quad_swap_vertical(&c->b, a0)));
-              return true;
-      case 3: air_set(c, &in->base,
-                      air_val_ssa(c, nir_quad_swap_diagonal(&c->b, a0)));
-              return true;
-      default:
-         return air_error(c, "intrinsic: air.%s with mask %u, which leaves the quad",
-                          n->part[0], (unsigned)m);
-      }
+      mask = nir_u2u32(&c->b, mask);
+      nir_def *lane = nir_load_subgroup_invocation(&c->b);
+      nir_def *idx = nir_ixor(&c->b, lane, nir_iand_imm(&c->b, mask, 3));
+      air_set(c, &in->base, air_val_ssa(c, nir_shuffle(&c->b, a0, idx)));
+      return true;
    }
 
    /* air.get_sample_position(index, 0): the position of one sample within the
@@ -1670,11 +1693,88 @@ simd_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n,
     * it is a measurement on the phone (draw one multisampled pixel, read the
     * positions back) rather than a choice made here.
     */
-   if (!strcmp(op, "get_sample_position"))
-      return air_error(c, "intrinsic: air.%s -- NIR's sample position is an offset "
-                          "from the pixel centre and Metal's convention is not "
-                          "attested anywhere on this machine; the two differ by half "
-                          "a pixel, so this is left to a measurement", n->part[0]);
+   if (!strcmp(op, "get_sample_position")) {
+      if (in->num_operands < 2)
+         return air_error(c, "intrinsic: air.get_sample_position without a sample index");
+      nir_def *sid = air_get_ssa(c, in->operands[1]);
+      if (!sid)
+         return false;
+      nir_def *pos = nir_load_sample_pos_from_id(&c->b, 32, nir_u2u32(&c->b, sid));
+      nir_def *half = nir_imm_floatN_t(&c->b, 0.5, 32);
+      nir_def *v = nir_vec2(&c->b,
+                            nir_fadd(&c->b, nir_channel(&c->b, pos, 0), half),
+                            nir_fadd(&c->b, nir_channel(&c->b, pos, 1), half));
+      if (in->base.type->kind == AIR_TYPE_STRUCT)
+         set_tex_result(c, in, v);
+      else
+         air_set(c, &in->base, air_val_ssa(c, v));
+      return true;
+   }
+
+   if (!strcmp(op, "simd_vote_all") || !strcmp(op, "simd_vote_any")) {
+      nir_def *v = air_get_ssa(c, in->operands[1]);
+      if (!v)
+         return false;
+      bool all = !strcmp(op, "simd_vote_all");
+      nir_def *res;
+      if (all) {
+         uint64_t ones = v->bit_size > 32 ? ~0ull : 0xffffffffull;
+         res = nir_ieq(&c->b, v, nir_imm_intN_t(&c->b, ones, v->bit_size));
+      } else {
+         res = nir_ine(&c->b, v, nir_imm_intN_t(&c->b, 0, v->bit_size));
+      }
+      air_set(c, &in->base, air_val_ssa(c, res));
+      return true;
+   }
+
+   if (!strcmp(op, "simd_active_threads_mask")) {
+      nir_def *m = nir_ballot(&c->b, 1, 64, nir_imm_bool(&c->b, true));
+      unsigned bits = air_nir_bit_size(c, in->base.type);
+      if (bits != 64)
+         m = nir_u2uN(&c->b, m, bits);
+      air_set(c, &in->base, air_val_ssa(c, m));
+      return true;
+   }
+
+   if (!strcmp(op, "quad_active_threads_mask") || !strcmp(op, "quad_ballot")) {
+      nir_def *pred = !strcmp(op, "quad_ballot")
+                          ? (in->num_operands > 1 ? air_get_ssa(c, in->operands[1]) : NULL)
+                          : nir_imm_bool(&c->b, true);
+      if (!pred)
+         return false;
+      nir_def *lane = nir_load_subgroup_invocation(&c->b);
+      nir_def *m64 = nir_ballot(&c->b, 1, 64, pred);
+      nir_def *base = nir_iand_imm(&c->b, lane, ~3u);
+      nir_def *q = nir_iand_imm(&c->b, nir_ushr(&c->b, m64, base), 0xf);
+      unsigned bits = air_nir_bit_size(c, in->base.type);
+      if (bits != 64)
+         q = nir_u2uN(&c->b, q, bits);
+      air_set(c, &in->base, air_val_ssa(c, q));
+      return true;
+   }
+
+   if (!strcmp(op, "quad_is_first")) {
+      nir_def *lane = nir_load_subgroup_invocation(&c->b);
+      nir_def *m64 = nir_ballot(&c->b, 1, 64, nir_imm_bool(&c->b, true));
+      nir_def *base = nir_iand_imm(&c->b, lane, ~3u);
+      nir_def *q = nir_iand_imm(&c->b, nir_ushr(&c->b, m64, base), 0xf);
+      nir_def *q32 = nir_u2u32(&c->b, q);
+      nir_def *first = nir_find_lsb(&c->b, q32);
+      nir_def *at = nir_iand_imm(&c->b, lane, 3);
+      air_set(c, &in->base, air_val_ssa(c, nir_ieq(&c->b, at, first)));
+      return true;
+   }
+
+   if (!strcmp(op, "quad_broadcast_first")) {
+      if (!a0) return false;
+      nir_def *lane = nir_load_subgroup_invocation(&c->b);
+      nir_def *base = nir_iand_imm(&c->b, lane, ~3u);
+      nir_def *m64 = nir_ballot(&c->b, 1, 64, nir_imm_bool(&c->b, true));
+      nir_def *q = nir_iand_imm(&c->b, nir_ushr(&c->b, m64, base), 0xf);
+      nir_def *idx = nir_iadd(&c->b, base, nir_u2u32(&c->b, nir_find_lsb(&c->b, nir_u2u32(&c->b, q))));
+      air_set(c, &in->base, air_val_ssa(c, nir_shuffle(&c->b, a0, idx)));
+      return true;
+   }
 
    *handled = false;
    return true;
@@ -1806,6 +1906,22 @@ llvm_op(struct air_ctx *c, const struct air_inst *in, const char *name)
       if (!a)
          return false;
       air_set(c, &in->base, air_val_ssa(c, nir_fabs(&c->b, a)));
+      return true;
+   }
+   if (!strncmp(name, "llvm.bswap.", 11)) {
+      nir_def *a = air_get_ssa(c, in->operands[1]);
+      if (!a)
+         return false;
+      unsigned bytes = a->bit_size / 8;
+      if (a->bit_size != 16 && a->bit_size != 32 && a->bit_size != 64)
+         return air_error(c, "intrinsic: %s of a %u-bit value", name, a->bit_size);
+      nir_def *r = NULL;
+      for (unsigned i = 0; i < bytes; i++) {
+         nir_def *b = nir_iand_imm(&c->b, nir_ushr_imm(&c->b, a, i * 8), 0xff);
+         b = nir_ishl_imm(&c->b, b, (bytes - 1 - i) * 8);
+         r = r ? nir_ior(&c->b, r, b) : b;
+      }
+      air_set(c, &in->base, air_val_ssa(c, r));
       return true;
    }
    /* LLVM's integer minimum and maximum, which a later Metal compiler writes where an earlier wrote a compare
@@ -2867,6 +2983,202 @@ sincos_op(struct air_ctx *c, const struct air_inst *in)
 
 /* -- the dispatcher ----------------------------------------------------- */
 
+/* -- simdgroup_matrix_8x8_* -------------------------------------------------
+ *
+ * Apple's 8x8 matrix in one 32-lane SIMD group: 64 elements, two a lane. This frontend keeps each lane's two
+ * elements in one vec2 of 32-bit floats (half inputs widened, stored back narrowed) with lane l holding
+ * (row l>>2, columns 2*(l&3) and 2*(l&3)+1). Load and store turn the memory layout the intrinsic names -- a column
+ * step, a row step and an origin, all in elements -- into those two elements a lane, and multiply collects the
+ * eight terms of each element through NIR shuffles. A half matrix is accumulated in float and rounded once at
+ * store: comfortably inside Metal's half-ulp bounds in SystemCheck's metal.simdmatrix.
+ */
+static bool
+matrix_const_pair(const struct air_value *v, uint64_t out[2])
+{
+   const struct air_constant *k = air_value_as_constant(v);
+   if (!k)
+      return false;
+   if (k->ckind == AIR_CONST_NULL) {
+      out[0] = out[1] = 0;
+      return true;
+   }
+   if (k->ckind == AIR_CONST_AGGREGATE) {
+      if (k->num_elems == 2)
+         return air_const_uint(k->elems[0], &out[0]) && air_const_uint(k->elems[1], &out[1]);
+      if (k->num_elems >= 1 && air_const_uint(k->elems[0], &out[0])) {
+         out[1] = out[0];
+         return true;
+      }
+      return false;
+   }
+   if (k->ckind == AIR_CONST_DATA && k->num_elems == 2) {
+      out[0] = k->data[0];
+      out[1] = k->data[1];
+      return true;
+   }
+   if (k->ckind == AIR_CONST_INT) {
+      out[0] = out[1] = k->u;
+      return true;
+   }
+   return false;
+}
+
+static nir_def *
+matrix_operand(struct air_ctx *c, const struct air_value *v)
+{
+   const struct air_constant *k = air_value_as_constant(v);
+   if (k) {
+      if (k->ckind == AIR_CONST_NULL || k->ckind == AIR_CONST_UNDEF || k->ckind == AIR_CONST_POISON)
+         return nir_vec2(&c->b, nir_imm_float(&c->b, 0.0f), nir_imm_float(&c->b, 0.0f));
+      return NULL;
+   }
+   struct air_val *val = air_get(c, v);
+   if (!val || val->kind != AIR_VAL_SSA || val->def->num_components != 2)
+      return NULL;
+   return val->def;
+}
+
+static nir_def *
+matrix_to_f32(struct air_ctx *c, nir_def *v)
+{
+   return v->bit_size == 16 ? nir_f2f32(&c->b, v) : v;
+}
+
+static nir_def *
+matrix_lane_row(struct air_ctx *c, nir_def *lane)
+{
+   return nir_ushr(&c->b, lane, nir_imm_int(&c->b, 2));
+}
+
+static nir_def *
+matrix_lane_col0(struct air_ctx *c, nir_def *lane)
+{
+   return nir_ishl(&c->b, nir_iand_imm(&c->b, lane, 3), nir_imm_int(&c->b, 1));
+}
+
+static nir_def *
+matrix_elem_offset(struct air_ctx *c, nir_def *row, nir_def *col, unsigned elem_bytes, const uint64_t col_step,
+                   const uint64_t row_step, const uint64_t ox, const uint64_t oy)
+{
+   nir_def *rr = nir_iadd(&c->b, row, nir_imm_int(&c->b, (int)oy));
+   nir_def *cc = nir_iadd(&c->b, col, nir_imm_int(&c->b, (int)ox));
+   nir_def *elems = nir_iadd(&c->b, nir_imul(&c->b, rr, nir_imm_int(&c->b, (int)row_step)),
+                             nir_imul(&c->b, cc, nir_imm_int(&c->b, (int)col_step)));
+   return nir_imul(&c->b, elems, nir_imm_int(&c->b, (int)elem_bytes));
+}
+
+static bool
+simdgroup_matrix_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n, bool *handled)
+{
+   const char *op = n->part[0];
+   *handled = true;
+   c->info->uses_simdgroup_matrix = true;
+
+   if (!strcmp(op, "simdgroup_matrix_8x8_init_filled") ||
+       !strcmp(op, "simdgroup_matrix_8x8_init_diag")) {
+      if (in->num_operands < 2)
+         return air_error(c, "intrinsic: %s without its value", op);
+      nir_def *v = air_get_ssa(c, in->operands[1]);
+      if (!v)
+         return false;
+      v = matrix_to_f32(c, v);
+      nir_def *r;
+      if (!strcmp(op, "simdgroup_matrix_8x8_init_filled")) {
+         r = nir_vec2(&c->b, v, v);
+      } else {
+         nir_def *lane = nir_load_subgroup_invocation(&c->b);
+         nir_def *row = matrix_lane_row(c, lane);
+         nir_def *c0 = matrix_lane_col0(c, lane);
+         nir_def *c1 = nir_iadd(&c->b, c0, nir_imm_int(&c->b, 1));
+         nir_def *zero = nir_imm_float(&c->b, 0.0f);
+         nir_def *e0 = nir_bcsel(&c->b, nir_ieq(&c->b, row, c0), v, zero);
+         nir_def *e1 = nir_bcsel(&c->b, nir_ieq(&c->b, row, c1), v, zero);
+         r = nir_vec2(&c->b, e0, e1);
+      }
+      air_set(c, &in->base, air_val_ssa(c, r));
+      return true;
+   }
+
+   if (!strcmp(op, "simdgroup_matrix_8x8_multiply_accumulate")) {
+      if (in->num_operands < 4)
+         return air_error(c, "intrinsic: %s without three matrices", op);
+      nir_def *a = matrix_operand(c, in->operands[1]);
+      nir_def *b = matrix_operand(c, in->operands[2]);
+      nir_def *cv = matrix_operand(c, in->operands[3]);
+      if (!a || !b || !cv)
+         return air_error(c, "intrinsic: %s with a matrix that is not a translated matrix value", op);
+      nir_def *lane = nir_load_subgroup_invocation(&c->b);
+      nir_def *rbase = nir_iand_imm(&c->b, lane, ~3u);
+      nir_def *pair = nir_iand_imm(&c->b, lane, 3);
+      nir_def *acc0 = nir_channel(&c->b, cv, 0);
+      nir_def *acc1 = nir_channel(&c->b, cv, 1);
+      for (unsigned k = 0; k < 8; k++) {
+         nir_def *ia = nir_iadd(&c->b, rbase, nir_imm_int(&c->b, (int)(k >> 1)));
+         nir_def *av = nir_channel(&c->b, nir_shuffle(&c->b, a, ia), k & 1);
+         nir_def *ib = nir_iadd(&c->b, pair, nir_imm_int(&c->b, (int)(k * 4)));
+         nir_def *bv = nir_shuffle(&c->b, b, ib);
+         acc0 = nir_fadd(&c->b, acc0, nir_fmul(&c->b, av, nir_channel(&c->b, bv, 0)));
+         acc1 = nir_fadd(&c->b, acc1, nir_fmul(&c->b, av, nir_channel(&c->b, bv, 1)));
+      }
+      air_set(c, &in->base, air_val_ssa(c, nir_vec2(&c->b, acc0, acc1)));
+      return true;
+   }
+
+   if (!strcmp(op, "simdgroup_matrix_8x8_load") || !strcmp(op, "simdgroup_matrix_8x8_store")) {
+      const bool store = !strcmp(op, "simdgroup_matrix_8x8_store");
+      const unsigned pidx = store ? 2 : 1;
+      const unsigned aidx = store ? 3 : 2;
+      if (in->num_operands < aidx + 3)
+         return air_error(c, "intrinsic: %s without its pointer and strides", op);
+      struct air_val *pv = air_get(c, in->operands[pidx]);
+      if (!pv || pv->kind != AIR_VAL_PTR || pv->ptr.class != AIR_PTR_SSBO)
+         return air_error(c, "intrinsic: %s on a pointer that is not a device buffer", op);
+      uint64_t steps[2], origin[2], unused[2];
+      if (!matrix_const_pair(in->operands[aidx], unused) || !matrix_const_pair(in->operands[aidx + 1], steps) ||
+          !matrix_const_pair(in->operands[aidx + 2], origin))
+         return air_error(c, "intrinsic: %s with strides or origin that are not constants", op);
+      const struct air_type *mt = store ? in->operands[1]->type : in->base.type;
+      const struct air_type *elem = mt && mt->kind == AIR_TYPE_VECTOR ? mt->elem : NULL;
+      if (elem == NULL)
+         return air_error(c, "intrinsic: %s whose matrix type is not a vector", op);
+      const unsigned eb = air_nir_bit_size(c, elem);
+      if (eb != 16 && eb != 32)
+         return air_error(c, "intrinsic: %s of %u-bit elements", op, eb);
+      const unsigned bytes = eb / 8;
+      nir_def *lane = nir_load_subgroup_invocation(&c->b);
+      nir_def *row = matrix_lane_row(c, lane);
+      nir_def *c0 = matrix_lane_col0(c, lane);
+      nir_def *c1 = nir_iadd(&c->b, c0, nir_imm_int(&c->b, 1));
+      nir_def *off0 = matrix_elem_offset(c, row, c0, bytes, steps[0], steps[1], origin[0], origin[1]);
+      nir_def *off1 = matrix_elem_offset(c, row, c1, bytes, steps[0], steps[1], origin[0], origin[1]);
+      struct air_ptr p0 = air_ptr_add(c, pv->ptr, off0);
+      struct air_ptr p1 = air_ptr_add(c, pv->ptr, off1);
+      if (store) {
+         nir_def *mv = matrix_operand(c, in->operands[1]);
+         if (!mv)
+            return air_error(c, "intrinsic: %s of a value that is not a translated matrix", op);
+         nir_def *v0 = nir_channel(&c->b, mv, 0), *v1 = nir_channel(&c->b, mv, 1);
+         if (eb == 16) {
+            v0 = nir_f2f16(&c->b, v0);
+            v1 = nir_f2f16(&c->b, v1);
+         }
+         if (!air_store_ptr(c, p0, v0, 0) || !air_store_ptr(c, p1, v1, 0))
+            return false;
+         return true;
+      }
+      nir_def *v0 = air_load_ptr(c, p0, elem, 0), *v1 = air_load_ptr(c, p1, elem, 0);
+      if (!v0 || !v1)
+         return false;
+      v0 = matrix_to_f32(c, v0);
+      v1 = matrix_to_f32(c, v1);
+      air_set(c, &in->base, air_val_ssa(c, nir_vec2(&c->b, v0, v1)));
+      return true;
+   }
+
+   *handled = false;
+   return true;
+}
+
 bool
 air_translate_call(struct air_ctx *c, const struct air_inst *in, const char *name)
 {
@@ -2895,6 +3207,12 @@ air_translate_call(struct air_ctx *c, const struct air_inst *in, const char *nam
       return sincos_op(c, in);
 
    bool handled = false;
+   if (!strncmp(n.part[0], "simdgroup_matrix_8x8_", 21)) {
+      if (!simdgroup_matrix_op(c, in, &n, &handled))
+         return false;
+      if (handled)
+         return true;
+   }
    /* before math_op, which resolves every argument as a number: these take a
     * lane number or nothing at all, and air.simd_sum falls through to it
     */

@@ -2181,6 +2181,8 @@ read_module_block(struct reader *r)
       case MODULE_CODE_VSTOFFSET:
       case MODULE_CODE_HASH:
       case MODULE_CODE_GCNAME:
+      case 19: /* MODULE_CODE_ASM_PROPERTY */
+      case 20: /* MODULE_CODE_GUIDLIST: the module's global-value GUIDs, not read by this front end */
          break;
       default:
          return fail(r, "unsupported module record %u", e.id);

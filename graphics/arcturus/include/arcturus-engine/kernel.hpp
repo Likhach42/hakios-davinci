@@ -10,9 +10,9 @@
 // Mesa's computerator (src/freedreno/computerator/a6xx.cc) is the reference
 // for which register reads which field, and each field below names it.
 //
-// Register/packet names are the a6xx ones (adreno a6xx.xml); the A635 in this
-// phone is gen 6 with LPAC, so both the HLSQ_CS_* and the SP_CS_CNTL_* copies
-// of the id registers are written, as computerator does for has_lpac.
+// Register/packet names are the a6xx ones (adreno a6xx.xml); the A618 in this
+// phone is gen 1 without LPAC, so only the HLSQ_CS_* copy of the id registers
+// is written, as computerator does when has_lpac is false.
 
 #pragma once
 
@@ -103,6 +103,7 @@ struct Kernel {
     int32_t maxHalfReg;          // SP_CS_CTRL_REG0.HALFREGFOOTPRINT = maxHalfReg + 1; -1 when none
 
     bool doubleThreadsize;       // SP_CS_CTRL_REG0.THREADSIZE and HLSQ_CS_CNTL_1.THREADSIZE: THREAD128 when set, else THREAD64
+    bool subgroup32 = false;     // a simdgroup_matrix kernel: the driver params report a 32-lane subgroup and execution width
     bool mergedRegs;             // SP_CS_CTRL_REG0.MERGEDREGS (always set by ir3 on gen 6)
     bool earlyPreamble;          // SP_CS_CTRL_REG0.EARLYPREAMBLE
 

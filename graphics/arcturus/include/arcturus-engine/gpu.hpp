@@ -74,7 +74,7 @@ struct SurfaceInfo {
 };
 
 // GET_PARAM's numbers (msm_drm.h's MSM_PARAM_*), the ones the kernel answers. GPU_ID is 0 there: the chip id says
-// what the GPU is, 0x06030500 (dt qcom,chipid, an A635-family part, "Adreno 7c+ Gen 3" to Mesa) with the phone's
+// what the GPU is, 0x06010800 (dt qcom,chipid, an A618, "Adreno 618" to Mesa) with the phone's
 // speed bin in the word above it. FAULTS counts the GPU's resets after hangs (boot-arg gpu_recover=1): a submission
 // that completes after the count rose was given up by a reset, not run (command.cpp uses it that way).
 enum : uint32_t {
@@ -182,7 +182,7 @@ public:
 
     // what the driver says about the GPU (kParam...): 0 and *value, or an errno
     int param(uint32_t which, uint64_t* value);
-    // the chip id without the speed bin above it: 0x06030500 on the phone, 0 if the driver does not say
+    // the chip id without the speed bin above it: 0x06010800 on the phone, 0 if the driver does not say
     uint32_t chipId();
     // how many times the kernel has reset a hung GPU in this run (0 when it cannot say)
     uint64_t faults();

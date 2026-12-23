@@ -192,6 +192,7 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
     }
     a6xx_threadsize threadsize = k.doubleThreadsize ? THREAD128 : THREAD64;
     uint32_t subgroup = k.doubleThreadsize ? 2 * kThreadsizeBase : kThreadsizeBase;
+    if (k.subgroup32) subgroup = 32;
 
     // --- the buffers: one descriptor per IBO slot, sized as the kernel declared or as the buffer is ---
     uint32_t nibo = std::max(k.numBufs, k.numIbos);
@@ -224,11 +225,12 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
         // an image is stored through storageDescriptor, which knows the 2D, 2D-array and 3D layouts (and a cube's
         // faces, but Metal has no writable cube in a kernel's signature that reaches here as one); a sampled texture is
         // read through the same descriptor a draw uses, so every type a draw takes
-        const bool storable = tex->type() == TextureType::k2D || tex->type() == TextureType::k2DArray || tex->type() == TextureType::k3D;
+        const bool storable = tex->type() == TextureType::k2D || tex->type() == TextureType::k2DArray ||
+                              tex->type() == TextureType::k3D || tex->type() == TextureType::kCube;
         if (!tex->isShaped(t) || (t.kind == kTexImage && !storable)) {
             return refuse(why, std::string(k.name) + " addresses texture " + n(i) + " as " + dimName(t) + (t.kind == kTexImage ? " image" : "") +
                                    "; texture " + n(i) + " is of type " + n(uint32_t(tex->type())) +
-                                   ": a kernel stores into 2D, 2D-array and 3D textures and samples every type, each as itself");
+                                   ": a kernel stores into 2D, 2D-array, 3D and cube textures and samples every type, each as itself");
         }
         if (t.element != tex->info().element) {
             return refuse(why, "texture " + n(i) + " is " + tex->info().name + " (" + elementName(tex->info().element) + "); " + k.name +
@@ -382,7 +384,10 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
     }
     // struct ir3_driver_params_cs (Mesa ir3_shader.h), as Gallium's ir3_build_driver_params_cs fills it: a kernel whose
     // threadgroup size is a dispatch argument reads it from here, and reads garbage if this is left out
-    uint32_t params[16] = {groups[0], groups[1], groups[2], 3, 0, 0, 0, subgroup, local[0], local[1], local[2], log2u(subgroup), 0, 0, 0, 0};
+    const bool haveWholeGroups = o.numWorkGroups[0] != 0 || o.numWorkGroups[1] != 0 || o.numWorkGroups[2] != 0;
+    uint32_t params[16] = {haveWholeGroups ? o.numWorkGroups[0] : groups[0], haveWholeGroups ? o.numWorkGroups[1] : groups[1],
+                           haveWholeGroups ? o.numWorkGroups[2] : groups[2], 3, o.baseGroup[0], o.baseGroup[1], o.baseGroup[2], subgroup,
+                           local[0], local[1], local[2], log2u(subgroup), 0, 0, 0, 0};
     if (k.driverParamsOffsetVec4 >= 0 && uint32_t(k.driverParamsOffsetVec4) + 4 > k.constlen) {
         return refuse(why, std::string(k.name) + ": its driver params at vec4 " + n(uint32_t(k.driverParamsOffsetVec4)) + " run past its constlen of " + n(k.constlen));
     }
@@ -503,17 +508,17 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
     }
     reg(stream, REG_A6XX_SP_CS_CTRL_REG0,
         spCsCtrlReg0(uint32_t(k.maxReg + 1), uint32_t(k.maxHalfReg + 1), k.branchstackHw, threadsize, k.mergedRegs, k.earlyPreamble));
-    // the shared memory and constant split, in both the SP's and (gen4's) the HLSQ's copy, the same value: Gallium gives
-    // the HLSQ the real size where computerator writes 1, and the one that is right when they disagree is not measured
+    // the shared memory and constant split in the SP's copy; gen4 (has_lpac) adds the HLSQ's copy of it, and the
+    // SP_CS_CNTL_0/1 id copies below
     uint32_t ctrl1 = spCsCtrlReg1(shared, k.constlen);
     reg(stream, REG_A6XX_SP_CS_CTRL_REG1, ctrl1);
-    if (o.hlsqCopies) {
+    if (o.hlsqCopies && kHasLpac) {
         reg(stream, REG_A6XX_HLSQ_CS_CTRL_REG1, ctrl1);
     }
     {
         uint32_t v[2] = {csCntl0(k.workGroupIdRegid, k.localIdRegid), csCntl1(threadsize)};
         stream.registers(REG_A6XX_HLSQ_CS_CNTL_0, v, 2);   // HLSQ_CS_CNTL_0, HLSQ_CS_CNTL_1
-        if (o.hlsqCopies) {
+        if (o.hlsqCopies && kHasLpac) {
             stream.registers(REG_A6XX_SP_CS_CNTL_0, v, 2); // SP_CS_CNTL_0, SP_CS_CNTL_1 (has_lpac)
         }
     }

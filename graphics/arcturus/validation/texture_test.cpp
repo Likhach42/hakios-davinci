@@ -84,7 +84,8 @@ TEST(texture_pitch_is_mesas_layout_rule) {
     CHECK(formatInfo(PixelFormat::kRGBA8UnormSrgb)->srgb && !formatInfo(PixelFormat::kRGBA8Unorm)->srgb);
     CHECK(formatInfo(PixelFormat::kBGRA8Unorm)->swap == a6xx::WXYZ && formatInfo(PixelFormat::kRGBA8Unorm)->swap == a6xx::WZYX);
     // a format outside them is nobody's
-    CHECK(formatInfo(PixelFormat(93)) == nullptr);   // RGB9E5Float
+    CHECK(formatInfo(PixelFormat(0xffff)) == nullptr);   // an unserved pixel format value
+    CHECK(formatInfo(PixelFormat::kRGB9E5Float) != nullptr);   // RGB9E5Float is served on A618
     // the integer ones, each its FMT and class: what tex_copy's lanes measured on the phone (probe 7g) rests on these
     CHECK(formatInfo(PixelFormat::kR8Uint)->fmt6 == a6xx::FMT6_8_UINT && formatInfo(PixelFormat::kR8Uint)->element == kElemUint);
     CHECK(formatInfo(PixelFormat::kRG16Sint)->fmt6 == a6xx::FMT6_16_16_SINT && formatInfo(PixelFormat::kRG16Sint)->element == kElemInt);
@@ -157,8 +158,8 @@ TEST(texture_make_lays_the_memory_out_and_refuses_by_name) {
         }
     }
     d = TextureDesc{};
-    d.format = PixelFormat(93);
-    CHECK(has(refusedMake(r, d), "pixel format 93: not one of the formats served"));
+    d.format = PixelFormat(0xffff);
+    CHECK(has(refusedMake(r, d), "pixel format 65535: not one of the formats served"));
     d = TextureDesc{};
     d.width = 0;
     CHECK(has(refusedMake(r, d), "a texture of 0 x 1: each side is 1 to 32767"));
@@ -503,7 +504,8 @@ TEST(sampler_words_follow_galliums_encoding_of_metals_descriptor) {
     d = SamplerDesc{};
     d.minFilter = 3;
     CHECK(has(refusedSampler(d), "sampler filters min 3 mag 0: Nearest (0), Linear (1) or bicubic (2)"));
-    // bicubic: the TP's cubic filter in both fields, and no CHROMA_LINEAR (that is for linear alone)
+    // bicubic: the TP's cubic filter is not on this chip (A618 is a6xx gen1, no has_tex_filter_cubic), so linear is
+    // used as the fallback the RenderBox icon renderer needs instead of refusing the sampler
     {
         using namespace a6xx;
         SamplerDesc c;
@@ -511,8 +513,10 @@ TEST(sampler_words_follow_galliums_encoding_of_metals_descriptor) {
         Sampler cs;
         std::string cwhy;
         CHECK(makeSampler(c, &cs, &cwhy));
-        CHECK_EQ((cs.words[0] & A6XX_TEX_SAMP_0_XY_MIN__MASK) >> A6XX_TEX_SAMP_0_XY_MIN__SHIFT, uint32_t(A6XX_TEX_CUBIC));
-        CHECK_EQ((cs.words[0] & A6XX_TEX_SAMP_0_XY_MAG__MASK) >> A6XX_TEX_SAMP_0_XY_MAG__SHIFT, uint32_t(A6XX_TEX_CUBIC));
+        auto minF = [](const Sampler& x) { return (x.words[0] & A6XX_TEX_SAMP_0_XY_MIN__MASK) >> A6XX_TEX_SAMP_0_XY_MIN__SHIFT; };
+        auto magF = [](const Sampler& x) { return (x.words[0] & A6XX_TEX_SAMP_0_XY_MAG__MASK) >> A6XX_TEX_SAMP_0_XY_MAG__SHIFT; };
+        CHECK_EQ(minF(cs), uint32_t(A6XX_TEX_LINEAR));
+        CHECK_EQ(magF(cs), uint32_t(A6XX_TEX_LINEAR));
     }
     d = SamplerDesc{};
     d.mipFilter = 3;
@@ -855,7 +859,7 @@ TEST(a_multisample_depth_is_tiled_at_its_samples_cpp) {
 
 // A view is the parent's memory under other names: its rows start where the parent's level or slice does, at that
 // level's pitch, and a write through one is in the other's bytes. The twins are what is not a view of those bytes --
-// another size a pixel, a level run that does not start at 0 (its layout is not the parent's), a range outside.
+// another size a pixel, a view shape that is not served, a range outside; a 2D sub-chain at level > 0 is served.
 TEST(a_texture_view_names_a_level_or_a_slice_of_its_parents_memory) {
     Rig r;
     std::string why;
@@ -894,7 +898,13 @@ TEST(a_texture_view_names_a_level_or_a_slice_of_its_parents_memory) {
     if (prefix != nullptr) CHECK_EQ(prefix->levelAddress(1), mip->levelAddress(1));
     CHECK(Texture::view(mip, PixelFormat::kRG8Unorm, TextureType::k2D, 0, 1, 0, 1, &why) == nullptr);
     CHECK(has(why, "as many bytes a pixel"));
-    CHECK(Texture::view(mip, PixelFormat::kRGBA8Unorm, TextureType::k2D, 1, 2, 0, 1, &why) == nullptr);
+    auto subchain = Texture::view(mip, PixelFormat::kRGBA8Unorm, TextureType::k2D, 1, 2, 0, 1, &why);
+    CHECK(subchain != nullptr);
+    if (subchain != nullptr) {
+        CHECK_EQ(subchain->levels(), 2u);
+        CHECK_EQ(subchain->gpuAddress(), mip->levelAddress(1));
+    }
+    CHECK(Texture::view(mip, PixelFormat::kRGBA8Unorm, TextureType::k3D, 1, 2, 0, 1, &why) == nullptr);
     CHECK(has(why, "served are"));
     CHECK(Texture::view(mip, PixelFormat::kRGBA8Unorm, TextureType::k2D, 3, 2, 0, 1, &why) == nullptr);
     CHECK(has(why, "outside the texture"));
@@ -964,12 +974,12 @@ TEST(a_textures_plan_is_the_memory_make_gives_it) {
         CHECK_EQ(pitch, t->bytesPerRow());
     }
     // what make refuses, plan refuses in the same words
-    TextureDesc bad = shaped(TextureType::k2D, PixelFormat(93), 4, 4, 1, 1, 1, kTextureUsageRead);
+    TextureDesc bad = shaped(TextureType::k2D, PixelFormat(0xffff), 4, 4, 1, 1, 1, kTextureUsageRead);
     const FormatInfo* info = nullptr;
     uint64_t pitch = 0, bytes = 0;
     std::string why;
     CHECK(!Texture::plan(bad, &info, &pitch, &bytes, &why));
-    CHECK(has(why, "pixel format 93: not one of the formats served"));
+    CHECK(has(why, "pixel format 65535: not one of the formats served"));
 }
 
 // A 1D array a kernel writes (Resident Evil 4 asks for a 512 x 1 R16Float one with usage 3): made, and stored through

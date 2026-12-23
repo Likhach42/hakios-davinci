@@ -27,6 +27,7 @@ constexpr Stage tri_color_fs_air = {
         /* .maxReg = */ 1,
         /* .maxHalfReg = */ -1,
         /* .doubleThreadsize = */ false,
+        /* .subgroup32 = */ false,
         /* .mergedRegs = */ true,
         /* .earlyPreamble = */ false,
         /* .branchstackHw = */ 0,

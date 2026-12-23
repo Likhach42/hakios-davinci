@@ -125,6 +125,10 @@ struct Stage {
     SamplerPrefetch prefetch[kMaxSamplerPrefetch];
     uint8_t prefetchEndOfQuad;          // SP_FS_PREFETCH_CNTL.ENDOFQUAD: the prefetch is the last use of helper invocations
     uint8_t pad3[3];
+    // per Metal buffer index: air.arg_type_align_size of the stage's buffer argument (0 when none). A device
+    // buffer binding's offset must be a multiple of it, as Metal requires of the declared type; 4 or less is
+    // already checked by the common multiple-of-4 rule.
+    uint8_t bufferAlign[32] = {};
 };
 
 // --- the link of a VS with an FS, as ir3_link_shaders computes it (ir3_shader.h) -----------------------------------------
@@ -140,6 +144,8 @@ struct Linkage {
     uint32_t psReplMode[8];   // VPC_VARYING_PS_REPL_MODE[i]: zeros (no point sprites); written as fd6 writes them, all eight
     uint32_t mrtComponents;   // SP_FS_RENDER_COMPONENTS / RB_RENDER_COMPONENTS: 0xf per colour output written
     uint32_t psizeLoc = 0xff; // VPC_VS_PACK.PSIZELOC: the VS's [[point_size]], linked after the position (0xff: none written)
+    uint32_t clip0Loc = 0xff, clip1Loc = 0xff; // VPC_VS_CLIP_CNTL.CLIP_DIST_03/47_LOC: the clip/cull distance groups
+    uint32_t clipMask = 0, cullMask = 0;       // GRAS_VS_CL_CNTL: clip and cull plane enables (bits 0-7, in two groups of 4)
 };
 
 // --- the vertex descriptor (MTLVertexDescriptor), in Metal's own numbers -------------------------------------------------
@@ -342,6 +348,7 @@ struct Draw {
     Primitive primitive = Primitive::kTriangle;  // step one: kTriangle and kTriangleStrip (DI_PT_TRILIST / DI_PT_TRISTRIP)
     uint32_t cullMode = 0;                       // MTLCullMode: None 0, Front 1, Back 2
     uint32_t winding = 0;                        // MTLWinding, the front face's: Clockwise 0, CounterClockwise 1 (in Metal's y-up NDC)
+    bool depthClamp = false;                     // -setDepthClipMode:MTLDepthClipModeClamp: GRAS_CL_CNTL/RB_DEPTH_CNTL Z clamp
     uint32_t vertexStart = 0;                    // VFD_INDEX_OFFSET: added to vertex_id by VFD_ADD_OFFSET.VERTEX (the static table)
     uint32_t vertexCount = 0;                    // CP_DRAW_INDX_OFFSET's NUM_INDICES (the index count of an indexed draw); 0 refused
     uint32_t instanceCount = 1;                  // NUM_INSTANCES, 1 or more

@@ -20,6 +20,7 @@
 // Mesa's headers carry their own C++ guards (and templates behind them: no extern "C" around these) and are not clean
 // under -Wextra, so the Makefile hands them in as system headers (tools/compiler.mk)
 #include "nir.h"
+#include "nir_builder.h"
 #include "nir_air.h"
 #include "ir3/ir3_compiler.h"
 #include "ir3/ir3_nir.h"
@@ -78,7 +79,7 @@ StageInScope::~StageInScope() { tStageIn = saved_; }
 
 bool hasCompiler() { return false; }
 
-std::unique_ptr<CompiledKernel> compileAir(const void*, size_t, std::string* why, const FunctionConstants&) {
+std::unique_ptr<CompiledKernel> compileAir(const void*, size_t, std::string* why, const FunctionConstants&, uint32_t, const uint32_t*, const uint32_t*, const uint32_t*) {
     *why = "no compiler in this build: it is linked in with MESA_BUILD= (tools/compiler.mk), and was not";
     return nullptr;
 }
@@ -120,7 +121,7 @@ unsigned stageCachePrune() { return 0; }   // (no compiler, no stages of its own
 
 namespace {
 
-// A compiler for the chip, as the kernel names it (Mesa's table resolves 0x06030500 to the Adreno 7c+ Gen 3 row), one for
+// A compiler for the chip, as the kernel names it (Mesa's table resolves 0x06010800 to the Adreno 618 row), one for
 // each thread that compiles: ir3 keeps state in the compiler object (compileStage turns its preamble off and on again),
 // and with one for the process and a lock around every compilation the window server's thread waited for whatever the
 // specialising thread had begun -- 1 to 2.5 s an uber shader variant on the phone, 140 of them behind Settings, and a
@@ -134,7 +135,7 @@ struct ThreadCompiler {
         id.chip_id = a6xx::kChipId;
         // A framebuffer fetch (nir_texop_txf_ms_fb) through the FS's own texture table, at the slot after its last
         // texture, as turnip has it (tu_device.cc: -1): the zero default would make it a bindless read of descriptor
-        // set 0, which this driver never binds
+        // set 0, which this driver never binds (0x06010800 is in Mesa's device table as A618)
         ir3_compiler_options options{};
         options.bindless_fb_read_descriptor = -1;
         options.disable_cache = true;
@@ -348,6 +349,7 @@ struct Translation {
     uint32_t* bin = nullptr;              // the assembled binary (ralloc'd under the variant)
     uint8_t fbTargets[kMaxTextureSlots] = {};   // lowerFbRead's slots: n + 1 where colour attachment n is read
     uint32_t fbSamples = 1;               // the samples of the targets those slots read (compileStage's FB_SAMPLES)
+    bool spilled = false;                 // ir3_spill enlarged pvtmem past the NIR's own scratch
     Translation() = default;
     Translation(const Translation&) = delete;
     Translation& operator=(const Translation&) = delete;
@@ -563,7 +565,71 @@ void phase(const char* what) {
     last = now;
 }
 
-bool translate(const void* bitcode, size_t size, Translation& t, std::string* why, const FunctionConstants& supplied, const KnownBuffer* known = nullptr) {
+// Metal's coord::pixel (a sampler with normalizedCoordinates NO) puts texel centres at integer coordinates, while
+// the Adreno's UNNORM_COORDS puts them at i + 0.5; shift the sampled coordinates of the unnormalized sampler slots
+// named by MASK by half a texel so that both agree (MPS's bilinear kernel samples floor()ed pixel coordinates).
+void shiftUnnormCoords(nir_shader* nir, uint32_t mask) {
+    if (mask == 0) return;
+    nir_foreach_function_impl(impl, nir) {
+        bool changed = false;
+        nir_foreach_block(block, impl) {
+            nir_foreach_instr_safe(instr, block) {
+                if (instr->type != nir_instr_type_tex) continue;
+                nir_tex_instr* tex = nir_instr_as_tex(instr);
+                if (tex->sampler_index >= 32 || !(mask & (1u << tex->sampler_index))) continue;
+                if (tex->op != nir_texop_tex && tex->op != nir_texop_txb && tex->op != nir_texop_txl && tex->op != nir_texop_txd)
+                    continue;
+                unsigned dims = 0;
+                switch (tex->sampler_dim) {
+                case GLSL_SAMPLER_DIM_1D: dims = 1; break;
+                case GLSL_SAMPLER_DIM_2D:
+                case GLSL_SAMPLER_DIM_RECT: dims = 2; break;
+                case GLSL_SAMPLER_DIM_3D: dims = 3; break;
+                default: continue;   // cube, buffer, multisample: no pixel-coordinate sampling here
+                }
+                const int ci = nir_tex_instr_src_index(tex, nir_tex_src_coord);
+                if (ci < 0) continue;
+                nir_def* coord = tex->src[ci].src.ssa;
+                const unsigned comps = tex->coord_components;
+                if (coord == nullptr || comps == 0 || dims > comps) continue;
+                nir_builder b = nir_builder_at(nir_before_instr(instr));
+                nir_def* parts[NIR_MAX_VEC_COMPONENTS];
+                for (unsigned i = 0; i < comps; i++) parts[i] = comps == 1 ? coord : nir_channel(&b, coord, i);
+                for (unsigned i = 0; i < dims; i++) parts[i] = nir_fadd(&b, parts[i], nir_imm_float(&b, 0.5f));
+                nir_def* nc = comps == 1 ? parts[0] : nir_vec(&b, parts, comps);
+                nir_instr_clear_src(&tex->instr, &tex->src[ci].src);
+                nir_instr_init_src(&tex->instr, &tex->src[ci].src, nc);
+                changed = true;
+            }
+        }
+        if (changed) nir_metadata_preserve(impl, nir_metadata_control_flow);
+    }
+}
+
+// A kernel using simdgroup_matrix_8x8_* runs its matrices in a virtual 32-lane SIMD group; ir3's
+// nir_lower_subgroups would otherwise fold load_subgroup_size to the hardware's 64 before the driver params
+// are read, so replace it here with 32.
+static void forceSubgroup32(nir_shader* nir) {
+    nir_foreach_function_impl(impl, nir) {
+        bool changed = false;
+        nir_foreach_block(block, impl) {
+            nir_foreach_instr_safe(instr, block) {
+                if (instr->type != nir_instr_type_intrinsic) continue;
+                nir_intrinsic_instr* in = nir_instr_as_intrinsic(instr);
+                if (in->intrinsic != nir_intrinsic_load_subgroup_size) continue;
+                nir_builder b = nir_builder_at(nir_before_instr(instr));
+                nir_def* c = nir_imm_int(&b, 32);
+                nir_def_replace(&in->def, c);
+                changed = true;
+            }
+        }
+        if (changed) nir_metadata_preserve(impl, nir_metadata_control_flow);
+    }
+}
+
+bool translate(const void* bitcode, size_t size, Translation& t, std::string* why, const FunctionConstants& supplied, const KnownBuffer* known = nullptr,
+               uint32_t unnormSamplers = 0, const uint32_t* gridGroups = nullptr, const uint32_t* gridThreads = nullptr,
+               const uint32_t* gridFullLocal = nullptr) {
     phase(nullptr);
     t.mem = ralloc_context(nullptr);
     // A specialisation (KNOWN given) of a module and constants translated before starts from a copy of that NIR: an
@@ -617,6 +683,9 @@ bool translate(const void* bitcode, size_t size, Translation& t, std::string* wh
         air_to_nir_options options{};
         options.constants = constants;
         options.num_constants = numConstants;
+        options.grid_groups = gridGroups;
+        options.grid_threads = gridThreads;
+        options.grid_full_local = gridFullLocal;
         air_stage_in stageIn{};
         if (tStageIn != nullptr) {
             for (const KernelStageInput::Attribute& a : tStageIn->attributes) {
@@ -645,6 +714,13 @@ bool translate(const void* bitcode, size_t size, Translation& t, std::string* wh
             return refuse(why, std::string("the front end refused it: ") + (error ? error : "no reason given"));
         }
         phase("air_to_nir");
+        for (unsigned i = 0; i < t.info.num_resources; i++) {
+            const air_resource& r = t.info.resources[i];
+            if (r.kind == AIR_RESOURCE_SAMPLER && r.inline_sampler && r.sampler.pixel_coord && r.index < 32)
+                unnormSamplers |= 1u << r.index;
+        }
+        if (unnormSamplers != 0) shiftUnnormCoords(t.nir, unnormSamplers);
+        if (t.info.uses_simdgroup_matrix) forceSubgroup32(t.nir);
         if (mem != t.mem && !doneTranslating(key, &t)) {
             // (not kept: T takes the context over, freed with it)
             ralloc_steal(t.mem, mem);
@@ -1107,7 +1183,6 @@ bool compileVariant(Translation& t, PassOrder order, std::string* why) {
     ir3_finalize_nir(compiler, &nirOptions, nir);
     phase("ir3_finalize_nir");
     if (!lowerFbRead(nir, t.fbTargets, t.fbSamples, why)) return false;
-
     t.shader = static_cast<ir3_shader*>(rzalloc_size(nullptr, sizeof(ir3_shader)));
     t.shader->compiler = compiler;
     t.shader->type = nir->info.stage;
@@ -1158,7 +1233,11 @@ bool compileVariant(Translation& t, PassOrder order, std::string* why) {
     t.shader->variants = v;
     t.shader->variant_count = 1;
     if (nir->info.stage == MESA_SHADER_FRAGMENT && needsQuadHelpers(nir)) nir->info.fs.needs_quad_helper_invocations = true;
+    const uint32_t scratch = nir->scratch_size;
+    const uint32_t align = compiler->pvtmem_per_fiber_align;
+    const uint32_t scratchAligned = align ? (scratch + align - 1) / align * align : scratch;
     if (ir3_compile_shader_nir(compiler, t.shader, v) != 0) return refuse(why, std::string("ir3 refused ") + t.name());
+    t.spilled = v->pvtmem_size > scratchAligned;
     phase("ir3_compile_shader_nir");
     {
         std::string name = t.name();
@@ -1213,7 +1292,7 @@ bool fillKernel(Translation& t, const KernelHome& out, uint32_t highestSampler, 
                               : r.kind == AIR_RESOURCE_IMAGE           ? Resource::kImage
                                                                        : Resource::kSampler;
         Resource res{};
-        res.kind = kind; res.index = r.index; res.sizeBytes = r.size; res.read = r.read; res.write = r.write; res.irWrite = r.ir_write;
+        res.kind = kind; res.index = r.index; res.sizeBytes = r.size; res.align = r.align; res.read = r.read; res.write = r.write; res.irWrite = r.ir_write;
         res.typeName = r.type_name ? r.type_name : "";
         res.nullTexture = r.null_texture;
         res.inlineSampler = r.inline_sampler;
@@ -1268,6 +1347,7 @@ bool fillKernel(Translation& t, const KernelHome& out, uint32_t highestSampler, 
     k.maxReg = v->info.max_reg;
     k.maxHalfReg = v->info.max_half_reg;
     k.doubleThreadsize = v->info.double_threadsize;
+    k.subgroup32 = t.info.uses_simdgroup_matrix;
     k.mergedRegs = v->mergedregs;
     k.earlyPreamble = v->early_preamble;
     k.branchstackHw = ir3_shader_branchstack_hw(v);
@@ -1498,13 +1578,15 @@ const char* className(uint8_t element) { return element == kElemFloat ? "floats"
 
 bool hasCompiler() { return theCompiler() != nullptr; }
 
-std::unique_ptr<CompiledKernel> compileAirOnce(const void* bitcode, size_t size, std::string* why, const FunctionConstants& constants) {
+std::unique_ptr<CompiledKernel> compileAirOnce(const void* bitcode, size_t size, std::string* why, const FunctionConstants& constants,
+                                               uint32_t unnormSamplers, const uint32_t* gridGroups, const uint32_t* gridThreads,
+                                               const uint32_t* gridFullLocal) {
     if (theCompiler() == nullptr) {
-        refuse(why, "ir3 has no compiler for chip 0x06030500");
+        refuse(why, "ir3 has no compiler for chip 0x06010800");
         return nullptr;
     }
     Translation t;
-    if (!translate(bitcode, size, t, why, constants)) return nullptr;
+    if (!translate(bitcode, size, t, why, constants, nullptr, unnormSamplers, gridGroups, gridThreads, gridFullLocal)) return nullptr;
     if (t.nir->info.stage != MESA_SHADER_COMPUTE) {
         refuse(why, std::string(t.info.entry_point ? t.info.entry_point : "the function") +
                         " is not a compute kernel; a vertex or fragment function goes through compileStage");
@@ -1791,7 +1873,7 @@ std::string stageCacheFileName(const void* bitcode, size_t size, const FunctionC
 
 bool knownBufferControlBytes(const void* bitcode, size_t size, const FunctionConstants& constants, uint32_t binding, size_t length,
                              std::vector<uint8_t>* mask, std::string* why) {
-    if (theCompiler() == nullptr) return refuse(why, "ir3 has no compiler for chip 0x06030500");
+    if (theCompiler() == nullptr) return refuse(why, "ir3 has no compiler for chip 0x06010800");
     // the function's NIR as a specialisation starts from (the kept translation of the module), nothing folded
     KnownBuffer none;
     none.binding = binding;
@@ -2005,7 +2087,7 @@ std::unique_ptr<CompiledStage> compileStageCached(const void* bitcode, size_t si
 std::unique_ptr<CompiledStage> compileStage(const void* bitcode, size_t size, std::string* why, const FunctionConstants& constants, uint32_t iboBase,
                                            const KnownBuffer* known, uint32_t fbSamples) {
     if (theCompiler() == nullptr) {
-        refuse(why, "ir3 has no compiler for chip 0x06030500");
+        refuse(why, "ir3 has no compiler for chip 0x06010800");
         return nullptr;
     }
     // (said as it returns, found or compiled: the boot screen's bar)
@@ -2046,8 +2128,20 @@ std::unique_ptr<CompiledStage> compileStage(const void* bitcode, size_t size, st
         }
     } guard{name, enteredInFlight};
 
+    // A618 (gen1) has no early preamble: ir3's preamble pass still hoists the uniform code into a prologue block in the
+    // same shader, and its values stay live in GPRs through the whole body. On a large uber shader that spills badly
+    // (CoreAnimation's fixed_frag_lph_*: 59–60k words, 512 B of spills and 47 registers, compiling for 25–36 s on the
+    // phone; without the preamble 55–60k words, no spill, 23 registers and 6 s). For a large stage the second compile is
+    // therefore the one that will be taken anyway: start without the preamble (ARCTURUS_ENGINE_PREAMBLE=1 keeps the
+    // old attempt-with-preamble behaviour for comparing the two).
+    const bool skipPreamble = theCompiler()->has_preamble && (size >= 16384 && getenv("ARCTURUS_ENGINE_PREAMBLE") == nullptr);
+    if (skipPreamble) theCompiler()->has_preamble = false;
     std::unique_ptr<CompiledStage> with = compileStageOnce(bitcode, size, why, constants, iboBase, known, fbSamples);
-    const bool tryWithoutPreamble = with != nullptr && with->stage.k.pvtmemSize != 0 && theCompiler()->has_preamble;
+    if (skipPreamble) theCompiler()->has_preamble = true;
+    // (the preamble alone is not a reason to compile again: an uber shader keeps its scratch arrays in private memory until
+    // its branches fold, so a nonzero pvtmemSize is not a spill. Only ir3_spill's growth of pvtmem beyond that scratch
+    // asks for the second compile.)
+    const bool tryWithoutPreamble = with != nullptr && !skipPreamble && with->spilled && theCompiler()->has_preamble;
     std::unique_ptr<CompiledStage> chosen;
     if (!tryWithoutPreamble) {
         chosen = std::move(with);
@@ -2069,7 +2163,8 @@ namespace {
 constexpr uint32_t kKernelCacheMagic = 0x4b434d48;   // "HMCK"
 
 // Deterministic .kernel cache filename keyed on compiler build, kernel ABI layout, AIR bitcode, constants, and stageIn.
-std::string kernelCacheName(const void* bitcode, size_t size, const FunctionConstants& constants, const KernelStageInput* stageIn) {
+std::string kernelCacheName(const void* bitcode, size_t size, const FunctionConstants& constants, const KernelStageInput* stageIn,
+                           uint32_t unnormSamplers, const uint32_t* gridGroups, const uint32_t* gridThreads, const uint32_t* gridFullLocal) {
     uint64_t h[2] = {0xcbf29ce484222325ull, 0x84222325cbf29ce4ull};
     auto mix = [&](const void* p, size_t n) {
         for (size_t i = 0; i < n; i++) {
@@ -2081,6 +2176,10 @@ std::string kernelCacheName(const void* bitcode, size_t size, const FunctionCons
     const uint32_t layout[2] = {uint32_t(sizeof(CompiledKernel)), uint32_t(sizeof(Kernel))};
     mix(kCacheBuild, strlen(kCacheBuild));
     mix(layout, sizeof(layout));
+    mix(&unnormSamplers, sizeof(unnormSamplers));
+    if (gridGroups != nullptr) { static const char tag[] = "grid"; mix(tag, sizeof(tag)); mix(gridGroups, 3 * sizeof(uint32_t)); }
+    if (gridThreads != nullptr) mix(gridThreads, 3 * sizeof(uint32_t));
+    if (gridFullLocal != nullptr) mix(gridFullLocal, 3 * sizeof(uint32_t));
     mix(bitcode, size);
     for (const FunctionConstant& c : constants) {
         mix(&c.index, sizeof(c.index));
@@ -2272,12 +2371,14 @@ std::unique_ptr<CompiledKernel> lookupKernelCached(const std::string& name) {
 }
 }  // namespace
 
-std::unique_ptr<CompiledKernel> compileAir(const void* bitcode, size_t size, std::string* why, const FunctionConstants& constants) {
+std::unique_ptr<CompiledKernel> compileAir(const void* bitcode, size_t size, std::string* why, const FunctionConstants& constants,
+                                           uint32_t unnormSamplers, const uint32_t* gridGroups, const uint32_t* gridThreads,
+                                           const uint32_t* gridFullLocal) {
     if (theCompiler() == nullptr) {
-        refuse(why, "ir3 has no compiler for chip 0x06030500");
+        refuse(why, "ir3 has no compiler for chip 0x06010800");
         return nullptr;
     }
-    const std::string name = kernelCacheName(bitcode, size, constants, tStageIn);
+    const std::string name = kernelCacheName(bitcode, size, constants, tStageIn, unnormSamplers, gridGroups, gridThreads, gridFullLocal);
     if (std::unique_ptr<CompiledKernel> k = lookupKernelCached(name)) return k;
     bool enteredInFlight = false;
     {
@@ -2306,7 +2407,7 @@ std::unique_ptr<CompiledKernel> compileAir(const void* bitcode, size_t size, std
         }
     } guard{name, enteredInFlight};
 
-    std::unique_ptr<CompiledKernel> out = compileAirOnce(bitcode, size, why, constants);
+    std::unique_ptr<CompiledKernel> out = compileAirOnce(bitcode, size, why, constants, unnormSamplers, gridGroups, gridThreads, gridFullLocal);
     if (out != nullptr) {
         const std::string cached = stageCacheWritable(name);
         if (!cached.empty()) kernelCacheSave(cached, *out);
@@ -2360,11 +2461,24 @@ std::unique_ptr<CompiledStage> compileStageOnce(const void* bitcode, size_t size
         t.nir->info.num_ssbos += iboBase;
         out->iboBase = iboBase;
     }
+    if (getenv("ARCTURUS_ENGINE_PHASES") != nullptr) {
+        fprintf(stderr, "phase: stage %s (%s), AIR %zu bytes, %zu constant(s) supplied", name.c_str(),
+                t.nir->info.stage == MESA_SHADER_VERTEX ? "VS" : t.nir->info.stage == MESA_SHADER_FRAGMENT ? "FS" : "other", size, constants.size());
+        for (const FunctionConstant& c : constants) {
+            if (c.bits != 0) fprintf(stderr, " %u=%llx", c.index, (unsigned long long)c.bits);
+        }
+        fprintf(stderr, "\n");
+    }
     phase("walks before lowering");
     if (!compileVariant(t, PassOrder::kGraphics, why)) return nullptr;
+    out->spilled = t.spilled;
     phase("compileVariant (NIR, ir3)");
     KernelHome home{out->stage.k, out->words, out->immediates, out->resources, out->name, out->listing};
     if (!fillKernel(t, home, highestSampler, why)) return nullptr;
+    for (const Resource& r : out->resources) {
+        if ((r.kind == Resource::kDeviceBuffer || r.kind == Resource::kConstantBuffer) && r.index < 32 && r.align <= 255)
+            out->stage.bufferAlign[r.index] = std::max<uint8_t>(out->stage.bufferAlign[r.index], uint8_t(r.align));
+    }
     if (!fillStage(t, classes, out->stage, why)) return nullptr;
     phase("fillKernel, fillStage");
     // the fetch slots lowerFbRead made: sampled 2D floats the draw fills with the targets (2D multisample ones, read a
@@ -2531,11 +2645,37 @@ std::unique_ptr<CompiledProgram> linkProgram(std::shared_ptr<CompiledStage> vs, 
         if (V.pointSizeRegid != a6xx::kRegidNone) {
             ir3_link_add(&ml, VARYING_SLOT_PSIZ, uint8_t(V.pointSizeRegid), 0x1, uint8_t(ml.max_loc));
         }
+        // ... and the clip/cull distances (tu_pipeline.cc:949-961), which turnip adds after that too
+        {
+            uint32_t cc = V.clipMask | V.cullMask;
+            auto regOf = [&](uint8_t slot) -> uint32_t {
+                for (uint32_t i = 0; i < V.numOutputs; i++)
+                    if (V.outputs[i].slot == slot) return V.outputs[i].regid;
+                return a6xx::kRegidNone;
+            };
+            if ((cc & 0xf) != 0 && ml.clip0_loc == 0xff) {
+                uint32_t r = regOf(17);
+                if (r != a6xx::kRegidNone) {
+                    ml.clip0_loc = uint8_t(ml.max_loc);
+                    ir3_link_add(&ml, 17, uint8_t(r), uint8_t(cc & 0xf), uint8_t(ml.max_loc));
+                    memcpy(ml.varmask, varmask, sizeof varmask);
+                }
+            }
+            if ((cc >> 4) != 0 && ml.clip1_loc == 0xff) {
+                uint32_t r = regOf(18);
+                if (r != a6xx::kRegidNone) {
+                    ml.clip1_loc = uint8_t(ml.max_loc);
+                    ir3_link_add(&ml, 18, uint8_t(r), uint8_t(cc >> 4), uint8_t(ml.max_loc));
+                    memcpy(ml.varmask, varmask, sizeof varmask);
+                }
+            }
+        }
         const Linkage& l = out->program.link;
         std::string differs;
         if (ml.cnt != l.cnt) differs = "cnt " + std::to_string(l.cnt) + " vs Mesa's " + std::to_string(ml.cnt);
         else if (ml.max_loc != l.maxLoc) differs = "maxLoc " + std::to_string(l.maxLoc) + " vs Mesa's " + std::to_string(ml.max_loc);
         else if (positionLoc != l.positionLoc) differs = "positionLoc " + std::to_string(l.positionLoc) + " vs Mesa's " + std::to_string(positionLoc);
+        else if (ml.clip0_loc != l.clip0Loc || ml.clip1_loc != l.clip1Loc) differs = "clip locations";
         for (uint32_t i = 0; differs.empty() && i < 4; i++) {
             if (varmask[i] != l.varmask[i]) differs = "varmask[" + std::to_string(i) + "]";
         }

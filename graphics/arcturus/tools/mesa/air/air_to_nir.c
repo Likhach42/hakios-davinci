@@ -1716,6 +1716,7 @@ enum air_sysval {
    AIR_SV_THREADS_PER_TG, AIR_SV_TGS_PER_GRID, AIR_SV_THREAD_INDEX_TG,
    AIR_SV_THREADS_PER_GRID, AIR_SV_SIMD_LANE, AIR_SV_SIMD_INDEX, AIR_SV_SIMD_WIDTH,
    AIR_SV_SIMDS_PER_TG, AIR_SV_POSITION_IN_PATCH, AIR_SV_PATCH_ID,
+   AIR_SV_QUAD_LANE,
 };
 
 static const struct { const char *key; enum air_sysval sv; } sysvals[] = {
@@ -1742,15 +1743,27 @@ static const struct { const char *key; enum air_sysval sv; } sysvals[] = {
     * CS_MiniClusterCompaction take it as an input) */
    { "air.thread_execution_width", AIR_SV_SIMD_WIDTH },
    { "air.simdgroups_per_threadgroup", AIR_SV_SIMDS_PER_TG },
+   { "air.thread_index_in_quadgroup", AIR_SV_QUAD_LANE },
    /* a post-tessellation vertex function's: where in its patch the vertex lies
     * (barycentric for a triangle, (u, v) for a quad) and which patch */
    { "air.position_in_patch", AIR_SV_POSITION_IN_PATCH },
    { "air.patch_id", AIR_SV_PATCH_ID },
 };
 
+/* thread_position_in_grid of a nonuniform-grid piece: hardware workgroup id times the piece's local size, the local
+ * id, and the piece's pixel origin (in the base_workgroup_id driver param, which is zero for ordinary dispatches) */
+static nir_def *
+grid_piece_gid(struct air_ctx *c)
+{
+   nir_def *g = nir_imul(&c->b, nir_load_workgroup_id(&c->b), nir_load_workgroup_size(&c->b));
+   g = nir_iadd(&c->b, g, nir_load_local_invocation_id(&c->b));
+   return nir_iadd(&c->b, g, nir_load_base_workgroup_id(&c->b, 32));
+}
+
 static nir_def *
 load_sysval(struct air_ctx *c, enum air_sysval sv)
 {
+   const struct air_to_nir_options *o = c->options;
    switch (sv) {
    case AIR_SV_VERTEX_ID: return nir_load_vertex_id(&c->b);
    /* Metal's instance id counts from the base instance, GL's does not */
@@ -1762,13 +1775,25 @@ load_sysval(struct air_ctx *c, enum air_sysval sv)
    case AIR_SV_SAMPLE_ID: return nir_load_sample_id(&c->b);
    case AIR_SV_SAMPLE_MASK_IN: return nir_load_sample_mask_in(&c->b);
    case AIR_SV_POINT_COORD: return nir_load_point_coord(&c->b);
-   case AIR_SV_THREAD_POS_GRID: return nir_load_global_invocation_id(&c->b, 32);
+   case AIR_SV_THREAD_POS_GRID:
+      if (o != NULL && o->grid_threads != NULL) return grid_piece_gid(c);
+      return nir_load_global_invocation_id(&c->b, 32);
    case AIR_SV_THREAD_POS_TG: return nir_load_local_invocation_id(&c->b);
-   case AIR_SV_TG_POS_GRID: return nir_load_workgroup_id(&c->b);
+   case AIR_SV_TG_POS_GRID:
+      if (o != NULL && o->grid_full_local != NULL) {
+         nir_def *full = nir_imm_uvec3_intN(&c->b, o->grid_full_local[0], o->grid_full_local[1], o->grid_full_local[2], 32);
+         return nir_udiv(&c->b, grid_piece_gid(c), full);
+      }
+      return nir_load_workgroup_id(&c->b);
    case AIR_SV_THREADS_PER_TG: return nir_load_workgroup_size(&c->b);
-   case AIR_SV_TGS_PER_GRID: return nir_load_num_workgroups(&c->b);
+   case AIR_SV_TGS_PER_GRID:
+      if (o != NULL && o->grid_groups != NULL)
+         return nir_imm_uvec3_intN(&c->b, o->grid_groups[0], o->grid_groups[1], o->grid_groups[2], 32);
+      return nir_load_num_workgroups(&c->b);
    case AIR_SV_THREAD_INDEX_TG: return nir_load_local_invocation_index(&c->b);
    case AIR_SV_THREADS_PER_GRID:
+      if (o != NULL && o->grid_threads != NULL)
+         return nir_imm_uvec3_intN(&c->b, o->grid_threads[0], o->grid_threads[1], o->grid_threads[2], 32);
       return nir_imul(&c->b, nir_load_num_workgroups(&c->b), nir_load_workgroup_size(&c->b));
    case AIR_SV_SIMD_LANE: return nir_load_subgroup_invocation(&c->b);
    case AIR_SV_SIMD_INDEX: return nir_load_subgroup_id(&c->b);
@@ -1779,6 +1804,7 @@ load_sysval(struct air_ctx *c, enum air_sysval sv)
     * to a constant whenever the workgroup size is one (ir3_nir.c).
     */
    case AIR_SV_SIMDS_PER_TG: return nir_load_num_subgroups(&c->b);
+   case AIR_SV_QUAD_LANE: return nir_iand_imm(&c->b, nir_load_subgroup_invocation(&c->b), 3);
    case AIR_SV_POSITION_IN_PATCH: return nir_load_tess_coord(&c->b);
    case AIR_SV_PATCH_ID: return nir_load_primitive_id(&c->b);
    }
@@ -1854,8 +1880,10 @@ add_resource(struct air_ctx *c, enum air_resource_kind kind, unsigned index, uns
                index, name ? name : "unnamed");
    }
 
+   uint64_t ralign = 0;
+   md_key_int(node, "air.arg_type_align_size", &ralign);
    info->resources[info->num_resources] = (struct air_resource) {
-      .kind = kind, .index = index, .size = size, .read = read, .write = write,
+      .kind = kind, .index = index, .size = size, .align = (unsigned)ralign, .read = read, .write = write,
       .param = param,
       .name = name,
       .type_name = md_key_str(node, "air.arg_type_name"),
@@ -3193,13 +3221,20 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
       bool write = md_key(node, "air.write") >= 0 || md_key(node, "air.read_write") >= 0;
       /* A texture the shader writes is an image to Gallium, with its own
        * binding space; one it only samples or reads is a sampler view.
+       * A read-only cube is the exception: the TP's texel fetch has no
+       * cube-coordinate form here (the face is a third coordinate the image
+       * path takes), so a texturecube<T, access::read> is bound as the
+       * read-only image its face-addressed load names.
        */
+      const char *tname = md_key_str(node, "air.arg_type_name");
+      bool read_cube = read && !write && !sample && tname && strstr(tname, "cube");
+      bool image = write || read_cube;
       struct air_ptr p = {
          .class = AIR_PTR_TEXTURE,
          .binding = index,
-         .is_image = write,
+         .is_image = image,
       };
-      struct air_resource *r = add_resource(c, write ? AIR_RESOURCE_IMAGE : AIR_RESOURCE_TEXTURE, index, 0,
+      struct air_resource *r = add_resource(c, image ? AIR_RESOURCE_IMAGE : AIR_RESOURCE_TEXTURE, index, 0,
                                             sample || read, write, param, node);
       c->params[param] = air_val_ptr(c, p);
       return note_computed_location(c, node, param, r);
@@ -3595,29 +3630,34 @@ translate_output(struct air_ctx *c, const struct air_md *node, unsigned field,
       return air_error(c, "interface: an output with no key this translator knows");
    }
 
-   /* An output whose type is not a number has no varying here, and until this
-    * was checked it got one anyway: an `air.clip_distance` output arrives as
-    * an ARRAY of float, and air_type_scalar has no answer for an array, so the
-    * varying was declared with whatever air_nir_bit_size made of that. NIR's
-    * own form is an output of several slots, which this frontend does not
-    * build, so it is refused by name instead.
-    *
-    * The length is in the message because it decides how much work closing
-    * this is, and the measured length is not the one the general case
-    * suggests: over all 86 of Resident Evil 4's modules that stop here --
-    * every one a vertex shader -- the member is `[1 x float]`, an array of
-    * exactly ONE, and Metal's own `air.arg_type_name` on the node says
-    * `float`. So there is no module in reach that declares two clip planes,
-    * and the shape that is actually in the way is an array of one, which is a
-    * scalar wearing a bracket. Closing that is two things and not one: this
-    * declaration would take the element type, and emit_return would have to
-    * store elems[0] of a one-element aggregate instead of skipping a field
-    * that is not an AIR_VAL_SSA -- which is what silently drops the plane
-    * today. It is left refused rather than half built, because a clip distance
-    * that is written to nothing is a shader that draws without the clipping it
-    * asked for, and nothing in this tree can check a vertex clip distance
-    * numerically.
-    */
+   /* Clip distances arrive as an ARRAY of 1..4 floats (or a scalar).  They all live in one
+    * varying slot: VARYING_SLOT_CLIP_DIST0's first N components, mapped to the clip planes
+    * the hardware reads through VPC_VS_CLIP_CNTL.  A one-element array is a scalar wearing
+    * brackets; larger ones become a floatN varying. */
+   struct air_type clipvec;
+   if (location == VARYING_SLOT_CLIP_DIST0) {
+      if (t->kind == AIR_TYPE_ARRAY) {
+         if (t->count < 1 || t->count > 4 || !t->elem || t->elem->kind != AIR_TYPE_FLOAT)
+            return air_error(c, "interface: an output (%s) of %u clip distances: 1 to 4 floats are served",
+                             name ? name : "unnamed", (unsigned)t->count);
+         c->nir->info.clip_distance_array_size =
+            MAX2((unsigned)c->nir->info.clip_distance_array_size, (unsigned)t->count);
+         if (t->count == 1)
+            t = t->elem;
+         else {
+            memset(&clipvec, 0, sizeof(clipvec));
+            clipvec.kind = AIR_TYPE_VECTOR;
+            clipvec.count = t->count;
+            clipvec.elem = t->elem;
+            t = &clipvec;
+         }
+      } else if (t->kind != AIR_TYPE_FLOAT) {
+         return air_error(c, "interface: a clip distance output (%s) that is not a float", name ? name : "unnamed");
+      } else {
+         c->nir->info.clip_distance_array_size = MAX2((unsigned)c->nir->info.clip_distance_array_size, 1u);
+      }
+   }
+
    if (t->kind == AIR_TYPE_ARRAY || t->kind == AIR_TYPE_STRUCT) {
       const char *tn = md_key_str(node, "air.arg_type_name");
       if (t->kind == AIR_TYPE_ARRAY)
@@ -3964,14 +4004,16 @@ translate_cast(struct air_ctx *c, const struct air_inst *in)
          return true;
       }
    }
-   if (in->sub == AIR_CAST_BITCAST && dt->kind == AIR_TYPE_POINTER) {
+   if ((in->sub == AIR_CAST_BITCAST || in->sub == AIR_CAST_ADDRSPACECAST) &&
+       dt->kind == AIR_TYPE_POINTER && st->kind == AIR_TYPE_POINTER) {
       struct air_val *v = air_get(c, in->operands[0]);
       if (v && v->kind == AIR_VAL_PTR_SELECT) {
          air_set(c, &in->base, retype_choice(c, v, dt->elem));
          return true;
       }
       if (!v || v->kind != AIR_VAL_PTR)
-         return air_error(c, "instruction: a bitcast of something that is not a pointer");
+         return air_error(c, "instruction: a %s of something that is not a pointer",
+                          in->sub == AIR_CAST_BITCAST ? "bitcast" : "addrspacecast");
       struct air_ptr p = v->ptr;
       p.pointee = dt->elem;
       air_set(c, &in->base, air_val_ptr(c, p));
@@ -5120,6 +5162,27 @@ emit_return(struct air_ctx *c, const struct air_inst *in)
       for (unsigned i = 0; i < v->num_elems; i++) {
          if (!c->outputs[i].var)
             return air_error(c, "interface: field %u of the result has no output", i);
+         /* an array output (clip distances): its aggregate's elements become one vector */
+         struct air_val *fv = v->elems[i];
+         const struct air_type *ft = rt->members[i];
+         nir_def *forced = NULL;
+         if (ft != NULL && ft->kind == AIR_TYPE_ARRAY && fv != NULL && fv->kind == AIR_VAL_AGG &&
+             fv->num_elems == (unsigned)ft->count) {
+            if (ft->count == 1) {
+               fv = fv->elems[0];
+               while (fv != NULL && fv->kind == AIR_VAL_AGG && fv->num_elems == 1) fv = fv->elems[0];
+            } else if (ft->count <= 4) {
+               nir_def *el[4] = { NULL, NULL, NULL, NULL };
+               bool ok = true;
+               for (unsigned k = 0; k < ft->count && ok; k++) {
+                  struct air_val *e = fv->elems[k];
+                  while (e != NULL && e->kind == AIR_VAL_AGG && e->num_elems == 1) e = e->elems[0];
+                  if (e == NULL || e->kind != AIR_VAL_SSA) ok = false;
+                  else el[k] = e->def;
+               }
+               if (ok) forced = nir_vec(&c->b, el, (unsigned)ft->count);
+            }
+         }
          /* A POSITION left undefined: Metal's own specialiser makes such a vertex
           * function of VFX's custom_mesh_vert for a mesh with no positions
           * (has_vertex_position false) -- the 11 696 bytes it hands the driver
@@ -5128,16 +5191,16 @@ emit_return(struct air_ctx *c, const struct air_inst *in)
           * position register cannot be linked at all (link.cpp), and VFX loses the
           * material with it. Zero is the one position that draws nothing: w = 0
           * is outside every clip volume. */
-         if ((!v->elems[i] || v->elems[i]->kind != AIR_VAL_SSA ||
-              v->elems[i]->def->parent_instr->type == nir_instr_type_undef) &&
+         if ((!fv || fv->kind != AIR_VAL_SSA ||
+              fv->def->parent_instr->type == nir_instr_type_undef) &&
              c->nir->info.stage == MESA_SHADER_VERTEX &&
              c->outputs[i].var->data.location == VARYING_SLOT_POS) {
             nir_store_var(&c->b, c->outputs[i].var, nir_imm_zero(&c->b, 4, 32), 0xf);
             continue;
          }
-         if (!v->elems[i] || v->elems[i]->kind != AIR_VAL_SSA)
+         if (forced == NULL && (!fv || fv->kind != AIR_VAL_SSA))
             continue; /* a field left undef is a target nothing writes */
-         nir_def *d = v->elems[i]->def;
+         nir_def *d = forced != NULL ? forced : fv->def;
          if (io_is_boolean(rt->members[i]) && d->bit_size == 1)
             d = nir_b2iN(&c->b, d, 32);   /* see io_is_boolean */
          /* a layer or viewport index written as a uchar or ushort (VFX's
@@ -6993,20 +7056,7 @@ resolve_pointer_phi(struct air_ctx *c, const struct air_inst *in, const bool *li
    bool carried = false;   /* an operand over a loop edge, or offsets same_ptr cannot equate */
    bool nullable = false;  /* an operand that is `null` */
    for (unsigned k = 0; k < in->num_operands; k++) {
-      if (!in->targets[k] || !live[in->targets[k]->index])
-         continue;
-      /* AND THE EDGE, not just the block. A block whose branch folded still
-       * EXECUTES -- it is live -- but one of its two edges does not exist, and
-       * a phi on the far side of the one that does not must not count the
-       * operand arriving over it. Getting this wrong is not academic: it is
-       * exactly what the fifteen texture phis of fixed_frag_lph_cph look like,
-       * where `br i1 %144, label %null, label %join` folds to the null side
-       * and `%join`'s phi still saw an operand from the branching block. The
-       * refusal then said "a phi between pointers that name different places"
-       * about a shader that names one.
-       */
-      int taken = taken_succ[in->targets[k]->index];
-      if (taken >= 0 && taken != (int)my_block)
+      if (!in->targets[k])
          continue;
       if (undef_operand(in->operands[k]))
          continue;
@@ -7021,6 +7071,28 @@ resolve_pointer_phi(struct air_ctx *c, const struct air_inst *in, const bool *li
          nullable = true;
          continue;
       }
+      /* An operand from a block not visited yet is a back edge of a loop (reverse post
+       * order visits the header first): carried, like an operand whose value is not in
+       * the table yet below. Skipping it instead made a pointer advanced round a loop
+       * resolve to its entry value alone -- MPSImageHistogram's RGB kernel's
+       * `histogram += histogram_entries` phi, so all three channels wrote one buffer. */
+      if (!live[in->targets[k]->index]) {
+         carried = true;
+         continue;
+      }
+      /* AND THE EDGE, not just the block. A block whose branch folded still
+       * EXECUTES -- it is live -- but one of its two edges does not exist, and
+       * a phi on the far side of the one that does not must not count the
+       * operand arriving over it. Getting this wrong is not academic: it is
+       * exactly what the fifteen texture phis of fixed_frag_lph_cph look like,
+       * where `br i1 %144, label %null, label %join` folds to the null side
+       * and `%join`'s phi still saw an operand from the branching block. The
+       * refusal then said "a phi between pointers that name different places"
+       * about a shader that names one.
+       */
+      int taken = taken_succ[in->targets[k]->index];
+      if (taken >= 0 && taken != (int)my_block)
+         continue;
       struct hash_entry *e = _mesa_hash_table_search(c->values, in->operands[k]);
       if (!e) {
          carried = true;   /* over a loop edge: stored, and checked, when the edge is */

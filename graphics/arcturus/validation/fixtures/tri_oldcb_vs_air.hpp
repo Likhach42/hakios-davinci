@@ -31,6 +31,7 @@ constexpr Stage tri_oldcb_vs_air = {
         /* .maxReg = */ 1,
         /* .maxHalfReg = */ -1,
         /* .doubleThreadsize = */ false,
+        /* .subgroup32 = */ false,
         /* .mergedRegs = */ true,
         /* .earlyPreamble = */ false,
         /* .branchstackHw = */ 0,
