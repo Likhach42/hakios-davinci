@@ -8,6 +8,7 @@
 #include "tlmm_model.h"
 #include "cmd_db_image.h"
 
+int hakios_bt_state;                   /* bt_host.c defines it in the kernel; the test only brought bt_uart.c */
 static const struct hakios_board *b;
 static struct spmi_peripheral en;
 /* "second_bus": the enable GPIO on the second bus of a version 7 arbiter, and a GPIO at its address on the first */
@@ -16,9 +17,9 @@ static struct spmi_peripheral namesake;
 static unsigned namesake_reads;
 static uint32_t engine[0x1000], clocks[0x60000 / 4];
 static unsigned touches, mappings, unexpected, pmic_reads, tx_commands, read_starts, rpmh_count;
-static unsigned loopbacks, rx_cancels;
+static unsigned configs, rx_cancels;
 static unsigned rpmh_locks, spmi_locks, lock_at_return, power_steps;
-static bool in_return, silent, wrong_protocol, stuck_clock, stuck_tx, bad_reset, short_version, cc_version, garbled;
+static bool in_return, silent, wrong_protocol, stuck_clock, stuck_tx, bad_reset, short_version, cc_version;
 /* the engine's clocks off until the driver votes for them, and its registers read meanwhile (none is to be: such a read
  * can hang the bus); the engine's command cancelled or aborted, and started */
 static bool clocks_off_until_voted;
@@ -57,7 +58,7 @@ firmware_files(void)
 }
 static unsigned fw_now, segments_seen, answers_given;
 static int refuse_segment = -1;
-static bool firmware_done, reset_unanswered;
+static bool firmware_done, reset_unanswered, fast_uart;
 
 static uint8_t tx[1100], rx[2048];
 static unsigned tx_size, rx_size, rx_pos, fifo_words, done_after;
@@ -106,10 +107,11 @@ peer(void)
 {
 	static const uint8_t reset_cmd[] = { 1, 3, 0x0c, 0 };
 	static const uint8_t ver_cmd[] = { 1, 0, 0xfc, 1, 0x19 };
+	static const uint8_t baud_cmd[] = { 1, 0x48, 0xfc, 1, 17 };       /* QCA_SET_BAUDRATE to 3200000 */
 	static const uint8_t reset_evt[] = { 4, 0x0e, 4, 1, 3, 0x0c, 0 };
 	static const uint8_t version[] = { 4, 0xff, 14, 0, 2, 0x50, 0x77, 0, 0, 0x34, 0x12, 0x78, 0x56, 0x44, 0x33, 0x22, 0x11 };
 	static const uint8_t complete[] = { 4, 0x0e, 16, 1, 0, 0xfc, 0, 0x50, 0x77, 0, 0, 0x34, 0x12, 0x78, 0x56, 0x44, 0x33, 0x22, 0x11 };
-	bool loopback = (engine[0x22c / 4] & 1) != 0;
+
 	if (tx_size >= 6 && tx[0] == 1 && tx[1] == 0x00 && tx[2] == 0xfc && tx[4] == 0x1e) {
 		/* a segment of the firmware: kept as the file it is part of, answered when the file's mode or its end says */
 		unsigned length = tx[5];
@@ -158,38 +160,34 @@ peer(void)
 		done_after = tx_size;
 		return;
 	}
-	if (loopback) {
-		static const uint8_t probe[] = { 0x55, 0xa5, 0x0f, 0xf0, 0x3c };
-		loopbacks++;
-		CHECK(tx_size == sizeof(probe) && !memcmp(tx, probe, sizeof(probe)), "exact internal loopback probe");
-		CHECK(engine[0x22c / 4] == 3, "TX/RX and RFR/CTS loopback enabled");
-	}
-	CHECK(loopbacks >= 1 && loopbacks <= 4, "one probe per UART configuration");
-	CHECK(read_starts == 2 * loopbacks - loopback, "RX setup and loopback restart before TX (%u)", read_starts);
-	CHECK(rx_cancels == 2 * loopbacks - 1 - loopback, "RX cancelled after probe and between configurations (%u)", rx_cancels);
-	CHECK(engine[0x25c / 4] == (loopbacks % 2 ? 0u : 2u) && engine[0x2ac / 4] == 0,
-	    "CTS/RTS enabled in first/third configuration, CTS ignored in second/fourth");
-	CHECK(engine[0x48 / 4] == (loopbacks <= 2 ? 0x41u : 0x21u) && engine[0x4c / 4] == engine[0x48 / 4],
-	    "16x sampling first, then 32x");
-	CHECK(engine[0x268 / 4] == 8 && engine[0x28c / 4] == 8 && !engine[0x26c / 4] &&
-	    !engine[0x280 / 4] && !engine[0x2a4 / 4] && !engine[0x2a8 / 4] &&
-	    (loopback || !engine[0x22c / 4]) && engine[0x294 / 4] == 160, "UART 8N1, loopback disabled for HCI, stale count");
-	CHECK(!(engine[0x258 / 4] & 1) && !engine[0xe18 / 4] && engine[0x810 / 4] == ((engine[0xe28 / 4] >> 16) & 0x3f) - 3 &&
-	    engine[0x814 / 4] == ((engine[0xe28 / 4] >> 16) & 0x3f) - 2 && !engine[0x80c / 4], "FIFO mode/watermarks");
-	for (unsigned i = 0; i < 4; i++) {
-		CHECK(model.cfg[b->bluetooth.uart_pins[i]] == (uint32_t)b->bluetooth.uart_function << 2, "board UART pin function");
-	}
-	if (loopback) {
-		/* Internal engine loopback works even when the external controller is silent. */
-		memcpy(rx, tx, tx_size);
-		rx[2] ^= garbled ? 0xff : 0;    /* (loopback_garbled: a byte comes back changed) */
-		rx_size = tx_size;
+	if (tx_size == sizeof(baud_cmd) && memcmp(tx, baud_cmd, sizeof(baud_cmd)) == 0) {
+		/* the baud command itself has no event waited for: the controller just changes rate */
+		CHECK(!fast_uart && configs == 1 && tx_commands == 2, "one baud switch, after reset and the first getver");
+		fast_uart = true;
+		rx_size = 0;
 		rx_pos = 0;
 		engine[0x610 / 4] = stuck_tx ? 0 : 1;
 		return;
 	}
-	if (++tx_commands == loopbacks) {
-		CHECK(tx_size == sizeof(reset_cmd) && !memcmp(tx, reset_cmd, sizeof(reset_cmd)), "exact H4 reset");
+	if (tx_size == sizeof(reset_cmd) && memcmp(tx, reset_cmd, sizeof(reset_cmd)) == 0) {
+		unsigned clk_div = sw_low ? 0x21u : 0x41u;
+
+		configs++;
+		tx_commands++;
+		CHECK(configs <= 2, "no more than two configurations (%u)", configs);
+		CHECK(read_starts == configs, "one RX start per configuration (%u, %u)", read_starts, configs);
+		CHECK(rx_cancels == configs - 1, "RX cancelled only between configurations (%u, %u)", rx_cancels, configs);
+		CHECK(engine[0x25c / 4] == (configs % 2 ? 0u : 2u) && engine[0x2ac / 4] == 0,
+		    "CTS/RTS enabled in the first configuration, CTS ignored in the second");
+		CHECK(engine[0x48 / 4] == clk_div && engine[0x4c / 4] == engine[0x48 / 4], "sampling from the wrapper's version");
+		CHECK(engine[0x268 / 4] == 8 && engine[0x28c / 4] == 8 && !engine[0x26c / 4] &&
+		    !engine[0x280 / 4] && !engine[0x2a4 / 4] && !engine[0x2a8 / 4] &&
+		    !engine[0x22c / 4] && engine[0x294 / 4] == 160, "UART 8N1, loopback disabled, stale count");
+		CHECK(!(engine[0x258 / 4] & 1) && !engine[0xe18 / 4] && engine[0x810 / 4] == 2 &&
+		    engine[0x814 / 4] == ((engine[0xe28 / 4] >> 16) & 0x3f) - 2 && !engine[0x80c / 4], "FIFO mode/watermarks");
+		for (unsigned i = 0; i < 4; i++) {
+			CHECK(model.cfg[b->bluetooth.uart_pins[i]] == (uint32_t)b->bluetooth.uart_function << 2, "board UART pin function");
+		}
 		memcpy(rx, reset_evt, sizeof(reset_evt));
 		rx_size = sizeof(reset_evt);
 		if (bad_reset) {
@@ -198,8 +196,25 @@ peer(void)
 		if (not_an_event) {
 			rx[0] = 2;              /* (an ACL data packet's type where the reset's event was to come) */
 		}
-	} else {
-		CHECK(tx_size == sizeof(ver_cmd) && !memcmp(tx, ver_cmd, sizeof(ver_cmd)), "exact H4 EDL_PATCH_GETVER");
+		rx_pos = 0;
+		if (silent) {
+			rx_size = 0;
+		}
+		engine[0x610 / 4] = stuck_tx ? 0 : 1;
+		return;
+	}
+	if (tx_size == sizeof(ver_cmd) && memcmp(tx, ver_cmd, sizeof(ver_cmd)) == 0) {
+		if (fast_uart) {
+			/* getver at the new rate: answered plainly; fault injections belong to the first one */
+			tx_commands++;
+			memcpy(rx, version, sizeof(version));
+			rx_size = sizeof(version);
+			rx_pos = 0;
+			engine[0x610 / 4] = 1;
+			return;
+		}
+		CHECK(configs == 1, "the version asked once a configuration has answered");
+		tx_commands++;
 		rx_size = cc_version ? sizeof(complete) : sizeof(version);
 		memcpy(rx, cc_version ? complete : version, rx_size);
 		if (short_version) {
@@ -228,12 +243,14 @@ peer(void)
 			memcpy(rx, reset_evt, sizeof(reset_evt));
 			rx_size += sizeof(reset_evt);
 		}
+		rx_pos = 0;
+		if (silent) {
+			rx_size = 0;
+		}
+		engine[0x610 / 4] = stuck_tx ? 0 : 1;
+		return;
 	}
-	rx_pos = 0;
-	if (silent) {
-		rx_size = 0;
-	}
-	engine[0x610 / 4] = stuck_tx ? 0 : 1;
+	CHECK(false, "unexpected packet of %u bytes", tx_size);
 }
 
 /* the driver's votes for the engine's clocks are all in the GCC's vote register */
@@ -560,16 +577,25 @@ packing_and_clock(void)
 	/* Recompute Linux geni_se_config_packing(8, 4, false, true, true):
 	 * start index [9:5], direction [4], length-1 [3:1], final vector stop [0]. */
 	for (unsigned i = 0; i < 4; i++) {
-		uint32_t vector = ((7 + i * 8) << 5) | (7 << 1) | (i == 3);
+		uint32_t vector = ((i * 8) << 5) | (7 << 1) | (i == 3);
 		cfg[i / 2] |= vector << ((i % 2) * 10);
 	}
 	CHECK(engine[0x260 / 4] == cfg[0] && engine[0x264 / 4] == cfg[1] &&
 	    engine[0x284 / 4] == cfg[0] && engine[0x288 / 4] == cfg[1], "LSB-first 8-bit packing");
 	unsigned cmd = b->bluetooth.clock_source / 4;
 	CHECK(clocks[cmd + 1] == (1 | 6 << 8 | 2 << 12), "RCG parent/HID/MND");
-	CHECK(clocks[cmd + 2] == 384 && clocks[cmd + 3] == ((~(15625u - 384)) & 0xffff) &&
-	    clocks[cmd + 4] == ((~15625u) & 0xffff), "16-bit M/N/D");
-	CHECK(engine[0x48 / 4] == 0x41u && engine[0x4c / 4] == engine[0x48 / 4], "first configuration uses 16x sampling regardless of wrapper version");
+	if (fast_uart) {
+		unsigned sampling = sw_low ? 32u : 16u;
+		uint32_t div = 102400000u / (3200000u * sampling);
+
+		CHECK(clocks[cmd + 2] == 128 && clocks[cmd + 3] == ((~(375u - 128)) & 0xffff) &&
+		    clocks[cmd + 4] == ((~375u) & 0xffff), "102.4 MHz M/N/D for 3.2 Mbit/s");
+		CHECK(engine[0x48 / 4] == ((div << 4) | 1) && engine[0x4c / 4] == engine[0x48 / 4], "divider at 3.2 Mbit/s");
+	} else {
+		CHECK(clocks[cmd + 2] == 384 && clocks[cmd + 3] == ((~(15625u - 384)) & 0xffff) &&
+		    clocks[cmd + 4] == ((~15625u) & 0xffff), "16-bit M/N/D");
+		CHECK(engine[0x48 / 4] == (sw_low ? 0x21u : 0x41u) && engine[0x4c / 4] == engine[0x48 / 4], "sampling from the wrapper version");
+	}
 }
 
 /* the firmware: each file whole and in order, answered as its mode says, then the reset; or none at bt_fw=0 */
@@ -595,7 +621,7 @@ firmware_checks(const char *scenario)
 
 		CHECK(reset != NULL && strstr(reset, "H4 event +0: 04 0e 04 01 03 0c 00") != NULL, "its answer read after it: %s", log_text);
 	}
-	CHECK(handed != NULL && tx_commands == 2, "then handed to Darwin");
+	CHECK(handed != NULL && tx_commands == (fast_uart ? 3u : 2u), "then handed to Darwin");
 }
 
 /* what the controller is to say next: these bytes in the RX FIFO */
@@ -683,11 +709,11 @@ main(int argc, char **argv)
 {
 	static const char *const scenarios[] = { "off", "zero", "no_feature", "invalid_mode", "look", "wrong_protocol", "unsupported_arbiter", "full",
 	    "silent", "quiesce", "clock_timeout", "rcg_timeout", "tx_timeout", "bad_reset", "short_version", "cc_version", "rx_error", "coalesced", "old_wrapper",
-	    "loopback_garbled", "not_vrm", "missing_resource", "enable_not_ours", "enable_not_gpio", "mv_gpio", "tx_fifo_busy",
+	    "not_vrm", "missing_resource", "enable_not_ours", "enable_not_gpio", "mv_gpio", "tx_fifo_busy",
 	    "not_an_event", "darwins", "not_darwins", "firmware", "firmware_elf", "firmware_refused", "firmware_missing", "firmware_rom",
 	    "firmware_junk", "firmware_no_reset",
 	    "fifo_narrow", "fifo_shallow", "fifo_four", "rx_shallow", "rx_four", "shortest_version", "short_complete", "other_first",
-	    "last_word_four", "no_mapping", "clocks_off", "look_clocks_off", "second_bus", "clocks_twice" };
+	    "last_word_four", "no_mapping", "clocks_off", "look_clocks_off", "second_bus", "clocks_twice", "high_speed", "high_speed_fw" };
 	if (argc < 2) {
 		for (unsigned i = 0; i < sizeof(scenarios) / sizeof(scenarios[0]); i++) {
 			puts(scenarios[i]);
@@ -761,7 +787,6 @@ main(int argc, char **argv)
 		rcg_stuck = !strcmp(scenario, "rcg_timeout");
 		stuck_tx = !strcmp(scenario, "tx_timeout");
 		bad_reset = !strcmp(scenario, "bad_reset");
-		garbled = !strcmp(scenario, "loopback_garbled");
 		short_version = !strcmp(scenario, "short_version");
 		cc_version = !strcmp(scenario, "cc_version");
 		rx_error = !strcmp(scenario, "rx_error");
@@ -799,6 +824,13 @@ main(int argc, char **argv)
 				memcpy(fw[0].file, "\x7f" "ELF\x02\x01\x01", 7);
 				fw[0].mode = 0;
 			}
+		}
+		if (!strcmp(scenario, "high_speed")) { boot_args = "bt=2 bt_fw=0"; }
+		if (!strcmp(scenario, "high_speed_fw")) { boot_args = "bt=2"; }
+		char argbuf[64];
+		if (strcmp(scenario, "high_speed") != 0 && strcmp(scenario, "high_speed_fw") != 0) {
+			snprintf(argbuf, sizeof(argbuf), "%s bt_baud=115200", boot_args);
+			boot_args = argbuf;
 		}
 		if (!strcmp(scenario, "not_darwins")) { start_error = ENXIO; }
 		run();
@@ -841,29 +873,23 @@ main(int argc, char **argv)
 			CHECK(logged("bring-up stopped; powering down") && !logged("identification complete"), "failure is explicit: %s", log_text);
 			CHECK(!en.reg[0x44], "failure powers down");
 			if (silent) {
-				CHECK(loopbacks == 4 && tx_commands == 4 && logged("reset response timed out"), "silent controller tries all four configurations without getver");
-				CHECK(read_starts == 8 && rx_cancels == 7, "four RX setups, four loopback restarts, seven cancels");
-				CHECK(logged("loopback: 5 of 5 bytes back, the same"), "internal loopback succeeds with silent controller");
+				CHECK(configs == 2 && tx_commands == 2 && logged("reset response timed out"), "silent controller tries both flow configurations without getver");
+				CHECK(read_starts == 2 && rx_cancels == 1, "two RX setups, one cancel between them");
 			}
 			if (not_an_event) {
-				CHECK(logged("unexpected H4 packet type 0x2"), "a packet that is not an event is said: %s", log_text);
+				CHECK(logged("skipped byte 0x2 before an H4 event"), "a byte that is not an event is said: %s", log_text);
 			}
 			if (short_version) {
 				CHECK(logged("version response too short (7 bytes)"), "how short, said: %s", log_text);
 			}
 		} else {
 			CHECK(logged("product id 0x7750, patch version 0x1234, ROM version 0x5678, SoC id 0x11223344"), "decoded version: %s", log_text);
-			CHECK(logged("identification complete") && tx_commands == 2, "both commands completed");
-			CHECK(!strncmp(scenario, "firmware", 8) || segments_seen == 0, "no firmware sent but at bt=2 (%u segments)", segments_seen);
+			CHECK(logged("identification complete") && tx_commands == (fast_uart ? 3u : 2u), "all commands completed (%u)", tx_commands);
+			CHECK(!strncmp(scenario, "firmware", 8) || !strcmp(scenario, "high_speed_fw") || segments_seen == 0, "no firmware sent but at bt=2 (%u segments)", segments_seen);
 			CHECK(!other_first || !logged("too short"), "another command's answer passed over, not taken for the version's: %s", log_text);
-			CHECK(loopbacks == 1 && read_starts == 2 && rx_cancels == 1, "first configuration succeeds after loopback RX restart");
-			if (garbled) {
-				/* (said, and nothing more: the controller may still answer, and it does) */
-				CHECK(logged("loopback: 5 of 5 bytes back\n") && !logged(", the same"), "a changed byte is not the same: %s", log_text);
-			} else {
-				CHECK(logged("loopback: 5 of 5 bytes back, the same"), "all probe bytes echoed intact");
-			}
-			if (!strncmp(scenario, "firmware", 8)) {
+			CHECK(configs == 1 && read_starts == (fast_uart ? 2u : 1u) && rx_cancels == (fast_uart ? 1u : 0u),
+			    "one configuration, plus the baud switch's RX restart on the fast line (%u %u %u)", read_starts, rx_cancels, configs);
+			if (!strncmp(scenario, "firmware", 8) || !strcmp(scenario, "high_speed_fw")) {
 				firmware_checks(scenario);
 			}
 			if (handed != NULL) {

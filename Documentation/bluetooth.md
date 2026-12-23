@@ -4,7 +4,7 @@ Bluetooth for Darwin on a Qualcomm phone whose controller is on a UART of the So
 controller powered, identified and given its firmware by the kernel, then handed to Darwin's own bluetoothd, which takes
 it for one of Apple's. Kernel: `drivers/board/bt_uart.c` (the controller), `bt_host.c` (what bluetoothd opens),
 `bt_hci.h`, `bt_qca.h`, `bt_queue.h` (the parts that are plain data), `drivers/iokit/BoardBluetooth.cpp` (the service).
-On redwood the WCN6750 runs through its own driver, `bt_wcn6750.c` (below), with this `bt_host.c`: there it pairs keyboards and game controllers.
+On redwood the WCN6750 runs through its own driver, `bt_wcn6750.c` (below), with this `bt_host.c`: there it pairs keyboards and game controllers. On davinci (SM7150) the controller is a WCN3998 powered through its PMU's supplies and woken by two power pulses on the UART's TX line (`power-pulse` in `bluetooth { }`); the same `bt_uart.c` and `bt_host.c` carry it.
 
 ## How it fits together
 
@@ -21,7 +21,8 @@ bt_host.c: a thread carrying packets
    │  what the controller says → changed as bluetoothd is to see it (bt_hci.h) → a ring of whole packets → the channel
    ▼
 bt_uart.c: the controller on the QUP GENI UART, 115200 baud, CTS/RTS
-   power (RPMh votes, the PMIC's BT_EN), clocks, pins → HCI_Reset → EDL_PATCH_GETVER →
+   power (RPMh votes and the PMIC's BT_EN; on a `power-pulse` board the PMU's supplies and two pulses on
+   TX), clocks, pins → HCI_Reset → EDL_PATCH_GETVER →
    the patch and the configuration (bt_qca.h) → HCI_Reset → board_bt_start()
 ```
 
@@ -43,7 +44,7 @@ What the bridge does when the two sides go at different speeds, or bluetoothd co
 | Boot argument | What happens |
 | --- | --- |
 | `bt=-1` | Read and said, nothing written: the serial engine, its pins, the PMIC's enable GPIO, the supplies in the command database (`phone_look` asks for it). |
-| `bt=1` | Power, clocks, pins, the UART in four configurations in turn until HCI_Reset is answered, the version read; then powered down at the run's end. |
+| `bt=1` | Power, clocks, pins, the UART at the wrapper's oversampling (hardware flow control, then CTS ignored) until HCI_Reset is answered, the version read; then powered down at the run's end. |
 | `bt=2` | All of `bt=1`, the firmware the board names sent, HCI_Reset, and the controller handed to Darwin (`phone_bt`). |
 | `bt_fw=0` | With `bt=2`: no firmware, the controller as its ROM runs. |
 | `bt_quirks=BITS` | What is answered or changed between bluetoothd and the controller (below); default all of them. |
@@ -64,16 +65,22 @@ bluetooth {
 ```
 
 The files are the phone's own, from its Android (`adb pull /vendor/bt_firmware/image/ userland/fw-bt/` at the top of
-the checkout; `userland/userland/build.sh` puts them into `fw/`). `tools/boards.py status NAME` says which a phone sends.
+the checkout; `userland/userland/build.sh` puts them into `fw/`; davinci's WCN3998 uses `fw/crbtfw21.tlv` and
+`fw/crnv21.bin`). `tools/boards.py status NAME` says which a phone sends. A WCN3990-series board says `power-pulse;`
+instead of the PMIC enable GPIO and its supplies are the PMU's (`ldoa10`, `ldoc1`, `ldoc2`, `ldoc10`, `ldoc11` on davinci,
+with `ldoc2` at 1304 mV); there is no BT_EN or ready pin to drive.
 
 ## The firmware
 
 As Linux's Qualcomm driver sends it (`board/bt_qca.h`, written from what that driver does): each file in segments of at
 most 243 bytes, each the vendor command 0xfc00 with the TLV request 0x1e; the controller answers a segment with a vendor
 event or a Command Complete, status 0 -- unless a TLV patch's download mode says it leaves that answer out, and the last
-segment is answered whatever the mode. The configuration is sent as it is: Linux turns on the controller's in-band sleep
-and a faster UART in it, which this driver, at 115200 baud and without that sleep protocol, does not want. Then
-HCI_Reset, and the controller runs what it was given.
+segment is answered whatever the mode. The configuration is prepared before it goes (`bt_qca_nvm_prepare`,
+`bt_qca.h`): its HCI transport tag's UART rate is set to the host's 115200, its in-band sleep bit and the deep sleep
+tag are cleared -- the phone's `crnv21.bin` says 3.2 Mbit/s and has both sleep modes on -- and the rest is sent as it
+is. A WCN3998 answers the last segment of its patch with a vendor event whose response type is 4
+(`EDL_TVL_DNLD_RES_EVT`), and its Command Completes carry opcode 0; those are passed over until the segment's answer
+comes. Then HCI_Reset, and the controller runs what it was given.
 
 ## What is answered or changed (`bt_quirks=`)
 
@@ -115,9 +122,9 @@ What each failure means: [troubleshooting.md](troubleshooting.md), "Bluetooth". 
 
 | Test | What it holds |
 | --- | --- |
-| `workbench/bt_uart_test.c` | The driver against models of the serial engine, the clocks, RPMh, the pins, the PMIC's arbiter and a controller: what it reads before it writes (and nothing of the engine while its clocks are off), every refusal, the four UART configurations, the version, the firmware sent whole and answered as its mode says, each way it can fail, packets longer than the FIFO, the line brought back in step, a packet that does not go out whole and nothing sent after it. |
+| `workbench/bt_uart_test.c` | The driver against models of the serial engine, the clocks, RPMh, the pins, the PMIC's arbiter and a controller: what it reads before it writes (and nothing of the engine while its clocks are off), every refusal, the two flow-control configurations at the wrapper's oversampling, the version, the firmware sent whole and answered as its mode says, each way it can fail, packets longer than the FIFO, the line brought back in step, a packet that does not go out whole and nothing sent after it. |
 | `workbench/bt_hci_test.c` | Packets' lengths; what is answered here and what goes to the controller; the controller's events as bluetoothd is to see them. |
-| `workbench/bt_qca_test.c` | The firmware's files told apart, every byte in segments, which answers each mode leaves out, what an answer says. |
+| `workbench/bt_qca_test.c` | The firmware's files told apart, the NVM's HCI/deep sleep tags prepared, every byte in segments, which answers each mode leaves out, what an answer says. |
 | `workbench/bt_queue_test.c` | The line and the ring, held to a plain list over twenty thousand steps. |
 | `workbench/bt_host_test.c` | The kernel control, one socket at a time: a second refused while one is connected, and the first one's half-written packet reaching the controller whole; what comes from a socket that is not the connected one refused. |
 
@@ -127,7 +134,9 @@ never opens a channel (`bt_host_test.c`).
 
 ## Not yet
 
-- Seen on a phone.
+- `bluetoothd` connecting and the Settings switch on the phone: on davinci `bt=2` runs the firmware download, the
+  reset after it, and the handover (service `bluetooth`, `/dev/btwake`, the Skywalk pipe and
+  `com.apple.uart.sk.bluetooth` are made); bluetoothd itself has not yet been watched with the system image in RAM.
 - A faster UART (Qualcomm's baud rate command) and the controller's in-band sleep: 115200 baud carries keyboards, mice and
   LE; audio would want more.
 - Who may talk to the controller: the kernel control is not CTL_FLAG_PRIVILEGED and the nodes are 0666, so a process
@@ -136,6 +145,20 @@ never opens a channel (`bt_host_test.c`).
   runs as on a phone, and what Apple's own driver asks of it, is to be seen before this is narrowed.
 - /dev/btwake and its fellows do nothing: bluetoothd opens and writes to them, and nothing is behind them. What it
   writes is said in the log (`bt: bluetoothd wrote N bytes to /dev/btreset, the first ..`), the first forty times.
+
+## The WCN3998 as davinci has it (`bt_uart.c` with `power-pulse`)
+
+davinci (SM7150) has a WCN3998 on QUP3's UART (serial engine `0x88c000`, pins 38-41 in the SOUTH TLMM tile,
+7,372,800 Hz from GPLL0 even). Its PMU takes five supplies from RPMh's command database -- `ldoa10` 1800,
+`ldoc1` 1800, `ldoc2` 1304, `ldoc10` 3300, `ldoc11` 3300 mV -- and has no BT_EN GPIO: the controller is woken by
+0xC0 at 2400 baud on TX, then 0xFC at 115200 (the QUP 2.0 UART uses 32x oversampling; QUP 2.5 halves it). Its ROM
+answers HCI_Reset and EDL_PATCH_GETVER (product 0xa, patch 0x1, ROM 0x201, SoC 0x40020140); its patch
+`crbtfw21.tlv` has 946 segments and download mode 3 (only the last answered, by vendor event type 0x04), and its NVM
+`crnv21.bin` is the enclosing type 4 header around a type 2 section of 12-byte tag headers whose HCI tag asks for
+3.2 Mbit/s and in-band sleep. The driver writes that tag to 115200 and clears the sleep bits before sending it,
+then HCI_Reset and the handover to Darwin. `bt=1` and the firmware half of `bt=2` have run on the phone; the
+controller stayed silent until the supply, flow control (RTS asserted with hardware flow control) and NVM baud/sleep
+were right, and its TX/RTS pins were seen driven only after the power pulses.
 
 ## The WCN6750 as redwood has it (`bt_wcn6750.c`)
 

@@ -22,6 +22,11 @@ struct board_bt_controller {
 	void (*kick)(void);
 };
 
+/* What the controller's driver has done: 0 none/unstarted, 1 bring-up under way, 2 handed to Darwin, 3 identified
+ * only (bt=1), -1 failed. Read by BlueTool's stand-in (darwin/userland/inject_bluetool.c) through sysctl
+ * kern.hakios.bt_state, and shown there. */
+extern int hakios_bt_state;
+
 /* The Darwin side made, and a thread carrying packets for good: 0, or an errno (nothing is made then) */
 int board_bt_start(const struct board_bt_controller *controller);
 

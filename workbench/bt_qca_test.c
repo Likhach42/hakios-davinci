@@ -61,6 +61,12 @@ kinds(void)
 	CHECK(bt_qca_identify(file, n).kind == BT_QCA_NVM, "a configuration of one byte");
 	n = tlv(file, 2, 0);
 	CHECK(bt_qca_identify(file, n).kind == BT_QCA_NOT_ONE, "one of nothing");
+	/* an NVM file whose tags sit in an enclosing header of type 4, as davinci's crnv21.bin does */
+	n = tlv(file + 4, 2, 300);
+	file[0] = 4; file[1] = (uint8_t)n; file[2] = (uint8_t)(n >> 8); file[3] = (uint8_t)(n >> 16);
+	CHECK(bt_qca_identify(file, 4 + n).kind == BT_QCA_NVM, "a configuration in an enclosing header");
+	file[4] = 5;
+	CHECK(bt_qca_identify(file, 4 + n).kind == BT_QCA_NOT_ONE, "an enclosing header around something else");
 	n = tlv(file, 5, 30);
 	CHECK(bt_qca_identify(file, n).kind == BT_QCA_NOT_ONE, "a type there is not");
 
@@ -69,6 +75,30 @@ kinds(void)
 	CHECK(bt_qca_identify(file, 64).kind == BT_QCA_ELF && bt_qca_identify(file, 64).mode == BT_QCA_ANSWERS_ALL, "an ELF patch");
 	CHECK(bt_qca_identify(file, 15).kind == BT_QCA_NOT_ONE, "too short to be one");
 	CHECK(bt_qca_identify(file, 3).kind == BT_QCA_NOT_ONE && bt_qca_identify(NULL, 64).kind == BT_QCA_NOT_ONE, "nothing at all");
+}
+
+/* the phone's NVM: a type 4 enclosing header, a type 2 section, 12-byte tag headers; the HCI tag's third byte is the
+ * rate the controller is to use after the NVM */
+static void
+nvm_baud(void)
+{
+	uint8_t nvm[64] = { 0 };
+
+	/* outer type 4, 32 bytes after it; inner type 2, 28 bytes after it; tag 17 with 3 bytes at 20, tag 27 with 1 at 35 */
+	nvm[0] = 4; nvm[1] = 32;
+	nvm[4] = 2; nvm[5] = 28;
+	nvm[8] = 17; nvm[10] = 3;
+	nvm[20] = 0x82; nvm[21] = 0x01; nvm[22] = 17;
+	nvm[23] = 27; nvm[25] = 1;
+	nvm[35] = 1;
+	CHECK(bt_qca_identify(nvm, 36).kind == BT_QCA_NVM, "the enclosing NVM");
+	CHECK(bt_qca_nvm_prepare(nvm, 36, 0), "the HCI tag found");
+	CHECK(nvm[22] == 0 && nvm[20] == 0x02 && nvm[21] == 0x01 && nvm[35] == 0, "the rate and the two sleep modes changed");
+	nvm[22] = 17; nvm[20] = 0x82; nvm[35] = 1;
+	CHECK(bt_qca_nvm_prepare(nvm, 36, 0) && nvm[22] == 0 && nvm[20] == 0x02 && nvm[35] == 0, "prepared a second time");
+	CHECK(!bt_qca_nvm_prepare(nvm, 19, 0), "too short for the tag's data: none");
+	nvm[8] = 99;
+	CHECK(!bt_qca_nvm_prepare(nvm, 36, 0), "no HCI tag: none");
 }
 
 /* every byte of a file, in order, in segments of 243 at most, each the TLV request of 0xfc00 */
@@ -119,8 +149,9 @@ answered(void)
 static void
 answers(void)
 {
-	CHECK(bt_qca_segment_answer((const uint8_t[]){ 4, 0xff, 3, 0x00, 0x1e, 0x00 }, 6) == 1, "the vendor event, status 0");
-	CHECK(bt_qca_segment_answer((const uint8_t[]){ 4, 0xff, 3, 0x00, 0x1e, 0x05 }, 6) == -1, "the vendor event, an error");
+	CHECK(bt_qca_segment_answer((const uint8_t[]){ 4, 0xff, 3, 0x00, 0x04, 0x00 }, 6) == 1, "the vendor event, status 0");
+	CHECK(bt_qca_segment_answer((const uint8_t[]){ 4, 0xff, 3, 0x00, 0x04, 0x05 }, 6) == -1, "the vendor event, an error");
+	CHECK(bt_qca_segment_answer((const uint8_t[]){ 4, 0xff, 3, 0x00, 0x1e, 0x00 }, 6) == 1, "the newer vendor event, status 0");
 	CHECK(bt_qca_segment_answer((const uint8_t[]){ 4, 0x0e, 4, 1, 0x00, 0xfc, 0x00 }, 7) == 1, "a Command Complete, status 0");
 	CHECK(bt_qca_segment_answer((const uint8_t[]){ 4, 0x0e, 4, 1, 0x00, 0xfc, 0x0c }, 7) == -1, "a Command Complete, an error");
 	CHECK(bt_qca_segment_answer((const uint8_t[]){ 4, 0xff, 3, 0x00, 0x19, 0x00 }, 6) == 0, "a vendor event of another request");
@@ -142,7 +173,7 @@ int
 main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
-		{ "kinds", kinds }, { "segments", segments }, { "answered", answered }, { "answers", answers },
+		{ "kinds", kinds }, { "nvm", nvm_baud }, { "segments", segments }, { "answered", answered }, { "answers", answers },
 	};
 
 	if (argc < 2) {

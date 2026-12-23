@@ -96,9 +96,70 @@ bt_qca_identify(const uint8_t *data, uint32_t size)
 	case 2:
 		f.kind = BT_QCA_NVM;
 		return f;
+	case 4:
+		/* a configuration in an enclosing header (some NVM files carry several sets): the first is a type 2 */
+		if (size < 8) {
+			return f;
+		}
+		word = bt_qca_le32(data + 4);
+		length = word >> 8;
+		if ((word & 0xff) == 2 && length != 0 && length <= size - 8) {
+			f.kind = BT_QCA_NVM;
+		}
+		return f;
 	default:
 		return f;
 	}
+}
+
+/*
+ * The NVM's HCI transport tag (17) says which UART baud rate the controller is to use after the NVM is taken, as
+ * QCA_BAUDRATE_115200 (0) and up, and whether in-band sleep is on (bit 7 of its first byte). The phone's crnv21.bin
+ * says 17 (3200000) and has in-band sleep on; a host that stays at 115200 and does not speak Qualcomm's in-band sleep
+ * (its 0xfe/0xfd bytes) must write its own rate there and clear that bit. The deep sleep tag (27) is turned off too,
+ * so the controller stays on the ordinary H4 packets. The file is an enclosing type 4 header around a type 2 section
+ * of 12-byte tag headers: tag_id (2), tag_len (2), two reserved words (8), then the tag's data. true when the HCI tag
+ * was found.
+ */
+#define BT_QCA_TAG_HCI          17
+#define BT_QCA_TAG_DEEP_SLEEP   27
+static inline bool
+bt_qca_nvm_prepare(uint8_t *data, uint32_t size, uint8_t baud)
+{
+	uint32_t word, at, end;
+	bool hci = false;
+
+	if (size < 8) {
+		return false;
+	}
+	word = bt_qca_le32(data);
+	if ((word & 0xff) == 4) {
+		word = bt_qca_le32(data + 4);
+		at = 8;
+	} else {
+		at = 4;
+	}
+	if ((word & 0xff) != 2 || (word >> 8) > size - at) {
+		return false;
+	}
+	end = at + (word >> 8);
+	while (at + 12 <= end) {
+		uint16_t tag = (uint16_t)(data[at] | data[at + 1] << 8);
+		uint16_t length = (uint16_t)(data[at + 2] | data[at + 3] << 8);
+
+		if (length > end - at - 12) {
+			return false;
+		}
+		if (tag == BT_QCA_TAG_HCI && length >= 3) {
+			data[at + 12] &= (uint8_t)~0x80;
+			data[at + 12 + 2] = baud;
+			hci = true;
+		} else if (tag == BT_QCA_TAG_DEEP_SLEEP && length >= 1) {
+			data[at + 12] &= (uint8_t)~0x01;
+		}
+		at += 12 + length;
+	}
+	return hci;
 }
 
 /* How many segments a file of SIZE bytes goes in */
@@ -148,8 +209,11 @@ bt_qca_answered(uint8_t mode, uint32_t size, uint32_t number)
 static inline int
 bt_qca_segment_answer(const uint8_t *event, unsigned n)
 {
-	if (n >= 6 && event[0] == 4 && event[1] == 0xff && event[2] >= 3 && event[3] == 0x00 && event[4] == BT_QCA_TLV_REQUEST) {
-		return event[5] == 0 ? 1 : -1;          /* a vendor event: response to a request, of the TLV request */
+	if (n >= 6 && event[0] == 4 && event[1] == 0xff && event[2] >= 3 && event[3] == 0x00 &&
+	    (event[4] == 0x04 || event[4] == BT_QCA_TLV_REQUEST)) {
+		/* a vendor event: response to a request; WCN3998 and the parts before it answer a TLV segment with
+		 * EDL_TVL_DNLD_RES_EVT (4), newer ones with the request's own number */
+		return event[5] == 0 ? 1 : -1;
 	}
 	if (n >= 7 && event[0] == 4 && event[1] == 0x0e && event[2] >= 4 && event[4] == (uint8_t)BT_QCA_OPCODE &&
 	    event[5] == (uint8_t)(BT_QCA_OPCODE >> 8)) {

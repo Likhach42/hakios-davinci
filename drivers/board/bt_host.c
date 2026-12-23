@@ -50,6 +50,7 @@
 HAKIOS_DEFINE_SAY(ml_get_interrupts_enabled())
 
 static const struct board_bt_controller *controller;
+int hakios_bt_state;
 static uint32_t quirks = BT_Q_DEFAULT;
 static uint32_t trace;          /* bt_trace=N: the first N packets each way said in the log (their heads) */
 static uint32_t said;           /* (how many have been) */
@@ -76,6 +77,8 @@ trace_sysctl SYSCTL_HANDLER_ARGS
 	return error;
 }
 SYSCTL_DECL(_kern_hakios);
+SYSCTL_INT(_kern_hakios, OID_AUTO, bt_state, CTLFLAG_RD | CTLFLAG_LOCKED, &hakios_bt_state, 0,
+    "the Bluetooth controller: 0 none, 1 coming up, 2 Darwin's, 3 identified only, -1 failed");
 SYSCTL_PROC(_kern_hakios, OID_AUTO, bt_trace, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, trace_sysctl, "I",
     "Bluetooth: the next N packets between bluetoothd and the controller said in the log (advertising reports left out)");
 
