@@ -59,11 +59,14 @@
  * every frame (see frame_end()).
  */
 #include <CoreFoundation/CoreFoundation.h>
+#include <CoreGraphics/CoreGraphics.h>
 #include <IOKit/IOKitLib.h>
 #include <IOSurface/IOSurfaceRef.h>
 #include <mach/mach_time.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
+#include <pthread.h>
+#include <stddef.h>
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -72,6 +75,8 @@
 #include <string.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
+#include <fcntl.h>
+#include <sys/stat.h>
 
 #include "board/gl.h"
 
@@ -157,6 +162,7 @@ static long eagl_missing(void *context, unsigned offset);
 static void
 say(const char *format, ...)
 {
+	static int out = -1;
 	char line[1024];
 	va_list ap;
 	int n;
@@ -167,7 +173,19 @@ say(const char *format, ...)
 	if (n > (int)sizeof(line) - 1) {
 		n = sizeof(line) - 1;
 	}
-	write(2, line, (size_t)n);
+	if (out < 0) {
+		struct stat err, null;
+
+		out = 2;
+		if (fstat(2, &err) == 0 && stat("/dev/null", &null) == 0 && S_ISCHR(err.st_mode) &&
+		    err.st_rdev == null.st_rdev) {
+			int console = open("/dev/console", O_WRONLY | O_NOCTTY);
+			if (console >= 0) {
+				out = console;
+			}
+		}
+	}
+	write(out, line, (size_t)n);
 }
 
 static void
@@ -240,10 +258,21 @@ struct image {
 };
 
 struct eagl {
-	void *table[SLOTS];             /* [0] is the context itself: what every entry gets as its first argument */
+	/* OpenGLES.framework's private context, as its TLS and +currentContext expect: table starts at +0x20. */
+	id private_context;             /* 0x00: the EAGLContext */
+	id private_sharegroup;          /* 0x08: its sharegroup */
+	unsigned long private_api;      /* 0x10: EAGLRenderingAPI */
+	uint32_t private_flags;         /* 0x18 */
+	uint32_t private_pad;           /* 0x1c */
+	void *table[SLOTS];             /* [0x20]: [0] is the context itself: what every entry gets as its first argument */
 	id object;                      /* the EAGLContext */
+	id group;                       /* the sharegroup object this context belongs to */
+	id drawable;                   /* the CAEAGLLayer a renderbuffer was made from, if any */
+	GLsizei drawable_width, drawable_height;
 	struct hakios_gl *gl;
 	unsigned long api;
+	bool ca;                        /* CoreAnimation's context: its quirks are for it alone */
+	bool snap_trace;                /* (debug) say the calls after the snapshot FBO was made */
 	struct image images[256];
 	unsigned image_count;
 	GLuint framebuffer;             /* the one bound */
@@ -313,6 +342,7 @@ struct eagl {
 	bool fragment[256];             /* ... and which of the two kinds each is */
 	unsigned plain_said;
 };
+_Static_assert(offsetof(struct eagl, table) == 0x20, "EAGLContext private layout");
 
 static unsigned trace_first, trace_last;        /* the frames whose calls are written down */
 static uint64_t trace_at;                       /* ... or the first frame from this time on (now_us()) */
@@ -1230,7 +1260,7 @@ my_glClear(void *context, GLbitfield mask)
 			g->state = GROUP_FRESH;         /* (a group about to be drawn: see group_draw_begin()) */
 		}
 	}
-	if (e->colour != 0) {
+	if (e->ca && e->colour != 0) {
 		/* what is about to be cleared may be what the next draw reads: see reads_what_it_writes() */
 		e->unclear = mask;
 		e->unclear_boxed = glIsEnabled(GL_SCISSOR_TEST);
@@ -2708,6 +2738,9 @@ group_uniform(struct eagl *e, const char *name, GLfloat *values)
 static int
 group_draw_begin(struct eagl *e, GLint enabled[4])
 {
+	if (!e->ca) {
+		return 0;
+	}
 	static const GLfloat identity[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
 	static uint8_t said[90];
 	unsigned function = ca_context != NULL ? *(*(uint8_t **)((char *)ca_context + 0x10) + 0x10) : 90;
@@ -2838,6 +2871,9 @@ plain_draw_begin(struct eagl *e, GLint enabled[4])
 	GLint rows = 0;
 	GLuint program;
 
+	if (!e->ca) {
+		return false;
+	}
 	if (e->program == 0) {
 		e->line.vrd += function == FUNCTION_VARIABLE_DOWNSAMPLE;
 		e->line.vrb += function == FUNCTION_VARIABLE_BLUR;
@@ -3244,6 +3280,29 @@ my_glDeleteTextures(void *context, GLsizei n, const GLuint *textures)
 	EAGL_LEAVE(e, 0x1e0);
 }
 
+static unsigned char *saved_snapshot;
+static size_t saved_snapshot_width, saved_snapshot_height;
+
+/* (the snapshot a SceneKit view reads back from its offscreen framebuffer, kept for my_scn_snapshot) */
+static void
+my_glReadPixels(void *context, GLint x, GLint y, GLsizei width, GLsizei height, GLenum format, GLenum type, void *pixels)
+{
+	struct eagl *e = context;
+
+	EAGL_ENTER(e, 0x770);
+	glReadPixels(x, y, width, height, format, type, pixels);
+	if (e->snap_trace && width > 2 && height > 2 && (format == 0x1908 || format == 0x80e1) && type == 0x1401) {
+		free(saved_snapshot);
+		saved_snapshot = malloc((size_t)width * (size_t)height * 4);
+		if (saved_snapshot != NULL) {
+			memcpy(saved_snapshot, pixels, (size_t)width * (size_t)height * 4);
+			saved_snapshot_width = (size_t)width;
+			saved_snapshot_height = (size_t)height;
+		}
+	}
+	EAGL_LEAVE(e, 0x770);
+}
+
 static const GLubyte *
 my_glGetString(void *context, GLenum name)
 {
@@ -3327,7 +3386,8 @@ my_glTexImage2D(void *context, GLenum target, GLint level, GLint internal, GLsiz
 		group_forget(e, e->bound[e->unit]);
 	}
 	uint64_t began = slow_calls_us != 0 ? now_us() : 0;
-	glTexImage2D(target, level, (GLint)internal_format((GLenum)internal, format), width, height, border, format, type, pixels);
+	glTexImage2D(target, level, (GLint)(e->ca ? internal_format((GLenum)internal, format) : (GLenum)internal), width,
+	    height, border, format, type, pixels);
 	if (began != 0 && now_us() - began >= slow_calls_us) {
 		/* (with glslow=US: which pictures take long to hand over) */
 		say("tl: slow-tex %dx%d level %d format %#x type %#x%s %llu at %llu\n", width, height, level, format, type,
@@ -3557,6 +3617,9 @@ my_glFramebufferTexture2D(void *context, GLenum target, GLenum attachment, GLenu
 	if (eagl_tracing) {
 		eagl_trace("glFramebufferTexture2D(%#x, %#x, %#x, %u, %d)\n", target, attachment, to, texture, level);
 	}
+	if (e->framebuffer == 3 && texture == 3) {
+		e->snap_trace = true;
+	}
 	glFramebufferTexture2D(target, attachment, to, texture, level);
 	EAGL_LEAVE(e, 0x1530);
 }
@@ -3705,6 +3768,11 @@ my_glShaderSource(void *context, GLuint shader, GLsizei count, const GLchar *con
 	char *text, *line, *head;
 
 	EAGL_ENTER(e, 0x12a0);
+	if (!e->ca) {
+		glShaderSource(shader, count, strings, lengths);
+		EAGL_LEAVE(e, 0x12a0);
+		return;
+	}
 	for (GLsizei i = 0; i < count; i++) {
 		size += lengths != NULL && lengths[i] >= 0 ? (size_t)lengths[i] : strlen(strings[i]);
 	}
@@ -3812,37 +3880,320 @@ my_glDeleteProgram(void *context, GLuint name)
 
 _Static_assert(EAGL_TABLE_SIZE <= SLOTS * 8, "the table has grown");
 
+/* The OpenGL ES library's own function for an entry, for programs that call gl* directly (mkglhook.py):
+ * these calls are passed to Mesa as they are, without the rewrites CoreAnimation's calls need. */
+extern void glFramebufferParameteri(GLenum target, GLenum pname, GLint param);
+extern void glRenderbufferStorage(GLenum target, GLenum internalformat, GLsizei width, GLsizei height);
+void
+hakios_gl_resolve_multisample_apple(void)
+{
+	GLint view[4] = { 0, 0, 0, 0 };
+
+	glGetIntegerv(GL_VIEWPORT, view);
+	if (view[2] > 0 && view[3] > 0) {
+		glBlitFramebuffer(0, 0, view[2], view[3], 0, 0, view[2], view[3], GL_COLOR_BUFFER_BIT, GL_NEAREST);
+	}
+}
+
+void *
+hakios_gl_direct_function(unsigned offset)
+{
+	switch (offset) {
+#include "gl_direct_gen.h"
+	default:
+		return NULL;
+	}
+}
+
 /* ---- EAGLContext ---------------------------------------------------------------------------------- */
 
+/* A sharegroup for contexts not made with someone else's: GLKit asks it for the API its contexts speak. */
+static unsigned long
+my_sharegroup_APIs(id self, SEL selector)
+{
+	(void)selector;
+	for (unsigned i = 0; i < sizeof(contexts) / sizeof(contexts[0]); i++) {
+		if (contexts[i] != NULL && contexts[i]->group == self) {
+			return contexts[i]->api;
+		}
+	}
+	return 2;
+}
+
 static id
-my_initWithAPI(id self, SEL selector, unsigned long api, id properties)
+my_sharegroup_debugLabel(id self, SEL selector)
+{
+	(void)self;
+	(void)selector;
+	return nil;
+}
+
+static void
+my_sharegroup_setDebugLabel(id self, SEL selector, id label)
+{
+	(void)self;
+	(void)selector;
+	(void)label;
+}
+
+static void *
+my_sharegroup_getGLIShared(id self, SEL selector)
+{
+	(void)self;
+	(void)selector;
+	return NULL;
+}
+
+static Class
+sharegroup_class(void)
+{
+	static Class cls;
+
+	if (cls == NULL) {
+		cls = objc_allocateClassPair(objc_getClass("NSObject"), "HakiosSharegroup", 0);
+		if (cls != NULL) {
+			class_addMethod(cls, sel_registerName("APIs"), (IMP)my_sharegroup_APIs, "Q@:");
+			class_addMethod(cls, sel_registerName("debugLabel"), (IMP)my_sharegroup_debugLabel, "@@:");
+			class_addMethod(cls, sel_registerName("setDebugLabel:"), (IMP)my_sharegroup_setDebugLabel, "v@:@");
+			class_addMethod(cls, sel_registerName("getGLIShared"), (IMP)my_sharegroup_getGLIShared, "^v@:");
+			objc_registerClassPair(cls);
+		}
+	}
+	return cls;
+}
+
+static id
+make_sharegroup(void)
+{
+	Class cls = sharegroup_class();
+	id object;
+
+	if (cls == NULL) {
+		return nil;
+	}
+	object = ((id (*)(id, SEL))objc_msgSend)((id)cls, sel_registerName("alloc"));
+	return object != nil ? ((id (*)(id, SEL))objc_msgSend)(object, sel_registerName("init")) : nil;
+}
+
+static id
+make_context(id self, unsigned long api, id sharegroup, bool ca)
 {
 	struct eagl *e;
+	struct eagl *before = current;
+	struct hakios_gl *share = NULL;
 	unsigned place;
 
-	(void)selector;
-	(void)properties;
 	for (place = 0; place < sizeof(contexts) / sizeof(contexts[0]) && contexts[place] != NULL; place++) {
 	}
-	if (api < 2 || api > 3 || place == sizeof(contexts) / sizeof(contexts[0]) || (e = calloc(1, sizeof(*e))) == NULL) {
+	if (api < 1 || api > 3 || place == sizeof(contexts) / sizeof(contexts[0]) || (e = calloc(1, sizeof(*e))) == NULL) {
 		say("hakios-gl: no context of API %lu\n", api);
 		return nil;
 	}
-	if ((e->gl = hakios_gl_create((int)api)) == NULL || !hakios_gl_make_current(e->gl)) {
+	if (sharegroup != nil) {
+		for (unsigned i = 0; i < sizeof(contexts) / sizeof(contexts[0]); i++) {
+			if (contexts[i] != NULL && contexts[i]->group == sharegroup) {
+				share = contexts[i]->gl;
+				break;
+			}
+		}
+	}
+	if ((e->gl = hakios_gl_create_shared((int)api, share)) == NULL) {
 		say("hakios-gl: %s gives no OpenGL ES %lu context\n", hakios_gl_library(), api);
 		free(e);
 		return nil;
 	}
-	current = e;
+	if (sharegroup == nil) {
+		sharegroup = make_sharegroup();
+	}
 	e->object = self;
+	e->group = sharegroup;
 	e->api = api;
+	e->ca = ca;
 	e->table[0] = e;
 	eagl_fill_table(e->table);
+	e->private_context = self;
+	e->private_sharegroup = sharegroup;
+	e->private_api = api;
+	e->private_flags = 0;
 	contexts[place] = e;
-	say("hakios-gl: an OpenGL ES %lu context for CoreAnimation, by %s: %s; %s; shaders %s\n", api, hakios_gl_library(),
-	    (const char *)glGetString(GL_VERSION), (const char *)glGetString(GL_RENDERER),
-	    (const char *)glGetString(GL_SHADING_LANGUAGE_VERSION));
+	/* (a new context is not made current: like Darwin's, only setCurrentContext: does that) */
+	if (hakios_gl_make_current(e->gl)) {
+		say("hakios-gl: an OpenGL ES %lu context, by %s: %s; %s; shaders %s\n", api, hakios_gl_library(),
+		    (const char *)glGetString(GL_VERSION), (const char *)glGetString(GL_RENDERER),
+		    (const char *)glGetString(GL_SHADING_LANGUAGE_VERSION));
+	}
+	if (before != NULL) {
+		hakios_gl_make_current(before->gl);
+		current = before;
+		pthread_setspecific(0x1e, before);
+	} else {
+		hakios_gl_make_current(NULL);
+		current = NULL;
+		pthread_setspecific(0x1e, NULL);
+	}
 	return self;
+}
+
+static id
+my_initWithAPI(id self, SEL selector, unsigned long api)
+{
+	(void)selector;
+	return make_context(self, api, nil, false);
+}
+
+static id
+my_initWithAPI_sharegroup(id self, SEL selector, unsigned long api, id sharegroup)
+{
+	(void)selector;
+	return make_context(self, api, sharegroup, false);
+}
+
+static id
+properties_sharegroup(id properties)
+{
+	CFStringRef key = CFSTR("EAGLContextPropertySharegroup");
+	id value = nil;
+
+	if (properties == nil) {
+		return nil;
+	}
+	if (CFGetTypeID((CFTypeRef)properties) == CFDictionaryGetTypeID()) {
+		value = (id)CFDictionaryGetValue((CFDictionaryRef)properties, key);
+	} else if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(properties, sel_registerName("respondsToSelector:"),
+	    sel_registerName("objectForKey:"))) {
+		value = ((id (*)(id, SEL, id))objc_msgSend)(properties, sel_registerName("objectForKey:"), (id)key);
+	}
+	return value;
+}
+
+static bool
+window_server(void)
+{
+	static int what = -1;
+
+	if (what < 0) {
+		const char *name = getprogname();
+
+		what = name != NULL && strcmp(name, "backboardd") == 0;
+	}
+	return what != 0;
+}
+
+static id
+my_initWithAPI_properties(id self, SEL selector, unsigned long api, id properties)
+{
+	id sharegroup = properties_sharegroup(properties);
+
+	(void)selector;
+	return make_context(self, api, sharegroup, window_server());
+}
+
+static id
+my_currentContext(id self, SEL selector)
+{
+	(void)self;
+	(void)selector;
+	return current != NULL ? current->object : nil;
+}
+
+static BOOL
+my_setCurrentContext(id self, SEL selector, id object)
+{
+	struct eagl *e = object != NULL ? context_of(object) : NULL;
+
+	(void)self;
+	(void)selector;
+	if (object != NULL && e == NULL) {
+		return NO;
+	}
+	if (e != NULL) {
+		hakios_gl_make_current(e->gl);
+		current = e;
+		pthread_setspecific(0x1e, e);
+	} else {
+		hakios_gl_make_current(NULL);
+		current = NULL;
+		pthread_setspecific(0x1e, NULL);
+	}
+	return YES;
+}
+
+/* A CAEAGLLayer's drawable is an ordinary RGBA8 renderbuffer here, the size of the layer. */
+typedef struct { double x, y, width, height; } hakios_cgrect;
+
+static BOOL
+my_renderbufferStorage_fromDrawable(id self, SEL selector, unsigned long target, id drawable)
+{
+	struct eagl *e = context_of(self);
+	hakios_cgrect bounds = { 0, 0, 0, 0 };
+	double scale = 1.0;
+	int width, height;
+	GLenum error;
+
+	(void)selector;
+	if (e == NULL || drawable == nil || target != 0x8d41) {
+		return NO;
+	}
+	bounds = ((hakios_cgrect (*)(id, SEL))objc_msgSend)(drawable, sel_registerName("bounds"));
+	if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(drawable, sel_registerName("respondsToSelector:"),
+	    sel_registerName("contentsScale"))) {
+		scale = ((double (*)(id, SEL))objc_msgSend)(drawable, sel_registerName("contentsScale"));
+	}
+	if (scale <= 0.0) {
+		scale = 1.0;
+	}
+	width = (int)(bounds.width * scale + 0.5);
+	height = (int)(bounds.height * scale + 0.5);
+	if (width <= 0 || height <= 0) {
+		say("hakios-gl: renderbufferStorage:fromDrawable: %.1f x %.1f at %.2f: nothing to make\n", bounds.width,
+		    bounds.height, scale);
+		return NO;
+	}
+	if (!hakios_gl_make_current(e->gl)) {
+		return NO;
+	}
+	current = e;
+	while (glGetError() != 0) {
+	}
+	glRenderbufferStorage(0x8d41, 0x8058, width, height);
+	error = glGetError();
+	if (error != 0) {
+		say("hakios-gl: renderbufferStorage:fromDrawable: %d x %d: error %#x\n", width, height, error);
+		return NO;
+	}
+	e->drawable = drawable;
+	e->drawable_width = width;
+	e->drawable_height = height;
+	say("hakios-gl: renderbufferStorage:fromDrawable: %d x %d\n", width, height);
+	return YES;
+}
+
+static BOOL
+my_presentRenderbuffer(id self, SEL selector, unsigned long target)
+{
+	struct eagl *e = context_of(self);
+
+	(void)selector;
+	(void)target;
+	if (e != NULL && hakios_gl_make_current(e->gl)) {
+		current = e;
+		glFlush();
+	}
+	return e != NULL;
+}
+
+static BOOL
+my_presentRenderbuffer_atTime(id self, SEL selector, unsigned long target, double when)
+{
+	(void)when;
+	return my_presentRenderbuffer(self, selector, target);
+}
+
+static BOOL
+my_presentRenderbuffer_afterMinimumDuration(id self, SEL selector, unsigned long target, double duration)
+{
+	(void)duration;
+	return my_presentRenderbuffer(self, selector, target);
 }
 
 static unsigned long
@@ -3866,15 +4217,10 @@ my_API(id self, SEL selector)
 static id
 my_sharegroup(id self, SEL selector)
 {
-	static int said;
+	struct eagl *e = context_of(self);
 
-	(void)self;
 	(void)selector;
-	if (!said) {
-		said = 1;
-		say("hakios-gl: -sharegroup asked for: none (nothing here shares a context)\n");
-	}
-	return nil;
+	return e != NULL ? e->group : nil;
 }
 
 static unsigned long
@@ -4047,6 +4393,7 @@ my_dealloc(id self, SEL selector)
 		if (current == e) {
 			hakios_gl_make_current(NULL);
 			current = NULL;
+			pthread_setspecific(0x1e, NULL);
 		}
 		hakios_gl_destroy(e->gl);
 		free(e);
@@ -4074,6 +4421,62 @@ display_waits(void)
 	return waits;
 }
 
+/* A SceneKit snapshot's own CGImage comes back blank here; the pixels read back over GL are in saved_snapshot. */
+static id (*scn_original_snapshot)(id, SEL);
+
+static id
+my_scn_snapshot(id self, SEL selector)
+{
+	id image = scn_original_snapshot(self, selector);
+
+	if (saved_snapshot != NULL && saved_snapshot_width > 2 && saved_snapshot_height > 2) {
+		size_t w = saved_snapshot_width, h = saved_snapshot_height;
+		CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
+		CGContextRef first = CGBitmapContextCreate(saved_snapshot, w, h, 8, w * 4, space, (CGBitmapInfo)0x4001);
+		CGImageRef picture = first != NULL ? CGBitmapContextCreateImage(first) : NULL;
+		CGContextRef flipped = NULL;
+
+		if (first != NULL) {
+			CGContextRelease(first);
+		}
+		if (picture != NULL && space != NULL) {
+			flipped = CGBitmapContextCreate(NULL, w, h, 8, w * 4, space, (CGBitmapInfo)0x4001);
+		}
+		if (space != NULL) {
+			CGColorSpaceRelease(space);
+		}
+		if (flipped != NULL) {
+			CGImageRef output;
+
+			CGContextScaleCTM(flipped, 1.0, -1.0);
+			CGContextTranslateCTM(flipped, 0.0, -(double)h);
+			CGContextDrawImage(flipped, CGRectMake(0, 0, (double)w, (double)h), picture);
+			output = CGBitmapContextCreateImage(flipped);
+			CGContextRelease(flipped);
+			if (output != NULL) {
+				id replacement = ((id (*)(id, SEL, CGImageRef, double, long))objc_msgSend)((id)objc_getClass("UIImage"),
+				    sel_registerName("imageWithCGImage:scale:orientation:"), output, 1.0, 0);
+
+				CGImageRelease(output);
+				if (replacement != nil) {
+					if (picture != NULL) {
+						CGImageRelease(picture);
+					}
+					free(saved_snapshot);
+					saved_snapshot = NULL;
+					return replacement;
+				}
+			}
+		}
+		if (picture != NULL) {
+			CGImageRelease(picture);
+		}
+		free(saved_snapshot);
+		saved_snapshot = NULL;
+	}
+	return image;
+}
+
 __attribute__((constructor)) static void
 install(void)
 {
@@ -4081,9 +4484,15 @@ install(void)
 		const char *name;
 		IMP ours;
 	} methods[] = {
-		{ "initWithAPI:properties:", (IMP)my_initWithAPI },
+		{ "initWithAPI:", (IMP)my_initWithAPI },
+		{ "initWithAPI:sharegroup:", (IMP)my_initWithAPI_sharegroup },
+		{ "initWithAPI:properties:", (IMP)my_initWithAPI_properties },
 		{ "API", (IMP)my_API },
 		{ "sharegroup", (IMP)my_sharegroup },
+		{ "renderbufferStorage:fromDrawable:", (IMP)my_renderbufferStorage_fromDrawable },
+		{ "presentRenderbuffer:", (IMP)my_presentRenderbuffer },
+		{ "presentRenderbuffer:atTime:", (IMP)my_presentRenderbuffer_atTime },
+		{ "presentRenderbuffer:afterMinimumDuration:", (IMP)my_presentRenderbuffer_afterMinimumDuration },
 		{ "setParameter:to:", (IMP)my_setParameter },
 		{ "getMacroContextPrivate", (IMP)my_getMacroContextPrivate },
 		{ "texImageIOSurface:target:internalFormat:width:height:format:type:plane:invert:", (IMP)my_texImageIOSurface },
@@ -4092,6 +4501,7 @@ install(void)
 	};
 	Class class = objc_getClass("EAGLContext");
 	unsigned replaced = 0;
+	say("hakios-gl: install: EAGLContext %p\n", (void *)class);
 	char arguments[1024] = "";
 	size_t size = sizeof(arguments) - 1;
 	const char *argument;
@@ -4223,6 +4633,40 @@ install(void)
 		}
 		replaced++;
 	}
-	say("hakios-gl: %u of %zu methods of EAGLContext are ours; OpenGL ES by %s\n", replaced,
-	    sizeof(methods) / sizeof(methods[0]), hakios_gl_library());
+	{
+		Class meta = object_getClass((id)class);
+		static const struct {
+			const char *name;
+			IMP ours;
+		} class_methods[] = {
+			{ "currentContext", (IMP)my_currentContext },
+			{ "setCurrentContext:", (IMP)my_setCurrentContext },
+		};
+		for (unsigned i = 0; i < sizeof(class_methods) / sizeof(class_methods[0]); i++) {
+			SEL selector = sel_registerName(class_methods[i].name);
+			Method method = class_getInstanceMethod(meta, selector);
+
+			if (method == NULL) {
+				say("hakios-gl: EAGLContext has no +%s\n", class_methods[i].name);
+				continue;
+			}
+			say("hakios-gl: +[EAGLContext %s] (%s) replaced\n", class_methods[i].name,
+			    method_getTypeEncoding(method));
+			method_setImplementation(method, class_methods[i].ours);
+			replaced++;
+		}
+	}
+	say("hakios-gl: %u methods of EAGLContext are ours; OpenGL ES by %s\n", replaced, hakios_gl_library());
+	{
+		Class scn = objc_getClass("SCNView");
+
+		if (scn != NULL) {
+			Method m = class_getInstanceMethod(scn, sel_registerName("snapshot"));
+
+			if (m != NULL) {
+				scn_original_snapshot = (void *)method_getImplementation(m);
+				method_setImplementation(m, (IMP)my_scn_snapshot);
+			}
+		}
+	}
 }
