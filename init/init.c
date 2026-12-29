@@ -234,12 +234,6 @@ flash_root(const char *dev)
 				    "/System/Library/Audio/Plug-Ins/HAL/BTAudioHALPlugin.driver"),
 				    "the Bluetooth audio plug-in in the HAL directory");
 			}
-			if (stat("/hakios/airdrop/xpc/launchd.plist", &fw_st) == 0) {
-				/* Patched launchd job cache: sharingd owns nearby-idswake (not rapportd),
-				 * mDNSResponder stays alive (AirDrop/Bonjour discovery). */
-				check(bind_dir("/hakios/airdrop/xpc", "/System/Library/xpc"),
-				    "patched launchd job cache for AirDrop");
-			}
 		}
 		return;
 	}

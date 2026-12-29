@@ -28,7 +28,7 @@ JOBS=${JOBS-"
 	com.apple.powerd com.apple.analyticsd com.apple.logd_helper
 	com.apple.iconservices.iconservicesagent com.apple.pluginkit.pkd
 	com.apple.SpringBoard
-	com.apple.wifid
+	com.apple.wifid com.apple.wifip2pd
 	com.apple.mobile.lockdown
 "}
 # (wifid: iOS's Wi-Fi daemon, which Settings shows Wi-Fi through; the kernel answers its Apple80211 requests,
@@ -53,6 +53,12 @@ for prog in init stage0 child var_store to_bench; do
 	python3 "$RN/../lib/libmini/staticize.py" "$OBJ/$prog.linked" "$OBJ/$prog"
 	rm -f "$OBJ/$prog.linked"
 done
+# GNSS helpers (components/location/gnss_kick.c, gnss_watch.c): static like init, with libmini
+for prog in gnss_kick gnss_watch; do
+	$CC -I"$RN/../lib/libmini" $LD -Wl,-no_fixup_chains -o "$OBJ/$prog.linked" "$RN/../components/location/$prog.c" "$OBJ/mini.o" "$OBJ/start.o"
+	python3 "$RN/../lib/libmini/staticize.py" "$OBJ/$prog.linked" "$OBJ/$prog"
+	rm -f "$OBJ/$prog.linked"
+done
 # what the default job list asks the network (net_test waitaddr), as the libraries are: arm64e, pacstrip
 $DYN -fobjc-arc -framework Foundation -framework SystemConfiguration -framework Network -o "$OBJ/net_test" "$US/src/net_test.m"
 pac_strip "$OBJ/net_test"
@@ -65,6 +71,13 @@ pac_strip "$OBJ/apfsrw_test"
 # XTRA, Qualcomm's predicted orbits, fetched for the modem's GNSS receiver and given to the kernel (darwin/userland/xtra_fetch.m)
 $DYN -fobjc-arc -framework Foundation -o "$OBJ/xtra_fetch" "$RN/userland/xtra_fetch.m"
 pac_strip "$OBJ/xtra_fetch"
+# location helpers: GNSS fixes into CoreLocation's simulation manager, Location Services' master switch
+$DYN -fobjc-arc -framework Foundation -framework CoreLocation -I"$RN/../include" -o "$OBJ/gnss_feed" "$RN/../components/location/gnss_feed.m"
+pac_strip "$OBJ/gnss_feed"
+"$LDID" -S "$RN/../components/location/gnss_feed.entitlements" "$OBJ/gnss_feed"
+$DYN -fobjc-arc -framework Foundation -framework CoreLocation -o "$OBJ/loc_enable" "$RN/../components/location/loc_enable.m"
+pac_strip "$OBJ/loc_enable"
+"$LDID" -S "$RN/../components/location/loc_enable.entitlements" "$OBJ/loc_enable"
 # the system's sleep from a shell (darwin/userland/pm_test.c: what keeps it awake, sleep now, a wake asked for)
 $DYN -Wall -Wextra -framework CoreFoundation -framework IOKit -o "$OBJ/pm_test" "$RN/userland/pm_test.c"
 pac_strip "$OBJ/pm_test"
@@ -140,6 +153,10 @@ cp "$OBJ/var_store" "$T/bin/var_store"
 # files for the bench through /dev/hakios-out, boot-arg out_mb=N (init/to_bench.c; "bench out" on the host)
 cp "$OBJ/to_bench" "$T/bin/to_bench"
 cp "$OBJ/net_test" "$T/bin/net_test"
+cp "$OBJ/gnss_kick" "$T/bin/gnss_kick"
+cp "$OBJ/gnss_watch" "$T/bin/gnss_watch"
+cp "$OBJ/gnss_feed" "$T/bin/gnss_feed"
+cp "$OBJ/loc_enable" "$T/bin/loc_enable"
 cp "$OBJ/devname_test" "$T/bin/devname_test"
 cp "$OBJ/oslog" "$T/bin/oslog"
 cp "$OBJ/blue_test" "$T/bin/blue_test"
@@ -733,7 +750,9 @@ fi
 #  sets its own HOME to /usr/local/sapd-home, since the runner forces HOME=/var/mobile. The system image places
 #  sapd on the flash with SAPD_DIR, so the line is harmless when it is absent: exec fails and the store falls back.
 #  xtra_fetch waits, at a minute's pace, for the modem's GNSS receiver, which is there with modem=1 alone.)
-{ echo "/hakios/bin/appmount >> /var/appmount.log 2>&1 &"; echo "/hakios/bin/var_store watch &"; echo "/var/jb/bin/sh /var/jb/prep.sh &"; [ -n "${SAPD_RC:-}" ] && echo "/usr/local/sapd >> /var/sapd.log &"; echo "/hakios/bin/xtra_fetch >> /var/xtra.log &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
+{ echo "/hakios/bin/appmount >> /var/appmount.log 2>&1 &"; echo "/hakios/bin/var_store watch &"; echo "/hakios/bin/gnss_kick &"; echo "/var/jb/bin/sh /var/jb/prep.sh &"; [ -n "${SAPD_RC:-}" ] && echo "/usr/local/sapd >> /var/sapd.log &"; echo "/hakios/bin/xtra_fetch >> /var/xtra.log &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
+# XTRA3=FILE: an already fetched Qualcomm XTRA file for gnss_kick to hand to the receiver at boot
+if [ -n "${XTRA3:-}" ]; then cp "$XTRA3" "$T/etc/xtra3.bin"; fi
 # The image is what somebody would be handed to run this on a second phone, and two of the things put in it
 # are secrets: the Wi-Fi network's name and passphrase, and this machine's ssh keys. One small file each in
 # an image of megabytes: said here, and the image is then readable by its owner alone.

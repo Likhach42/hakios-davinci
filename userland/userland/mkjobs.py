@@ -314,6 +314,34 @@ def quiet_fairplayd(label, job):
         job['ThrottleInterval'] = FAIRPLAYD_THROTTLE
 
 
+# AirDrop / Continuity: give sharingd the idswake services it needs to advertise through bluetoothd and
+# start the AirDrop BLE advertisement, take nearby-idswake away from rapportd so launchd hands it to
+# sharingd, and keep mDNSResponder alive (Bonjour/AirDrop discovery is otherwise dropped when idle).
+IDSWAKE_EXTRA = (
+    'com.apple.private.alloy.continuity.activity-idswake',
+    'com.apple.private.alloy.continuity.auth.classa-idswake',
+    'com.apple.private.alloy.continuity.auth-idswake',
+    'com.apple.private.alloy.continuity.encryption-idswake',
+    'com.apple.private.alloy.continuity.tethering-idswake',
+    'com.apple.private.alloy.nearby-idswake',
+    'com.apple.private.alloy.sharing.paireddevice-idswake',
+)
+NEARBY_IDWAKE = 'com.apple.private.alloy.nearby-idswake'
+
+
+def patch_airdrop_job(label, job):
+    """The launchd job changes AirDrop needs on this port (named and --rest jobs alike)."""
+    services = job.setdefault('MachServices', {}) if label == 'com.apple.sharingd' else None
+    if services is not None:
+        for service in IDSWAKE_EXTRA:
+            services.setdefault(service, True)
+    elif label == 'com.apple.rapportd':
+        job.get('MachServices', {}).pop(NEARBY_IDWAKE, None)
+    elif label == 'com.apple.mDNSResponder':
+        job['KeepAlive'] = True
+        job['ThrottleInterval'] = 2
+
+
 angels = f'{src_root}/System/Library/LaunchAngels'
 os.makedirs(dest, exist_ok=True)
 for label in labels:
@@ -353,6 +381,7 @@ for label in labels:
     if 'all' in oslog or label in oslog:
         job.setdefault('EnvironmentVariables', {}).update(STDERR_LOG)
     quiet_fairplayd(label, job)
+    patch_airdrop_job(label, job)
     with open(f'{dest}/{label}.plist', 'wb') as f:
         plistlib.dump(job, f, fmt=plistlib.FMT_BINARY)
     program = job.get('Program') or job['ProgramArguments'][0]
@@ -392,6 +421,7 @@ if rest:
         if label in oslog:
             job.setdefault('EnvironmentVariables', {}).update(STDERR_LOG)
         quiet_fairplayd(label, job)
+        patch_airdrop_job(label, job)
         with open(f'{dest}/{name}', 'wb') as f:
             plistlib.dump(job, f, fmt=plistlib.FMT_BINARY)
         count += 1
