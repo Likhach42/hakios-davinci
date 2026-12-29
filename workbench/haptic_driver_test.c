@@ -114,6 +114,8 @@ void HakiosHapticsReady(void) { haptics_published++; }
 void HakiosHapticsGone(void);
 void HakiosHapticsGone(void) { haptics_gone++; }
 vm_offset_t ml_io_map(vm_offset_t phys, vm_size_t size __unused) { return phys; }
+void hakios_spmi_lock(void) { }
+void hakios_spmi_unlock(void) { }
 
 /*
  * The small image's files, which only the levels that load waveforms ask for: none, unless a scenario makes

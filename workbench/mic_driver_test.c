@@ -798,7 +798,7 @@ bolero_2_1(void)
 		    at(VA_AT + VA_SWR_MIC_CTL0 + 4 * i), found_va_mic[i]);
 	}
 	CHECK(va_mic_taken, "to be put back");
-	CHECK(dec1_on(), "the decimator on: %s", log_text);
+	CHECK(dec_on(1), "the decimator on: %s", log_text);
 	CHECK(written(TX_AT + TX_TOP_CSR_SWR_CTRL) == 0 && written(TX_AT + TX_SWR_MIC0_CTL) == 0, "no clocks in the TX macro");
 	CHECK((at(TX_AT + TX_ADC_MUX1_CFG0) & 0x0f) == 1, "SWR_MIC0 into it (mic_input=1): %#x", at(TX_AT + TX_ADC_MUX1_CFG0));
 }
@@ -810,7 +810,7 @@ bolero_2_0(void)
 	macros(0x01, 0x0f, 0x00);
 	CHECK(bolero_look() && strstr(log_text, "the digital codec is bolero 2.0") != NULL, "taken: %s", log_text);
 	CHECK(written(VA_AT + VA_SWR_MIC_CTL0) == 0 && !va_mic_taken, "nothing in the VA macro");
-	CHECK(dec1_on(), "the decimator on: %s", log_text);
+	CHECK(dec_on(1), "the decimator on: %s", log_text);
 	CHECK((at(TX_AT + TX_TOP_CSR_SWR_CTRL) & 1) && (at(TX_AT + TX_SWR_MIC0_CTL) & 0x0e) == 0x0c &&
 	    (at(TX_AT + TX_SWR_MIC1_CTL) & 0x0e) == 0x0c, "the TX macro's clocks: %#x %#x", at(TX_AT + TX_TOP_CSR_SWR_CTRL),
 	    at(TX_AT + TX_SWR_MIC0_CTL));
@@ -836,8 +836,8 @@ static void
 decimator_filter_moved(void)
 {
 	macros(0x02, 0x0e, 0x00);
-	CHECK(bolero_look() && dec1_on(), "on: %s", log_text);
-	CHECK((at(TX_AT + TX1_PATH_CFG0) & 0x60) == 0x40 && hpf_cut_off == 0, "at 150 Hz, 0 kept: %#x", at(TX_AT + TX1_PATH_CFG0));
+	CHECK(bolero_look() && dec_on(1), "on: %s", log_text);
+	CHECK((at(TX_AT + TX1_PATH_CFG0) & 0x60) == 0x40 && dec_hpf[0] == 0, "at 150 Hz, 0 kept: %#x", at(TX_AT + TX1_PATH_CFG0));
 	CHECK(written(TX_AT + TX1_PATH_CFG0) == 3 && written(TX_AT + TX1_PATH_SEC2) == 2, "the filter set, its gate opened and closed: %u, %u",
 	    written(TX_AT + TX1_PATH_CFG0), written(TX_AT + TX1_PATH_SEC2));
 }
@@ -847,8 +847,8 @@ static void
 decimator_filter_in_place(void)
 {
 	macros(0x02, 0x0e, 0x40);
-	CHECK(bolero_look() && dec1_on(), "on: %s", log_text);
-	CHECK((at(TX_AT + TX1_PATH_CFG0) & 0x60) == 0x40 && hpf_cut_off == 2, "as it was: %#x", at(TX_AT + TX1_PATH_CFG0));
+	CHECK(bolero_look() && dec_on(1), "on: %s", log_text);
+	CHECK((at(TX_AT + TX1_PATH_CFG0) & 0x60) == 0x40 && dec_hpf[0] == 2, "as it was: %#x", at(TX_AT + TX1_PATH_CFG0));
 	CHECK(written(TX_AT + TX1_PATH_CFG0) == 2 && written(TX_AT + TX1_PATH_SEC2) == 0, "nothing more written: %u, %u",
 	    written(TX_AT + TX1_PATH_CFG0), written(TX_AT + TX1_PATH_SEC2));
 }
@@ -1058,7 +1058,7 @@ static volatile int after_the_first;    /* 0: nothing more comes back, 1: every 
 static void *
 the_dsps_reads(void *unused)
 {
-	uint32_t done[6] = { 0, 0, 0, 0, MIC_PERIOD_BYTES, 0 };
+	uint32_t done[6] = { 0, 0, 0, 0, MIC_PERIOD_BYTES(1), 0 };
 	unsigned p = 1;
 
 	usleep(20000);
@@ -1124,13 +1124,13 @@ decimator_filter_put_back(void)
 {
 	macros(0x02, 0x0e, 0x00);
 	*cell(TX_AT + TX1_PATH_SEC2) = 0x00;
-	CHECK(bolero_look() && dec1_on(), "on: %s", log_text);
+	CHECK(bolero_look() && dec_on(1), "on: %s", log_text);
 	dec1_off();                     /* (before dec1_settled()) */
 	va_mic_off();
 	CHECK((at(TX_AT + TX1_PATH_CFG0) & 0x60) == 0 && at(TX_AT + TX1_PATH_SEC2) == 0, "as found: CFG0 %#x, SEC2 %#x",
 	    at(TX_AT + TX1_PATH_CFG0), at(TX_AT + TX1_PATH_SEC2));
-	CHECK(bolero_look() && dec1_on(), "on again");
-	CHECK(hpf_cut_off == 0, "the next finds the cut-off it was: %u", hpf_cut_off);
+	CHECK(bolero_look() && dec_on(1), "on again");
+	CHECK(dec_hpf[0] == 0, "the next finds the cut-off it was: %u", dec_hpf[0]);
 }
 
 /* a read that faults takes nothing: what it would have given is the next read's, and it is not counted as one */

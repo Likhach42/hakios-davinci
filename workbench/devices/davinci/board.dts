@@ -1,0 +1,296 @@
+/dts-v1/;
+
+// Xiaomi Mi 9T. Values cross-checked with the phone's live device tree, mainline's sm7150-xiaomi-davinci
+// device tree and runs on the phone (see README.md for what was verified).
+/ {
+	name = "davinci";                       // what the loader puts in /chosen/darwin-board
+	description = "Xiaomi Mi 9T";
+	soc = "sm7150";
+
+	// The UEFI: where the boot shim puts the firmware image and how big it is, from the port's
+	// Resources/Configs/davinci.conf of mu-silicium-davinci-sm7150 (TARGET_FD_BASE / TARGET_FD_SIZE).
+	uefi {
+		fd-base = <0x9FC00000>;
+		fd-size = <0x00300000>;
+	};
+
+	// What this board has (Documentation/porting.md): the battery through the firmware's charger protocols
+	// (with the PM6150's own QG as the fallback where they say nothing), the PMIC keys, the Goodix GT9886
+	// touch screen on I2C7 (gpio6/gpio7, reset gpio8, interrupt gpio9), and the OSM frequency tables.
+	features = "adsp", "battery-uefi", "battery-qg", "buttons-pmic", "touch-goodix-i2c", "cpufreq-epss", "display-scan",
+	           "gpu-a660", "torch-pm6150l", "bluetooth-wcn-uart", "modem-sm7150", "wifi-wcn3990", "haptic-pm6150",
+	           "speaker-tfa9874", "mic-wcd937x", "nfc-nxp";
+
+	// Frames shown by address (MiniIOMobileFramebuffer's flipping/scanout): the firmware's
+	// framebuffer reservation is cont_splash_region@9c000000, 0x1700000 bytes (23 MiB). The
+	// active display pipeline is VIG0 -> LM0 -> CTL0 -> INTF1 (soc.dtsi display { }).
+	screen {
+		statusbar-leading-shift = <0>;
+		flip-region = <0x1700000>;
+	};
+
+	// The framebuffer the UEFI reports: "display 1080 x 2340 at 9c000000" in the loader's log.
+	// This is how the loader recognizes the board and selects platform davinci.
+	loader {
+		fb-base = <0x9c000000>;
+		// The firmware has Qualcomm's charger protocols: the loader reads the battery and publishes it to XNU.
+		uefi-charger;
+	};
+
+	// The panel: qcom,mdss_dsi_ss_fhd_ea_f10_cmd ("ss ea fhd cmd dsi panel")
+	backlight {
+		type = "dcs";
+		panel-mode = "command";
+		min = <2>;
+		max = <2047>;
+		bytes = <2>;
+		byte-order = "msb-first";
+	};
+
+	// The keys on the PMICs, for the feature "buttons-pmic": SPMI slave << 8 | the high byte of the
+	// peripheral's registers.
+	buttons {
+		pon = <0x008>;
+		pon-name = "the PM6150's power-on block";
+		volume-up = <0x4c1>;
+		volume-up-name = "GPIO2 of the PM6150L";
+	};
+
+	// The touch screen: Goodix GT9886 (mainline goodix,gt9886; the vendor node calls it gt9889) on i2c7,
+	// which is gpio6/gpio7 (QUP11). Mainline: reset gpio8 active low, interrupt gpio9 level low,
+	// avdd-supply vreg_l6c_3p0 = PM6150L L6C, "ldoc6" in RPMh's command database, 3.0 V.
+	touch-i2c {
+		sda = <6>;
+		scl = <7>;
+		interrupt = <9>;
+		reset = <8>;
+		address = <0x5d>;
+		contacts = <10>;
+		coordinates = <1079 2339>;
+		analog-supply = "ldoc6";
+		analog-millivolts = <3000>;
+	};
+
+	// NFC: NXP NCI controller on i2c2 (gpio34/gpio35, QUP SE2), address 0x28. VEN gpio67, FIRM/DWL_REQ gpio36,
+	// IRQ gpio37 (level high), CLKREQ gpio31 (mainline sm7150-xiaomi-common/davinci dts).
+	nfc {
+		sda = <34>;
+		scl = <35>;
+		address = <0x28>;
+		enable = <67>;
+		firmware = <36>;
+		irq = <37>;
+		clkreq = <31>;
+	};
+
+	// The PMIC's real-time clock, read once at boot (rtc=0 leaves it alone): SPMI slave << 8 | the high byte
+	// of its RTC_RW block's registers.
+	rtc {
+		peripheral = <0x060>;
+		name = "the PM6150's RTC";
+	};
+
+	// The PM6150's fuel gauge (qgauge@4800 on SPMI slave 0, peripheral 0x48), read directly over SPMI when the
+	// resident UEFI's charger protocols report nothing. Design voltages are mainline's simple-battery node
+	// (sm7150-xiaomi-common.dtsi: 3.4 V to 4.4 V; charge full design 4000 mAh).
+	battery-qg {
+		peripheral = <0x048>;
+		name = "the PM6150's QG";
+		min-mv = <3400>;
+		max-mv = <4400>;
+	};
+
+	// The flashlight: the PM6150L's three-channel flash LED module (qcom,leds@d300 on slave 5), LED 2
+	// (mainline sm7150-xiaomi-davinci.dtsi: led-sources = <2>, so the second channel, 0-based 1), and the
+	// PM6150L's temperature alarm (temp-alarm@2400 on slave 4).
+	torch {
+		flash = <0x5d3>;
+		alarm = <0x424>;
+		channel = <1>;
+		mask = <3>;             // both LEDs: channels 1 and 2 (vendor qcom,led_switch_2 mask 0x03)
+	};
+
+	// Bluetooth: the WCN3998's Bluetooth on UART3 (serial engine 3 of the first QUP, 0x88c000; pins 38..41,
+	// function qup03=1). Its power is the WCN3998 PMU's four supplies through RPMh (mainline
+	// sm7150-xiaomi-common.dtsi: vddio=L10A 1.8 V, vddxo=L1C 1.8 V, vddrf=L2C 1.3 V, vddch0=L10C 3.3 V); this
+	// phone has no PMIC BT_EN or SW_CTRL pin -- WCN3990 series wakes on the two TX pulses (0xc0 at 2400 baud,
+	// 0xfc at 115200), so power-pulse is set and enable-ppid/sw-ctrl/rf-clock are left out. The patch and NVM
+	// are the phone's own (firmware/davinci/fw/).
+	bluetooth {
+		serial-engine = <0x0088c000>;
+		wrapper = <0x008c0000>;
+		clocks = <0x17004 0x17008 0x173c0>;
+		clock-source = <0x173c4>;
+		vote-register = <0x5200c>;
+		votes = <9 8 6 7 13>;
+		uart-pins = <38 39 40 41>;
+		uart-function = <1>;
+		power-pulse;
+		supplies = "ldoa10", "ldoc1", "ldoc2", "ldoc10", "ldoc11";
+		supply-mv = <1800 1800 1304 3300 3300>;
+		firmware = "fw";
+		rampatch = "crbtfw21.tlv";
+		nvm = "crnv21.bin";
+	};
+
+	// The port's own partition on the phone's storage: ~10 GiB at the end of unit 0, cut from userdata.
+	storage {
+		type-guid = "7c3457ef-0000-11aa-aa11-00306543ecac";
+		unique-guid = "fd6854ad-24aa-4fc3-94fe-290116858d68";
+		first-lba = <12683259>;
+		last-lba = <15304698>;
+		write-first = <1179648>;
+	};
+
+	// Wi-Fi: the WCN3998 on SNOC (the SoC's Wi-Fi MAC at 0x18800000), driven by Linux's ath10k on
+	// kernel/lx. Its firmware's WLFW service is the modem's; its four PMU rails and the SoC's
+	// WCSS supply are switched in board/wifi.c. The on-board board data (WCN3998 BDF) is the
+	// phone's own image/bdwlan.bin from the modem partition.
+	wifi {
+		radio-model = <2>;
+		board-data = "bdwlan.bin";
+	};
+
+	// Holding the processors back when hot. One value per group of the SoC file's cpufreq { }
+	// domain-cores (6 little, 2 big). These two are a starting policy, not values read from the
+	// phone: nothing forces them, and thermal is off until thermal=1 is passed.
+	thermal {
+		floor-mhz = <1000 1200>;
+	};
+
+	// The audio DSP, for the feature "adsp": its reserved memory is from the tree; the directory with
+	// this phone's adsp.mdt and its parts is yours to name (arch/arm64/boot/dts/_template/board.dts).
+	adsp {
+		firmware = "fw";
+		memory = <0x95700000>;
+		memory-size = <0x02600000>;
+	};
+
+	// The microphones' codec, for the feature "mic-wcd937x": its reset is LPI gpio6 (the tree's LPI gpio24,
+	// qcom,lpi-offset-tbl entry 24 = 0x18000 at lpi_pinctrl@62b40000), not the TLMM's gpio29.
+	mic {
+		codec-reset = <6>;
+		codec-reset-lpi;
+	};
+
+	// The vibration motor: the PM6150's vibrator LDO on SPMI slave 1 (peripheral 0x53, register block
+	// qcom,vibrator@5300), 3.0 V as mainline's qcom,vib-ldo-volt-uv (0x2dc6c0) and qcom,disable-overdrive.
+	haptic {
+		peripheral = <0x153>;
+		voltage-uv = <3000000>;
+		disable-overdrive;
+	};
+
+	// The speaker's amplifier: one NXP TFA9874 on I2C4 (gpio53 data, gpio54 clock, address 0x34; mainline
+	// sm7150-xiaomi-davinci.dtsi), reset gpio12 (active high), interrupt gpio56, fed by the primary MI2S
+	// (gpio49 bit clock, gpio50 frame sync, gpio52 data in / gpio51 data out; function pri_mi2s = 1).
+	speaker {
+		sda = <53>;
+		scl = <54>;
+		addresses = <0x34>;
+		interrupts = <56>;
+		reset = <12>;
+		sound-pins = <49 50 52 51>;
+		sound-function = <1>;
+	};
+
+	// Adreno 618 (qcom,chipid 0x06010800) in the Xiaomi Mi 9T / Redmi K20 (SM7150): A6xx gen1, no LPAC,
+	// a 32-bit SM7150 GMU. The ten GPU OPPs are mainline sm7150-xiaomi-common's, slowest first, with
+	// their RPMh supply levels (MIN_SVS 48, LOW_SVS 64, SVS 128, SVS_L1 192, NOM 256, NOM_L1 320,
+	// TURBO 384, TURBO_L1 416). The speed bin is qfprom@784000 gpu-speed-bin@1a2 bits <5 8>.
+	// The firmware is the phone's own, copied from /vendor/firmware to firmware/davinci/fw/.
+	gpu {
+		model = "Adreno 618";
+		chip-id = <0x06010800>;
+		firmware = "fw";
+		gmu-firmware = "a618_gmu.bin";
+		sqe-firmware = "a630_sqe.fw";
+		zap-mdt = "a615_zap.mdt";
+		zap-b02 = "a615_zap.b02";
+		gmem-kb = <512>;
+		primitive-fifo = <0x0018000>;
+		hang-cycles = <0x3fffff>;
+		speed-fuse = <0x1a2>;
+		highest-bank-bit = <14>;
+		gcc-debug-gpucc = <0x144>;
+		zap-must-authenticate;
+		legacy-gmu;
+		sm7150-clocks;
+		no-lpac;
+		zap-memory = <0x97f15000>;
+		zap-memory-size = <0x2000>;
+		smmu-size = <0x10000>;
+		smmu-stream-mask = <0>;
+		speeds-khz = <180000 267000 355000 430000 565000 610000 650000 700000 800000 825000>;
+		speed-levels = <48 64 128 192 256 320 320 384 384 416>;
+		default-speed = <5>;
+	};
+
+	// Cameras (vendor davinci-sdmmagpie-camera-sensor.dtsi, CamX V1.3.1 modules of the stock ROM).
+	// Not listed in `features` as "camera-sm7325": camera.c's SM7150 path starts only with a non-zero
+	// `cam` boot-arg, leaves torch=3 alone, and uses SPMI/RPMh VRM + TLMM instead of a PM8008's I2C.
+	// Rails here are "rpmh(<VRM resource> <mV>mV <VRM mode>)": 7 = PMIC5 LDO HPM / SMPS PWM, 6 = BOB AUTO.
+	camera {
+		pmic-pins = <0 1>;               // no PM8008 I2C bus on davinci; unused by the SM7150 path (schema requires two pins)
+		pmic-reset = <0x4c7>;            // tele CAMT_VDIG_EN: PM6150L GPIO8 (USID 4, periph 0xc7); other sensors' VDIG_EN are in camera.c
+		test-sensor = "wide";            // cam=1/cam=2 default target is the main wide IMX582; cam_sensor=tele/ultra/front selects another
+		darwin-sensor = "wide";          // iOS's back camera (cam=5's .darwin_sensor): the main wide IMX582, not tele
+		darwin-front = "front";          // iOS's front camera (.darwin_front): the pop-up S5K3T2
+		sensor@0 {
+			name = "tele";               // telephoto 8 MP: ov8856 module (slave 0x6c -> 7-bit 0x36, chip ID 0x885a at 0x300b; also OV8865 0x8865)
+			chip = "OV8856";
+			cci = <0 1>;                 // cam_cci0 (0xac4a000), master 1; module uses bit-banged I2C on DATA1/CLK1
+			pins = <19 20>;              // SDA = GPIO19 (CCI_I2C_DATA1), SCL = GPIO20 (CCI_I2C_CLK1), SOUTH TLMM tile
+			reset = <24>;                // CAMT_RESET = TLMM 24 (SOUTH tile, active high run / XCLR)
+			mclk = <3>;                  // MCLK3: camcc RCG 0x5064, branch 0x507c, 19.2 MHz from crystal
+			mclk-pin = <16>;             // GPIO16 cam_mclk (SOUTH tile, function 1)
+			csiphy = <3>;                // csiphy-sd-index 3 (CSIPHY3 at 0xace6000), 2 D-PHY lanes
+			vana = "rpmh(bobc1 3008mV 6)";   // cam_vana = pm6150l_bob (vendor VRM name "bobc1", AUTO mode 6)
+			vdig = "rpmh(smpc8 1352mV 7)";   // cam_vdig = pm6150l_s8 (VRM "smpc8", 1352 mV) + CAMT_VDIG_EN = PMIC GPIO8 (0x4c7)
+			vio = "rpmh(ldoa16 1800mV 7)";   // cam_vio = pm6150_l16 (VRM "ldoa16", 1.8 V HPM mode 7)
+			// cam_v_custom1 (module power kind 6 CUSTOM1) = pm6150l_l9 = RPMh "ldoc9" at 2856 mV, mode 7.
+		};
+		sensor@1 {
+			name = "ultra";              // ultra-wide 13 MP S5K3L6 (module slave 0x20 -> 7-bit 0x10, chip ID 0x30c6 at 0x0000)
+			chip = "S5K3L6";
+			cci = <1 0>;                 // cam_cci1 (0xac4b000), master 0 (cam-sensor@3 under &cam_cci1, cci-master 0)
+			pins = <27 28>;              // SDA = GPIO27 (CCI_I2C_DATA2), SCL = GPIO28 (CCI_I2C_CLK2), SOUTH TLMM tile
+			reset = <25>;                // CAMU_RESET = TLMM 25 (SOUTH tile); CAMU_VDIG_EN = TLMM 29 (NORTH) driven by camera.c on VDIG
+			mclk = <1>;                  // MCLK1: camcc RCG 0x5024, branch 0x503c
+			mclk-pin = <14>;             // GPIO14 cam_mclk
+			csiphy = <2>;                // csiphy-sd-index 2 (CSIPHY2 at 0xace4000)
+			vana = "rpmh(bobc1 3008mV 6)";
+			vdig = "rpmh(smpc8 1352mV 7)";   // + CAMU_VDIG_EN = TLMM GPIO29 (camera.c switches and restores it on VDIG)
+			vio = "rpmh(ldoa16 1800mV 7)";
+			// cam_v_custom1 (module power kind 6 CUSTOM1) = pm6150l_l9 = ldoc9 at 2856 mV, mode 7.
+		};
+		sensor@2 {
+			name = "wide";               // main wide 48 MP IMX582 (module slave 0x34 -> 7-bit 0x1a, chip ID 0x0582 at 0x0016)
+			chip = "IMX582";
+			cci = <0 0>;                 // cam_cci0, master 0 (cam-sensor@0 under &cam_cci0, cci-device 0, cci-master 0); bit-banged I2C
+			pins = <17 18>;              // SDA = GPIO17 (CCI_I2C_DATA0), SCL = GPIO18 (CCI_I2C_CLK0) per cam_cci0 gpio-req-tbl-label
+			reset = <26>;                // CAMW_RESET = TLMM 26 (SOUTH tile)
+			mclk = <2>;                  // MCLK2: camcc RCG 0x5044, branch 0x505c, 19.2 MHz from crystal
+			mclk-pin = <15>;             // GPIO15 cam_mclk (SOUTH tile)
+			csiphy = <0>;                // csiphy-sd-index 0 (CSIPHY0 at 0xace0000), 4 D-PHY lanes
+			vana = "rpmh(bobc1 3008mV 6)";   // cam_vana = pm6150l_bob ("bobc1", 3008 mV asked, mode 6; VRM step rounds to 3032 mV)
+			vdig = "rpmh(smpc8 1352mV 7)";   // cam_vdig = pm6150l_s8 + CAMW_VDIG_EN = PM6150L GPIO3 (PPID 0x4c2, camera.c)
+			vio = "rpmh(ldoa16 1800mV 7)";   // cam_vio = pm6150_l16 ("ldoa16", 1800 mV, mode 7)
+			// cam_v_custom2 (module power kind 7 CUSTOM2, first in pwrup) = pm6150l_l9 = ldoc9 at 2856 mV, mode 7.
+		};
+		sensor@3 {
+			name = "front";              // front pop-up 20 MP S5K3T2 (module slave 0xac -> 7-bit 0x56, chip ID 0x3142 at 0x0000)
+			chip = "S5K3T2";
+			cci = <0 0>;                 // cam_cci0, master 0 (cam-sensor@2 under &cam_cci0); shares pins 17/18 with wide, never both powered
+			pins = <17 18>;              // SDA = GPIO17 (CCI_I2C_DATA0), SCL = GPIO18 (CCI_I2C_CLK0), SOUTH TLMM tile
+			reset = <23>;                // CAMF_RESET = TLMM 23 (SOUTH tile)
+			mclk = <0>;                  // MCLK0: camcc RCG 0x5004, branch 0x501c, 19.2 MHz from crystal
+			mclk-pin = <13>;             // GPIO13 cam_mclk (SOUTH tile)
+			csiphy = <1>;                // csiphy-sd-index 1 (CSIPHY1 at 0xace2000), 4 D-PHY lanes
+			vana = "rpmh(bobc1 3008mV 6)";
+			vdig = "rpmh(smpc8 1352mV 7)";   // cam_vdig = pm6150l_s8 + CAMF_VDIG_EN = TLMM GPIO57 (camera.c drives and restores it)
+			vio = "rpmh(ldoa16 1800mV 7)";
+			// cam_v_custom1 (module power kind 6) = ldoc9 2856 mV mode 7; pop-up motor opened via weak hakios_cammotor_* before power_up.
+		};
+	};
+};

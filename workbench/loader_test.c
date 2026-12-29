@@ -706,13 +706,13 @@ nvram(void)
 
 /* ---- the payload's directory ----------------------------------------------------------------------- */
 
-static uint8_t *payload_at;
+static uint8_t *payload_ptr;
 
 static void
 payload_begin(void)
 {
 	memset(payload_area, 0, sizeof(payload_area));
-	payload_at = payload_area + sizeof(struct payload_header);
+	payload_ptr = payload_area + sizeof(struct payload_header);
 	((struct payload_header *)payload_area)->magic = PAYLOAD_MAGIC;
 	said[0] = 0;
 }
@@ -721,15 +721,15 @@ payload_begin(void)
 static const uint8_t *
 entry(const char *name, const void *bytes, uint32_t size)
 {
-	struct payload_entry *e = (struct payload_entry *)payload_at;
-	const uint8_t *data = payload_at + sizeof(*e);
+	struct payload_entry *e = (struct payload_entry *)payload_ptr;
+	const uint8_t *data = payload_ptr + sizeof(*e);
 
 	memset(e->name, 0, sizeof(e->name));
 	memcpy(e->name, name, strlen(name) < sizeof(e->name) ? strlen(name) : sizeof(e->name));
 	e->size = size;
-	memcpy(payload_at + sizeof(*e), bytes, size);
-	payload_at += sizeof(*e) + ((size + 15) & ~15u);
-	((struct payload_header *)payload_area)->size = (uint32_t)(payload_at - payload_area - sizeof(struct payload_header));
+	memcpy(payload_ptr + sizeof(*e), bytes, size);
+	payload_ptr += sizeof(*e) + ((size + 15) & ~15u);
+	((struct payload_header *)payload_area)->size = (uint32_t)(payload_ptr - payload_area - sizeof(struct payload_header));
 	return data;
 }
 
@@ -773,7 +773,7 @@ payload(void)
 	/* the directory ends at an empty name, or where the header says */
 	payload_begin();
 	entry("kernel", "k", 2);
-	payload_at += sizeof(struct payload_entry);
+	payload_ptr += sizeof(struct payload_entry);
 	((struct payload_header *)payload_area)->size += sizeof(struct payload_entry);
 	entry("usb", "", 0);
 	CHECK(parse_payload(&info, 0) == 1 && info.kernel != NULL && info.usb_mode == 0, "nothing is read after an empty name");
@@ -860,14 +860,14 @@ payload_damaged_ones(void)
 	struct payload_entry *e;
 
 	payload_begin();
-	e = (struct payload_entry *)payload_at;
+	e = (struct payload_entry *)payload_ptr;
 	entry("kernel", "the kernel", 11);
 	e->size = 0x40000000;                   /* (a gigabyte, in a payload of a few bytes) */
 	CHECK(parse_payload(&info, 0) == 0 && info.kernel == NULL && info.cmdline[0] == 0, "an entry past the payload's end: none");
 	CHECK(strstr(said, "are left: the payload is damaged") != NULL, "said: %s", said);
 
 	payload_begin();
-	e = (struct payload_entry *)payload_at;
+	e = (struct payload_entry *)payload_ptr;
 	entry("ramdisk", "an image", 9);
 	e->size = 0xfffffff8;                   /* (whose padding to sixteen would wrap on 32 bits) */
 	CHECK(parse_payload(&info, 0) == 0 && info.ramdisk == NULL, "one whose padding would wrap: none");

@@ -1,0 +1,198 @@
+/dts-v1/;
+
+// SM7150 (Snapdragon 730, codename sdmmagpie / sm6150 in Android's device tree).
+// What every board with this SoC shares: where its blocks are (Documentation/porting.md).
+/ {
+	name = "sm7150";
+	description = "sm7150";
+
+	// The clocks the display block's registers need before they can be read: for a "dcs" backlight and
+	// the feature "display-scan". The addresses are in the tree; the offsets are not -- they are in Linux's
+	// clock drivers for the SoC (gcc-sdmmagpie.c, dispcc-sdmmagpie.c).
+	clocks {
+		gcc = <0x00100000>;             // clock-controller@100000 (qcom,gcc-sdmmagpie); the only key of this section
+		                                // that the part drivers need
+		gcc-disp-ahb-cbcr = <0x0b00c>;  // gcc_disp_ahb_clk: its .halt_reg; from gcc_sm7150_critical_cbcrs[]
+		                                // in Linux drivers/clk/qcom/gcc-sm7150.c (GCC_DISP_AHB_CLK)
+		dispcc = <0x0af00000>;          // clock-controller@af00000 (qcom,dispcc-sdmmagpie)
+		dispcc-mdss-gdscr = <0x3000>;   // mdss_gdsc: its .gdscr; Linux dispcc-sm7150.c
+		dispcc-mdss-ahb-cbcr = <0x2080>; // dispcc_mdss_ahb_clk: its .halt_reg; Linux dispcc-sm7150.c
+	};
+
+	display {
+		dsi0 = <0x0ae94000>;            // the first DSI controller (cell-index 0), reg "dsi_ctrl"
+		intf1 = <0x0ae6b800>;           // for "display-scan": qcom,sde-intf-off's second entry (0x6b800) added to
+		                                // the MDP's base 0xae00000; qcom,sde-intf-type = "dp","dsi","dsi","dp"
+		// The firmware scans its framebuffer out through VIG0 (fbprobe: src0 0x9c000000 at
+		// 0xae05000), mixed by LM0 through CTL0 (0xae02000: qcom,sde-ctl-off 0x2000 from
+		// 0xae00000; intf_act 0x2, INTF1). A frame shown by address is flushed through
+		// CTL0's bit 0 (SSPP_VIG0), so the display controller fetches it without a CPU copy.
+		scanout-pipe = <0x0ae05000>;
+		scanout-flush-bit = <0>;
+		ctl0 = <0x0ae02000>;
+	};
+
+	// The SoC's own pins (TLMM), for the part drivers that drive them: the touch controllers', the speaker
+	// amplifier's, the haptic motor's, the cameras'.
+	pins {
+		// SM7150's TLMM is three tiles (EDK2's PlatformMemoryMapLib for sm7150: TLMM_WEST
+		// 0x03500000, TLMM_NORTH 0x03900000, TLMM_SOUTH 0x03d00000; Linux's sm7150.dtsi
+		// "pinctrl@3500000", reg-names "west", "north", "south"). The vendor's single node at
+		// 0x03400000 is the whole 16 MiB block, not the base of GPIO 0. A pin's registers are at
+		// its tile's base + 0x1000 * n, so a driver chooses the tile its pins belong to. The
+		// Goodix touch screen (gpio5..gpio9) and the microphones' codec reset (gpio29) are in the
+		// NORTH tile (GPIO 6 is 0x03906000), which tlmm is; the Bluetooth UART's gpio38..gpio41
+		// are in the SOUTH tile (pinctrl-sm7150.c's qup03 group).
+		tlmm = <0x3900000>;
+		tlmm-south = <0x3d00000>;
+		tlmm-west = <0x3500000>;
+	};
+
+	// The PMIC arbiter (qcom,spmi-pmic-arb), by its reg-names: for the features "buttons-pmic",
+	// "torch-pm8350c" and "camera-sm7325".
+	spmi {
+		core = <0x0c440000>;            // "core"
+		cnfg = <0x0c40a000>;            // "cnfg"
+		observer = <0x0e600000>;        // "obsrvr": reads
+		ee = <0>;                       // qcom,ee; optional, 0 if left out
+		channels = <0x0c600000>;        // "chnls": writes; optional, needed only by the drivers that write to a PMIC
+	};
+
+	// RPMh: for "ddr-rpmh", "adsp", "gpu-a660", and for the part drivers that ask it for a supply
+	// (the touch controller's, the speaker amplifier's, the cameras', Wi-Fi's). From this phone's
+	// apps_rsc: mailbox@18220000, compatible "qcom,tcs-drv", qcom,drv-id = <0x02>.
+	ipc {
+		aoss = <0x0c300000>;
+		ipcc = <0x00408000>;
+		smem = <0x86000000>;
+		smem-size = <0x200000>;
+		smem-lock = <0x01f43000>;
+	};
+
+	rpmh {
+		// Mainline sm7150.dtsi: aop_cmd_db_mem: aop-cmd-db@85f20000, size 0x20000 (inside the
+		// vendor's xbl_aop_mem carve-out). The vendor's own qcom,cmd-db@c3f000c is only 8 bytes
+		// inside qcom,rpmh-stats' sram@c3f0000, not a command database.
+		cmd-db = <0x85f20000>;           // reserved-memory node with compatible "qcom,cmd-db" (mainline)
+		cmd-db-size = <0x20000>;         // ...
+		rsc = <0x18220000>;             // apps_rsc drv-id 2 (mainline rsc@18220000 reg, vendor mailbox)
+		tcs-offset = <0x0d00>;          // qcom,tcs-offset: 0x18220d00 - 0x18220000
+	};
+
+	// The SMMU between the SoC's devices and memory (vendor's msm-arm-smmu-sdmmagpie.dtsi:
+	// apps-smmu@0x15000000). Wi-Fi's SNOC master is stream 0x240 with mask 1 (sdmmagpie.dtsi
+	// icnss node; mainline sm7150.dtsi wifi node).
+	smmu {
+		apps = <0x15000000>;
+		audio-stream = <0x1b21 0x0>;    // qcom,msm-audio-ion iommus <&apps_smmu 0x1b21 0> (mainline/stock)
+		wifi-stream = <0x240 0x1>;
+		camera-stream = <0x900 0x460>;  // vendor sdmmagpie-camera.dtsi msm_cam_smmu_ife: iommus <&apps_smmu 0x900 0x460>
+	};
+
+	// Camera subsystem of SM7150 (mainline sm7150.dtsi camcc@0xad00000 and camss@0xace0000, Linux
+	// drivers/clk/qcom/camcc-sm7150.c, gcc-sm7150.c; vendor sdmmagpie-camera.dtsi). The sensor driver
+	// on SM7150 currently uses camcc's titan_top_gdsc, MCLK0..3 and its pins, and powers sensors from
+	// RPMh VRM rails; the remaining clock offsets below are the SM7150 ones (not yupik's).
+	camera {
+		camcc = <0x0ad00000>;           // camcc: clock-controller@ad00000 (qcom,sm7150-camcc), reg 0x10000
+		ife = <0x0acc4000>;             // vfe_lite: mainline camss reg "vfe_lite" (vfe-lite at 0xacc4000)
+		csid = <0x0acc8000>;            // cam_csid_lite0: qcom,csid-lite0@acc8000 (qcom,csid-lite175)
+		csiphy = <0x0ace0000>;          // csiphy0: mainline camss reg "csiphy0" (CSIPHY3 = 0xace6000, +0x2000 each)
+		top-gdsc = <0xc1c4>;            // camcc_titan_top_gdsc.gdscr (camcc-sm7150.c; SM7325 has 0xc194)
+		pll0 = <0x0>;                   // camcc_pll0.offset
+		pll2 = <0x2000>;                // camcc_pll2.offset
+		// camcc_pll0/pll2 configs (unused by SM7150's 19.2 MHz crystal MCLK path, listed for schema):
+		pll0-config = <0x3e 0x44 0x8000 0x3100 0x0 0x0 0x0 0x0 0x0>;
+		pll2-config = <0x64 0x20000954 0x400003d6 0x0 0x30b>;
+		pll0-even-source = <2>;         // camcc_parent_map_0: P_CAMCC_PLL0_OUT_EVEN = 2
+		pll0-odd-source = <3>;          // camcc_parent_map_0: P_CAMCC_PLL0_OUT_ODD = 3
+		pll2-source = <5>;              // camcc_parent_map_2: P_CAMCC_PLL2_OUT_AUX = 5
+		mclk-rcg = <0x5004 0x5024 0x5044 0x5064>;          // camcc_mclk0..3_clk_src.cmd_rcgr
+		mclk-branch = <0x501c 0x503c 0x505c 0x507c>;       // camcc_mclk0..3_clk.enable_reg/halt_reg
+		csiphy-branch = <0x6020 0x6044 0x6068 0x608c>;     // camcc_csiphy0..3_clk.halt_reg
+		csiphy-timer-rcg = <0x6004 0x6028 0x604c 0x6070>;  // camcc_csi0..3phytimer_clk_src.cmd_rcgr
+		csiphy-timer-branch = <0x601c 0x6040 0x6064 0x6088>; // camcc_csi0..3phytimer_clk.halt_reg
+		slow-ahb-rcg = <0x7058>;        // camcc_slow_ahb_clk_src.cmd_rcgr
+		camnoc-axi-rcg = <0xc12c>;      // camcc_camnoc_axi_clk_src.cmd_rcgr
+		cphy-rx-rcg = <0xa064>;         // camcc_cphy_rx_clk_src.cmd_rcgr
+		ife-csid-rcg = <0xc020>;        // camcc_ife_lite_csid_clk_src.cmd_rcgr
+		ife-rcg = <0xc004>;             // camcc_ife_lite_clk_src.cmd_rcgr
+		cpas-ahb-branch = <0xc124>;     // camcc_cpas_ahb_clk.halt_reg
+		camnoc-axi-branch = <0xc148>;   // camcc_camnoc_axi_clk.halt_reg
+		ife-csid-branch = <0xc038>;     // camcc_ife_lite_csid_clk.halt_reg
+		ife-cphy-rx-branch = <0xc040>;  // camcc_ife_lite_cphy_rx_clk.halt_reg
+		ife-branch = <0xc01c>;          // camcc_ife_lite_clk.halt_reg
+		gcc-ahb-branch = <0x0b008>;     // GCC_CAMERA_AHB_CLK (gcc-sm7150.c critical clks: 0x0b008)
+		gcc-xo-branch = <0x0b02c>;      // GCC_CAMERA_XO_CLK (0x0b02c)
+		gcc-hf-axi-branch = <0xb020>;   // gcc_camera_hf_axi_clk.enable_reg
+		gcc-sf-axi-branch = <0xb06c>;   // gcc_camera_sf_axi_clk.enable_reg
+	};
+
+	// Temperature, for a board's thermal { }.
+	thermal {
+		tsens = <0x0c263000 0x0c265000>; // the TSENS controllers (at most eight), reg "tsens_tm_physical"
+	};
+
+	// The CPU frequency block: SM7150 uses the OSM, not EPSS. From the vendor's sm6150/sdmmagpie.dtsi,
+	// clock_cpucc: qcom,cpucc@18321000, compatible "qcom,clk-cpu-osm-sdmmagpie",
+	// reg-names "osm_l3_base", "osm_pwrcl_base", "osm_perfcl_base" — 0x1400 each.
+	cpufreq {
+		block = "osm";                  // the OSM layout, not EPSS (drivers/board/cpufreq_hw.h)
+		epss = <0x18323000>;            // osm_pwrcl_base, the little cluster's domain
+		epss-domain-size = <0x1400>;    // each domain's reg size
+		domains = <0x18323000 0x18325800>; // pwrcl, then perfcl: not one size apart (0x2800)
+		domain-cores = <6 2>;           // 6 little cores (capacity-dmips-mhz 0x1e8), 2 big (0x400)
+	};
+
+	// The Adreno 618's blocks, for the feature "gpu-a660". From the vendor's sm6150/sdmmagpie and
+	// mainline sm7150 trees: qcom,kgsl-3d0@5000000 (regs "kgsl_3d0_reg_memory", "cx_misc", "cx_dbgc",
+	// "qfprom_memory"), qcom,gmu@506a000 (regs "kgsl_gmu_reg", "kgsl_gmu_pdc_cfg", "kgsl_gmu_pdc_seq"),
+	// clock-controller@5090000, the GPU's own RSCC at 0x508d000 (vendor kgsl-3d0 reg "rscc" for
+	// non-A650 targets; mainline leaves it out and uses RPMh only), kgsl-smmu@5040000, qfprom and the
+	// GPU's TSENS controller. The A618 has no LPAC, so gpu { } lists no-lpac.
+	adreno {
+		gpu = <0x05000000>;             // qcom,kgsl-3d0, reg "kgsl_3d0_reg_memory"
+		gmu = <0x0506a000>;             // qcom,gmu, reg "kgsl_gmu_reg"
+		gpucc = <0x05090000>;           // clock-controller@5090000 (qcom,gpucc-sdmmagpie)
+		cx-misc = <0x0509e000>;         // qcom,kgsl-3d0, reg "cx_misc" (mainline "cx_mem")
+		rscc = <0x0508d000>;            // the GMU's RPMh channel (vendor reg "rscc"; RSCC_OFFSET_LEGACY)
+		smmu = <0x05040000>;            // arm,smmu-kgsl@5040000 (mainline kgsl-smmu@5040000)
+		pdc = <0x0b290000>;             // qcom,gmu, reg "kgsl_gmu_pdc_cfg"
+		pdc-seq = <0x0b490000>;         // qcom,gmu, reg "kgsl_gmu_pdc_seq"
+		qfprom = <0x00780000>;          // qfprom@780000; its error-corrected copy at 0x784000
+		tsens = <0x0c265000>;           // tsens1: the GPU's two sensors (gpuss-0, gpuss-1)
+	};
+
+	// The low-power audio subsystem's blocks on the microphones' path, for the feature "mic-wcd937x". From the
+	// SoC's -audio.dtsi (the vendor's): tx-macro@62ec0000, va-macro@62f20000, tx_swr_master@62ed0000, and the
+	// LPI pinctrl at 62b40000 (mainline 62b52000 = gpio0 of its table, i.e. vendor gpio18). The davinci tree has
+	// no qcom,swrm-hctl-reg (tx-swr-hctl = 0: skipped). Its slew registers are bolero's slew_rate_reg1/2
+	// (0x62b6f000 = lpi 0x2f000, 0x62b6f004), values 0x3333 and 0x0f. Stock pins: vendor gpio18/19/20 = mainline
+	// LPI gpio0/1/2, functions func2/func3/func2, bus-hold, 8 mA. The slew-bit list is unused for this codec.
+	lpass {
+		tx-macro = <0x62ec0000>;
+		va-macro = <0x62f20000>;
+		tx-swr = <0x62ed0000>;
+		tx-swr-hctl = <0x0>;
+		lpi = <0x62b52000>;
+		lpi-slew = <0x62b6f000>;
+		swr-tx-pins = <0 1 2>;
+		swr-tx-slew = <0 2 4>;
+	};
+
+	// What the loader (arch/arm64/boot/) tells the kernel of the machine, for boards with a loader { } section.
+	platform {
+		io-base = <0x00400000>;         // one window over the SoC's peripherals, never 0. The pair is what the
+		io-size = <0x3fc00000>;         // Snapdragon 7-series ports use. CAVEAT: gcc sits at 0x100000, below this
+		                                // window's start; settle both against the loader's log before trusting them.
+		gic-dist = <0x17a00000>;        // the arm,gic-v3 node's reg: its first entry
+		gic-redist = <0x17a60000>;      // ... its second
+		restart-reason = <0x146aa65c>;  // qcom,msm-imem restart_reason: 0x146aa000 + 0x65c (ABL reads it after reset)
+		ufs = <0x01d84000>;             // optional: the UFS host controller (the ufshc node's reg "ufs_mem"), for the
+		                                // loader's and the kernel's own requests to the storage (ufs_native=)
+		psci = "smc";                   // the psci node's method: "smc" or "hvc"
+		cores = <8>;                    // the cpu@ nodes
+		core-shift = <8>;               // where the core's number is in its reg: 8 for 0x000, 0x100 ..., 0 for 0, 1 ...
+		small-cores = <0x3f>;           // optional: a bit for each core of the lowest capacity-dmips-mhz
+	};
+};

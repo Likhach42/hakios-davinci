@@ -123,6 +123,22 @@ host_strnstr(const char *s, const char *find, size_t slen)
 #define get mpss_get
 #include "board/mpss.c"
 
+/* loc.c and the baseband bridge are not built into this host test: the GNSS/IMS hooks answer as absent */
+int hakios_loc_client_xtra_part_to(struct hakios_loc_client *client __unused, uint16_t msg __unused, uint32_t total __unused,
+    uint16_t parts __unused, uint16_t part __unused, const uint8_t *data __unused, uint16_t size __unused) { return ENXIO; }
+int hakios_loc_client_set_opmode(struct hakios_loc_client *client __unused, uint32_t opmode __unused) { return ENXIO; }
+int hakios_loc_client_supported_query(struct hakios_loc_client *client __unused) { return ENXIO; }
+int hakios_loc_client_register(struct hakios_loc_client *client __unused, uint32_t mask __unused) { return ENXIO; }
+int hakios_loc_client_start_step(struct hakios_loc_client *client __unused, uint8_t session_id __unused) { return ENXIO; }
+int hakios_loc_client_engine_lock(struct hakios_loc_client *client __unused, uint32_t lock __unused) { return ENXIO; }
+int hakios_loc_client_inform_revision(struct hakios_loc_client *client __unused) { return ENXIO; }
+int hakios_bb_bridge_qrtr(uint32_t dst_port __unused, uint32_t src_node __unused, uint32_t src_port __unused,
+    const void *body __unused, uint32_t size __unused) { return 0; }
+void hakios_bb_bridge_start(void) { }
+void hakios_bb_bridge_ready(void) { }
+void hakios_bb_bridge_server(uint32_t service __unused, uint32_t instance_word __unused, uint32_t node __unused,
+    uint32_t port __unused, int arrived __unused) { }
+
 /* the modem's GNSS client (board/loc.c): not opened here, so no session is started or stopped */
 int hakios_loc_client_open(struct hakios_loc_client *c __unused, const struct hakios_qrtr_ops *t __unused, void (*changed)(void *, const struct hakios_loc_state *) __unused, void *context __unused) { return ENODEV; }
 int hakios_loc_client_start(struct hakios_loc_client *c __unused) { return ENODEV; }

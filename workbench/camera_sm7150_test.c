@@ -32,6 +32,7 @@ extern const char *board;
 extern const char *boot_args;
 
 vm_offset_t ml_io_map(vm_offset_t phys, vm_size_t size __unused) { return phys; }
+vm_offset_t ml_io_map_wcomb(vm_offset_t phys __unused, vm_size_t size __unused) { static uint8_t zero[0x10000]; return (vm_offset_t)zero; }
 uint64_t kvtophys(vm_offset_t va) { return va; }
 
 int

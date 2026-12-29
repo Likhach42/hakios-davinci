@@ -101,6 +101,10 @@ consider_spanning_group(uint64_t glo, uint64_t ghi, uint64_t *best_base, uint64_
 		}
 		base += LOW_DMA_SIZE;
 	}
+	/* a window must never cover the payload reservation: leave that range to the single-block path, which skips it */
+	if (base < PAYLOAD_BASE + PAYLOAD_MAX_SIZE && end > PAYLOAD_BASE) {
+		return;
+	}
 	size = end - base;
 	if (size > *best_size) {
 		*best_base = base;
@@ -118,6 +122,8 @@ consider_spanning_group(uint64_t glo, uint64_t ghi, uint64_t *best_base, uint64_
 static void
 mmu_fix_access_flags(uint64_t start, uint64_t end)
 {
+#if defined(__aarch64__)
+
 	uint64_t ttbr0, tcr, root, fixed = 0;
 	__asm__ volatile ("mrs %0, ttbr0_el1" : "=r" (ttbr0));
 	__asm__ volatile ("mrs %0, tcr_el1" : "=r" (tcr));
@@ -171,6 +177,11 @@ mmu_fix_access_flags(uint64_t start, uint64_t end)
 	}
 	__asm__ volatile ("dsb ish\n\ttlbi vmalle1is\n\tdsb ish\n\tisb" ::: "memory");
 	print("mmu: access flag set on %d entries for window %x..%x\n", fixed, start, end);
+
+#else
+	(void)start;
+	(void)end;
+#endif
 }
 
 static int

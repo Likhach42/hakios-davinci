@@ -95,6 +95,7 @@ hakios_net_link_state_unit(unsigned unit, bool up)
 	}
 }
 
+int umi_bb_data_input(uint32_t mux __unused, const uint8_t *ip __unused, uint32_t length __unused) { return 0; }
 #pragma GCC diagnostic ignored "-Wformat"
 #include "board/cell.c"
 

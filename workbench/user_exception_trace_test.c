@@ -38,6 +38,7 @@ typedef struct fake_task *task_t;
 struct fake_thread {
 	queue_chain_t task_threads;
 	int state;
+	uint64_t wait_event;
 };
 #define TH_RUN                  0x04
 static struct fake_task the_task, kernel_task_itself;

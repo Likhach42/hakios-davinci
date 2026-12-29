@@ -34,6 +34,7 @@ static unsigned sda_pin = 4, scl_pin = 5;
 extern char log_text[];
 
 vm_offset_t ml_io_map(vm_offset_t phys, vm_size_t size __unused) { return phys; }
+vm_offset_t ml_io_map_wcomb(vm_offset_t phys __unused, vm_size_t size __unused) { static uint8_t zero[0x10000]; return (vm_offset_t)zero; }
 vm_offset_t ml_io_map_unmappable(vm_offset_t phys, vm_size_t size __unused, unsigned int flags __unused) { return phys; }
 uint64_t kvtophys(vm_offset_t va) { return va; }
 
@@ -541,7 +542,8 @@ smmu_found_not_taken(void)
 	frames = (vm_offset_t)memory;
 	frames_bytes = sizeof(memory);
 	tables_refused = true;
-	CHECK(!smmu_up() && broken && smmu_match == 1, "no memory for the tables: not set up (match register %u found)", smmu_match);
+	CHECK(!smmu_up() && broken && smmu_match_n == 1 && smmu_match[0] == 1,
+	    "no memory for the tables: not set up (match register %u found)", smmu_match_n ? smmu_match[0] : ~0u);
 	/* meanwhile the Wi-Fi driver takes the free match register for its stream, through context 1 */
 	*cell(smmu + SMMU_SMR(1)) = 1u << 31 | 1u << 16 | 0x1c00;
 	*cell(smmu + SMMU_S2CR(1)) = 1;
@@ -551,8 +553,8 @@ smmu_found_not_taken(void)
 	/* the next session: the next free one, taken, and put back at its end */
 	broken = false;
 	tables_refused = false;
-	CHECK(smmu_up() && smmu_match == 2 && smmu_context_n == 2 && (*cell(smmu + SMMU_SMR(2)) >> 31), "set up through match register %u, "
-	    "context %u: %s", smmu_match, smmu_context_n, log_text);
+	CHECK(smmu_up() && smmu_match_n == 1 && smmu_match[0] == 2 && smmu_context_n == 2 && (*cell(smmu + SMMU_SMR(2)) >> 31),
+	    "set up through match register %u, context %u: %s", smmu_match_n ? smmu_match[0] : ~0u, smmu_context_n, log_text);
 	titan_down();
 	CHECK(*cell(smmu + SMMU_SMR(2)) == 0 && *cell(smmu + SMMU_S2CR(2)) == 0 && *cell(smmu + SMMU_SMR(1)) == (1u << 31 | 1u << 16 | 0x1c00),
 	    "its own put back, the other's left: smr %#x / %#x", *cell(smmu + SMMU_SMR(2)), *cell(smmu + SMMU_SMR(1)));

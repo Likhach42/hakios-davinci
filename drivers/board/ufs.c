@@ -1786,7 +1786,7 @@ ufs_native_check(void)
 	/* darwin: 32 spread megabytes, 256 scattered blocks, 32 pieces that begin and end inside a block */
 	if (going && (part = ufs_entry("darwin")) < BLOCK_MAX_PARTS && ufs_lun[part] != 0xff) {
 		struct ufs_span s[256];
-		uint64_t bytes = ufs_part_bytes(part), seed = 0x9e3779b97f4a7c15ULL, total = 0;
+		uint64_t bytes = ufs_part_bytes(part), seed = 0x9e3779b97f4a7c15ULL;
 
 		for (uint32_t k = 0; k < 32; k++) {
 			s[k] = (struct ufs_span){ part, (bytes - (1 << 20)) / 32 * k / 4096 * 4096, 1 << 20 };
@@ -1800,7 +1800,6 @@ ufs_native_check(void)
 		for (uint32_t k = 0; k < 32; k++) {
 			seed = seed * 6364136223846793005ULL + 1442695040888963407ULL;
 			s[k] = (struct ufs_span){ part, (seed >> 16) % (bytes - (2 << 20)), 1 + (seed >> 40) % (512 << 10) };
-			total += s[k].len;
 		}
 		going = going && ufs_compare_batch(s, 32, "unaligned pieces", false);
 	}
@@ -1952,31 +1951,31 @@ static void
 ufs_watch_loader(void *param __unused, wait_result_t wr __unused)
 {
 	uint64_t last = ufs_watch->beats, quiet = 0, rounds = 0;
-	bool said = false;
+	bool announced = false;
 
 	for (;;) {
 		uint64_t beats;
 
 		IOSleep(1000);
 		beats = ufs_watch->beats;
-		/* (said again once the log is kept: what the kernel prints as it starts does not reach the run's log) */
+		/* (announced again once the log is kept: what the kernel prints as it starts does not reach the run's log) */
 		if (++rounds == 30) {
 			printf("ufs: the loader's loop is watched (%llu passes so far)\n", beats);
 		}
 		if (beats != last) {
-			if (said) {
+			if (announced) {
 				printf("ufs: the loader goes round again after %llu s silent (%llu passes now)\n", quiet, beats);
 			}
 			last = beats;
 			quiet = 0;
-			said = false;
+			announced = false;
 			continue;
 		}
-		if (++quiet >= 3 && !said) {
+		if (++quiet >= 3 && !announced) {
 			uint64_t now = __builtin_arm_rsr64("CNTVCT_EL0"), at = ufs_watch->stage_at, freq = ufs_watch->freq;
 			uint32_t stage = ufs_watch->stage, detail = ufs_watch->detail;
 
-			said = true;
+			announced = true;
 			printf("ufs: THE LOADER IS SILENT: no pass of its loop for %llu s (%llu passes); it is at stage %u, %s, detail %#x, "
 			    "for %llu ms; this kernel's request %u, answered %u\n", quiet, beats, stage, ufs_watch_stage_name(stage), detail,
 			    freq != 0 && now > at ? (now - at) * 1000 / freq : 0, ufs_page->ask.request, ufs_page->answer.answered);

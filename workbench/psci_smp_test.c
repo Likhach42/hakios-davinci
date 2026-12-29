@@ -104,6 +104,7 @@ gic_v3_irq_signal_stop(uint32_t phys_id)
 }
 static unsigned cpu_shutdowns, quiesces;
 void gic_v3_irq_cpu_shutdown(void) { cpu_shutdowns++; }
+uint32_t gic_v3_timer_intid(void) { return 30; }
 /* the drivers' shared interrupts disabled in the distributor: only for the end of the system */
 void gic_v3_irq_quiesce(void) { quiesces++; }
 static bool stop_sent_to(uint32_t phys_id)

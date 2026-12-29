@@ -86,6 +86,14 @@ get_memory_map(uint64_t *size, void *map, uint64_t *key, uint64_t *desc_size, ui
 }
 
 static efi_status EFIAPI
+free_pages(uint64_t addr, uint64_t pages)
+{
+	(void)addr;
+	(void)pages;
+	return 0;
+}
+
+static efi_status EFIAPI
 allocate_pages(int how, int kind, uint64_t pages, uint64_t *at)
 {
 	if (claim_count < 4) {
@@ -104,7 +112,7 @@ allocate_pages(int how, int kind, uint64_t pages, uint64_t *at)
 	return claim_status;            /* (also for a claim of nothing: firmwares differ) */
 }
 
-static efi_boot_services services = { .get_memory_map = get_memory_map, .allocate_pages = allocate_pages };
+static efi_boot_services services = { .free_pages = free_pages, .get_memory_map = get_memory_map, .allocate_pages = allocate_pages };
 static struct payload_info payload;
 
 static int
@@ -150,7 +158,7 @@ phone_8gb(void)
 	    "memory under 4 GB is asked for as well, once");
 	CHECK(low_dma == 0x90000000ULL, "and kept: %#llx", (unsigned long long)low_dma);
 	/* asked again (the next run of a kernel): the same window, the firmware is not asked */
-	CHECK(choose() == 1 && maps_asked == 1 && claim_count == 2, "the window is chosen once");
+	CHECK(choose() == 1 && maps_asked == 2 && claim_count == 2, "the window is chosen once (the map is read once more for the snapshot)");
 }
 
 /* the payload nearer the range's end: the window is what precedes it */

@@ -104,6 +104,8 @@ printed_has(const char *text)
 #undef set
 #undef printf
 
+bool hakios_awdl_up(void) { return false; }
+
 static int failures;
 #define CHECK(cond, ...) do { if (!(cond)) { failures++; fprintf(stderr, "FAIL %s:%d: %s: ", __FILE__, __LINE__, #cond); \
 	fprintf(stderr, __VA_ARGS__); fprintf(stderr, "\n"); } } while (0)
@@ -117,7 +119,7 @@ request(bool is_set, int32_t type, void *buffer, uint32_t length, struct apple80
 {
 	struct apple80211req request = { .req_if_name = "en0", .req_type = type, .req_len = length,
 		                         .req_data = (user_addr_t)(uintptr_t)buffer };
-	int error = hakios_apple80211_ioctl(is_set ? SIOCSA80211 : SIOCGA80211, &request);
+	int error = hakios_apple80211_ioctl(is_set ? SIOCSA80211 : SIOCGA80211, &request, false);
 
 	if (out != NULL) {
 		*out = request;
@@ -549,7 +551,7 @@ refusals(void)
 {
 	uint8_t buffer[64];
 
-	CHECK(hakios_apple80211_ioctl(0xc0206911, buffer) == EOPNOTSUPP, "another ioctl");
+	CHECK(hakios_apple80211_ioctl(0xc0206911, buffer, false) == EOPNOTSUPP, "another ioctl");
 	CHECK(request(false, 999, buffer, sizeof(buffer), NULL) == EOPNOTSUPP, "a get not built");
 	CHECK(request(true, 999, buffer, sizeof(buffer), NULL) == EOPNOTSUPP, "a set not built");
 	CHECK(request(false, 1, buffer, sizeof(buffer), NULL) == ENXIO, "the name of no network");
@@ -713,15 +715,16 @@ join_kinds_not_built(void)
 static void
 capabilities(void)
 {
-	uint8_t bits[16];
+	uint8_t bits[24];
 	struct apple80211req answered;
 
 	memset(bits, FILL, sizeof(bits));
 	CHECK(request(false, 12, bits, sizeof(bits), &answered) == 0, "answered");
-	CHECK(untouched(bits, 13, sizeof(bits)), "13 bytes, no more");
+	CHECK(untouched(bits, 21, sizeof(bits)), "21 bytes, no more");
 	CHECK((bits[3 / 8] & 1u << 3 % 8) != 0, "WPA2 (3)");
 	CHECK((bits[52 / 8] & 1u << 52 % 8) == 0 && (bits[75 / 8] & 1u << 75 % 8) == 0, "not 52 (MFP) nor 75 (SAE): %#x %#x",
 	    bits[52 / 8], bits[75 / 8]);
+	CHECK((bits[32 / 8] & 1u) == 0, "AWDL bit only when awdl0 is up");
 }
 
 int

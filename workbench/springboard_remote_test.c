@@ -312,6 +312,10 @@ said_count(const char *text)
 }
 
 #pragma GCC diagnostic ignored "-Wunused-function"
+#ifndef SIRI_PREWARM_ORB_IMP
+#define SIRI_PREWARM_ORB_IMP 0x226749a6cUL
+#endif
+static void clock_glass_hooks(void) { }
 #include "inject_sb_remote.c"
 #pragma GCC diagnostic warning "-Wunused-function"
 #ifndef LAYERS_DEPTH_MAX

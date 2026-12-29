@@ -141,6 +141,7 @@ hakios_test_wr(vm_offset_t address, uint32_t value)
 	}
 }
 vm_offset_t ml_io_map(vm_offset_t phys, vm_size_t size __unused) { return phys; }
+vm_offset_t ml_io_map_wcomb(vm_offset_t phys __unused, vm_size_t size __unused) { static uint8_t zero[0x10000]; return (vm_offset_t)zero; }
 vm_offset_t ml_io_map_unmappable(vm_offset_t phys, vm_size_t size __unused, unsigned int flags __unused) { return phys; }
 uint64_t kvtophys(vm_offset_t va) { return va; }
 int kmem_alloc(void *map __unused, vm_offset_t *address __unused, vm_size_t size __unused, int flags __unused, int tag __unused) { return 1; }
@@ -277,7 +278,7 @@ clock_plan(void)
 	CHECK(pll0_khz() == 1200000 && pll0_output_khz(false) == 600000 && pll0_output_khz(true) == 400000,
 	    "PLL0 %u kHz, even %u, odd %u", pll0_khz(), pll0_output_khz(false), pll0_output_khz(true));
 	CHECK(pll2_khz() == 1440000 && mclk_24mhz_n() == 6, "PLL2 %u kHz, MCLK n %u", pll2_khz(), mclk_24mhz_n());
-	CHECK(rcg_plan(), "planned: %s", log_text);
+	CHECK(rcg_plan(rcgs, sizeof(rcgs) / sizeof(rcgs[0])), "planned: %s", log_text);
 	for (unsigned i = 0; i < sizeof(rcgs) / sizeof(rcgs[0]); i++) {
 		CHECK(rcgs[i].divider == dividers[i] && rcgs[i].source == sources[i], "%s: source %u, divider %u", rcgs[i].name,
 		    rcgs[i].source, rcgs[i].divider);
@@ -287,7 +288,7 @@ clock_plan(void)
 	board = board_to_change();
 	board->camera.pll0_config[0] = 0x30;
 	board->camera.pll0_config[2] = 0;
-	CHECK(!rcg_plan() && logged("slow_ahb at 80000 kHz is no whole number of halves of PLL0's even output (460800 kHz)"),
+	CHECK(!rcg_plan(rcgs, sizeof(rcgs) / sizeof(rcgs[0])) && logged("slow_ahb at 80000 kHz is no whole number of halves of PLL0's even output (460800 kHz)"),
 	    "refused: %s", log_text);
 	board->camera.pll2_config[0] = 0x4c;
 	CHECK(mclk_24mhz_n() == 0 && logged("PLL2 at 1459200 kHz"), "refused: %s", log_text);
