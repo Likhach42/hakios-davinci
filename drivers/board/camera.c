@@ -58,6 +58,31 @@
  *           and blocks without the sensor (capture_tpg() below)
  *   cam=4   the sensor's own frames that way, through its CSIPHY (capture_sensor() below)
  *
+ * On SM7150 (Xiaomi Mi 9T, davinci: board->soc "sm7150") the wiring and supplies are the board's, not a PM8008's:
+ * TLMM is three tiles (pins.tlmm north, pins.tlmm_south south, pins.tlmm_west west), supplies are RPMh VRM
+ * regulators of the PM6150/PM6150L (cam_vio = ldoa16, cam_vana = bobc1, cam_vdig = smpc8 plus its enable GPIO)
+ * and kinds 6/7 of the module's power sequence are cam_v_custom1/cam_v_custom2 (both pm6150l_l9 = ldoc9 on
+ * davinci: CUSTOM1 on tele/ultra/front, CUSTOM2 on the wide IMX582). VDIG_EN per sensor: tele PM6150L GPIO8
+ * (board's pmic-reset 0x4c7), wide IMX582 PM6150L GPIO3 (0x4c2), ultra S5K3L6 TLMM GPIO29, front S5K3T2 TLMM
+ * GPIO57. Supported there:
+ *
+ *   cam=1   a look, reading only: camcc's titan GDSC and MCLK registers and the sensor's TLMM pins
+ *   cam=2   power up by the module's sequence (MCLK from the crystal, 19.2 MHz), read and log the chip ID,
+ *           then power down. For OV8856 both chip IDs 0x885a (OV8856) and 0x8865 (OV8865, same register map)
+ *           count as a match; cam_sensor=NAME (wide, tele, ultra, front; default the board's test-sensor):
+ *   cam_stream=1  with cam=2 on SM7150: also write the sensor's init and resN tables (cam_mode=N, default 0),
+ *           stream on ("on" table), read 0x0100 back after 30 ms, then stream off and power down.
+ *   cam_force=1  with cam=2 cam_stream=1 on SM7150: allow init/res tables even when the chip ID was not the
+ *           module's accepted ID (for bringing up a module variant after checking its log).
+ *
+ * The front S5K3T2 is a pop-up module: its motor is raised through hakios_cammotor_open() (weak, linked from
+ * cammotor.c) only before powering the sensor up (a cam=2 front power/stream session, or a Darwin session),
+ * never on cam=1 or on selection alone; if open returns non-zero the sensor is left unpowered. It is
+ * retracted through hakios_cammotor_close() only after the sensor's supplies, MCLK and reset have gone down.
+ *
+ * cam=3, cam=4 and cam=5 (DMA/ISP/Darwin frame paths of SM7325) are refused on SM7150 rather than run with
+ * another SoC's CSIPHY/CSID register map. Everything else is done only when cam= is non-zero.
+ *
  * Which sensor it works on is the board's: see sensors_from_board() below.
  *
  * Limits, whatever asks: Android's voltages only (each sensor's supplies as the board's sensor@N gives
@@ -104,6 +129,15 @@ HAKIOS_DEFINE_SAY(!leaving && ml_get_interrupts_enabled())
 
 #define wait_ms(ms)             hakios_wait_ms((ms), leaving)   /* (spun on the way out) */
 
+/* the board's SoC file names its SoC ("sm7150" on davinci; NULL on bare test boards) */
+static bool
+is_sm7150(void)
+{
+	const char *soc = hakios_board()->soc;
+
+	return soc != NULL && strcmp(soc, "sm7150") == 0;
+}
+
 static void
 give_up(const char *why)
 {
@@ -119,6 +153,45 @@ give_up(const char *why)
 static vm_offset_t tlmm;
 #define HAKIOS_TLMM             tlmm
 #include "tlmm.h"                    /* a pin's two registers, and the four things done with them */
+
+/*
+ * SM7150's TLMM is three tiles, and pin n's register is at its tile's base + 0x1000 * n (Linux
+ * pinctrl-sm7150.c: .ctl_reg = REG_SIZE * id, .io_reg = 4 + REG_SIZE * id, and .tile per PINGROUP,
+ * enum { NORTH = 0, SOUTH = 1, WEST = 2 }). davinci's soc.dtsi has pins.tlmm = north (0x3900000),
+ * tlmm-south = 0x3d00000 and tlmm-west = 0x3500000. On any other board cam_tlmm_reg() is the plain
+ * tlmm + 0x1000 * n it always was, so SM7325's behaviour and tests do not change. GPIO_CFG/GPIO_IO
+ * are redefined before i2c_gpio.h is included, so bit-banged I2C gets the right tile too.
+ */
+static vm_offset_t tlmm_south_map, tlmm_west_map;
+static const uint8_t sm7150_pin_tile[120] = {
+	1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+	1, 1, 1, 1, 1, 0, 1, 2, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0,
+	2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	0, 0, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2,
+	2, 2, 2, 2, 2, 0, 0, 0, 2, 0, 0, 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2,
+};
+
+static vm_offset_t
+cam_tlmm_reg(unsigned pin, unsigned offset)
+{
+	if (is_sm7150()) {
+		unsigned tile = pin < 120 ? sm7150_pin_tile[pin] : 0;
+		vm_offset_t base = tlmm;
+
+		if (tile == 1 && tlmm_south_map != 0) {
+			base = tlmm_south_map;
+		} else if (tile == 2 && tlmm_west_map != 0) {
+			base = tlmm_west_map;
+		}
+		return base + 0x1000UL * pin + offset;
+	}
+	return tlmm + 0x1000UL * pin + offset;
+}
+
+#undef GPIO_CFG
+#undef GPIO_IO
+#define GPIO_CFG(n)             cam_tlmm_reg((n), 0)
+#define GPIO_IO(n)              cam_tlmm_reg((n), 4)
 
 /*
  * The sensors come from the board (camera { } and its sensor@N { } in board.dts): where each is wired
@@ -148,6 +221,12 @@ static const struct chip {
 	{ "S5KHM2SD", "camera-s5khm2sd.tab", REGS_SMIA, 1, 2, true, 32, 0x800 },
 	{ "OV16A1Q", "camera-ov16a1q.tab", REGS_OV16, 3, 0, false, 0x100, 0xf80 },
 	{ "S5K4H7", "camera-s5k4h7.tab", REGS_SMIA, 1, 2, false, 32, 0x200 },
+	{ "OV8856", "camera-ov8856.tab", REGS_OV16, 3, 3, false, 0x40, 0x7ff },
+	{ "S5K3L6", "camera-s5k3l6.tab", REGS_SMIA, 1, 1, false, 0x40, 0xfff },
+	/* IMX582: Sony SMIA timing, CFA RGGB (camraw 0); its analog gain 0x0204 is a 1-byte reciprocal code (0 = 1x), so exposure stays off */
+	{ "IMX582", "camera-imx582.tab", REGS_SMIA, 0, 0, false, 1, 0xf0 },
+	/* S5K3T2: Samsung SMIA timing and group hold 0x0104, CFA GRBG (camraw 1); chip ID 0x3142 (module .bin/.tab) */
+	{ "S5K3T2", "camera-s5k3t2.tab", REGS_SMIA, 1, 1, false, 0x40, 0xfff },
 };
 /* a sensor as the rest of this file works on it: the board's wiring, its chip's ways, its clocks' registers */
 struct sensor_hw {
@@ -771,7 +850,7 @@ show_clocks(void)
 static bool
 camcc_put(uint32_t offset, uint32_t value, uint32_t check_mask)
 {
-	if (offset != TITAN_TOP_GDSCR && offset != MCLK_CFG_RCGR && offset != MCLK_CMD_RCGR && offset != MCLK_CBCR && offset != MCLK_M &&
+	if (offset != TITAN_TOP_GDSCR && offset != 0xa004 && offset != MCLK_CFG_RCGR && offset != MCLK_CMD_RCGR && offset != MCLK_CBCR && offset != MCLK_M &&
 	    offset != MCLK_N && offset != MCLK_D && !(offset >= PLL2_BASE && offset <= PLL2_BASE + PLL2_STATUS)) {
 		give_up("a camcc register that is not to be written");
 		return false;
@@ -920,6 +999,12 @@ mclk_on(uint32_t khz)
 	bool pll = khz == 24000;
 	uint32_t n = pll ? mclk_24mhz_n() : 0;
 
+	if (is_sm7150() && khz != 19200) {
+		say("camera: SM7150 MCLK asked for %u kHz: only 19.2 MHz from the crystal is set up here\n", khz);
+		give_up("an MCLK rate not set up on SM7150");
+		return false;
+	}
+
 	if (pll && n == 0) {
 		give_up("an MCLK the PLL cannot make");
 		return false;
@@ -951,7 +1036,7 @@ mclk_on(uint32_t khz)
 		give_up("a clock that does not come on");
 		return false;
 	}
-	wr(GPIO_CFG(hw->mclk_pin), CFG_FUNCTION(1) | CFG_DRIVE_MA(4));    /* cam_mclk, no pull, 4 mA: cam_macro_mclk_active, cam_wide_mclk_active */
+	wr(GPIO_CFG(hw->mclk_pin), CFG_FUNCTION(1) | CFG_DRIVE_MA(is_sm7150() ? 2 : 4));    /* cam_mclk, no pull: 2 mA on SM7150's DTS, 4 mA on SM7325 */
 	say("camera: MCLK on at %u.%u MHz (RCG cfg %#x, branch %#x)\n", khz / 1000, khz % 1000 / 100, rd(camcc + MCLK_CFG_RCGR),
 	    rd(camcc + MCLK_CBCR));
 	return true;
@@ -1099,10 +1184,22 @@ supply_gpio(const struct hakios_camera_supply *s)
 	return s == &hw->vana ? 0 : s == &hw->vdig ? 1 : 2;
 }
 
+/* SM7150 RPMh VRM supply: kind 3 in board.dts ("rpmh(name mVmV mode)"); ldo is the rail ID, ramp_us the VRM mode. */
+#define SM_SUPPLY_RPMH          3u
+#define SM_RAIL_LDOA16          1u      /* PM6150 LDO16 ("ldoa16"), PLDO 1504..3544 mV step 8 */
+#define SM_RAIL_LDOC9           2u      /* PM6150L LDO9 ("ldoc9": kind 6 CUSTOM1 of tele/ultra/front, kind 7 CUSTOM2 of IMX582), PLDO */
+#define SM_RAIL_SMPC8           3u      /* PM6150L SMPS8 ("smpc8", cam_vdig), HFSMPS510 320..2040 mV step 8 */
+#define SM_RAIL_BOBC1           4u      /* PM6150L BOB ("bobc1", cam_vana = pm6150l_bob), 3000..3992 mV step 32 */
+static bool sm_vrm_supply_on(const struct hakios_camera_supply *s);
+static void sm_vrm_supply_off(const struct hakios_camera_supply *s);
+
 /* A GPIO-switched supply (the wide sensor's VANA, the ultra-wide's VDIG): the pin a high output (GPIO, no pull, 2 mA: cam_sensor_active_*). */
 static bool
 supply_on(const struct hakios_camera_supply *s)
 {
+	if (s->kind == SM_SUPPLY_RPMH) {
+		return sm_vrm_supply_on(s);
+	}
 	if (s->kind == HAKIOS_SUPPLY_LDO) {
 		return ldo_on(s->ldo, s->mv);
 	}
@@ -1133,6 +1230,10 @@ supply_on(const struct hakios_camera_supply *s)
 static void
 supply_off(const struct hakios_camera_supply *s)
 {
+	if (s->kind == SM_SUPPLY_RPMH) {
+		sm_vrm_supply_off(s);
+		return;
+	}
 	if (s->kind == HAKIOS_SUPPLY_LDO) {
 		ldo_off(s->ldo);
 	} else if (s->kind == HAKIOS_SUPPLY_GPIO && supply_gpio_switched[supply_gpio(s)]) {
@@ -1157,11 +1258,546 @@ sensor_delay(uint32_t us)
 	spin_us(us);
 }
 
+/* ---- SM7150 (davinci): RPMh VRM supplies and PM6150L GPIOs ------------------------------------------ */
+
+#include "cmd_db.h"
+#include "rpmh.h"
+
+/*
+ * On davinci every sensor rail of vendor DTS is an RPMh VRM regulator (sdmmagpie-regulator.dtsi):
+ * cam_vio = pm6150_l16 -> "ldoa16" (PM6150 LDO16, pmic5_pldo 1504..3544 step 8 mV, HPM = mode 7),
+ * cam_v_custom1 = pm6150l_l9 -> "ldoc9" (PM6150L LDO9, PLDO, HPM mode 7; module power kind 6),
+ * cam_vdig = pm6150l_s8 -> "smpc8" (PM6150L SMPS8 = pmic5_hfsmps510 320..2040 step 8, mode 7 PWM),
+ * cam_vana = pm6150l_bob -> "bobc1" (PM6150L BOB: vendor sdmmagpie-regulator.dtsi qcom,resource-name
+ * "bobc1", pmic5_bob 3000..3992 step 32, AUTO mode 6 as Linux vreg_bob's initial mode).
+ * VRM addresses: base+0 voltage mV, +4 enable (1/0), +8 mode (Linux qcom-rpmh-regulator.c); set point
+ * rounded up to the rail's step. Sent with board/rpmh.h's shared sequencer slot (its lock and V2/V3
+ * layout chosen from RSC_DRV_ID, bounded RPMH_TRIES wait) -- never camera.c's SM7325 TCS-1 writer.
+ */
+struct sm_vrm_rail {
+	const char *name;
+	uint16_t min_mv, max_mv, step_mv;
+	uint32_t address;
+	bool voted;                 /* our VRM_ENABLE vote was sent and not yet withdrawn with an answer */
+};
+
+static struct sm_vrm_rail sm_vrm[5] = {
+	[SM_RAIL_LDOA16] = { .name = "ldoa16", .min_mv = 1504, .max_mv = 3544, .step_mv = 8 },
+	[SM_RAIL_LDOC9] = { .name = "ldoc9", .min_mv = 1504, .max_mv = 3544, .step_mv = 8 },
+	[SM_RAIL_SMPC8] = { .name = "smpc8", .min_mv = 320, .max_mv = 2040, .step_mv = 8 },
+	[SM_RAIL_BOBC1] = { .name = "bobc1", .min_mv = 3000, .max_mv = 3992, .step_mv = 32 },
+};
+static const struct cmd_db_header *sm_cmd_db;
+static vm_offset_t sm_rsc;
+static const struct hakios_camera_supply sm_custom1_supply = {
+	.kind = SM_SUPPLY_RPMH, .ldo = SM_RAIL_LDOC9, .mv = 2856, .gpio = 0, .ramp_us = 7,
+};
+
+static bool
+sm_vrm_lookup(struct sm_vrm_rail *r)
+{
+	if (r->address != 0) {
+		return true;
+	}
+	if (sm_cmd_db == NULL) {
+		if (hakios_board()->rpmh.cmd_db == 0 || hakios_board()->rpmh.cmd_db_size == 0) {
+			say("camera: SM7150: soc.dtsi rpmh { } has no command database address/size\n");
+			return false;
+		}
+		sm_cmd_db = (const struct cmd_db_header *)ml_io_map_unmappable(hakios_board()->rpmh.cmd_db,
+		    hakios_board()->rpmh.cmd_db_size, VM_WIMG_WCOMB);
+	}
+	uint32_t address = hakios_cmd_db_address(sm_cmd_db, hakios_board()->rpmh.cmd_db_size, r->name);
+
+	if (address == 0 || ((address >> 16) & 7) != CMD_DB_VRM || (address & 3) != 0) {
+		say("camera: SM7150: RPMh command database has no VRM resource \"%s\" (address %#x)\n", r->name, address);
+		return false;
+	}
+	r->address = address;
+	say("camera: SM7150 RPMh VRM %s is at %#x (kind VRM)\n", r->name, address);
+	return true;
+}
+
+static bool
+sm_vrm_write_rail(struct sm_vrm_rail *r, bool on, uint32_t mv, uint32_t mode)
+{
+	uint32_t addresses[3], values[3];
+	unsigned count;
+	const char *problem;
+	bool done, sent;
+
+	if (!sm_vrm_lookup(r)) {
+		return false;
+	}
+	if (!on && !r->voted) {
+		return true;                /* nothing of ours to withdraw */
+	}
+	if (sm_rsc == 0) {
+		if (hakios_board()->rpmh.rsc == 0 || hakios_board()->rpmh.tcs_offset == 0) {
+			say("camera: SM7150: soc.dtsi rpmh { } has no sequencer rsc/tcs-offset\n");
+			return false;
+		}
+		sm_rsc = ml_io_map(hakios_board()->rpmh.rsc, 0x10000);
+		if (sm_rsc == 0) {
+			return false;
+		}
+	}
+	if (on) {
+		uint32_t at, steps;
+
+		if (mode > 7 || mv < r->min_mv || r->step_mv == 0) {
+			say("camera: SM7150: %s cannot take %u mV mode %u (range %u..%u step %u, mode 0..7)\n", r->name, mv, mode,
+			    r->min_mv, r->max_mv, r->step_mv);
+			return false;
+		}
+		steps = (mv - r->min_mv + r->step_mv - 1) / r->step_mv;
+		at = r->min_mv + steps * r->step_mv;
+		if (at > r->max_mv) {
+			say("camera: SM7150: %s set point %u mV above its max %u\n", r->name, at, r->max_mv);
+			return false;
+		}
+		addresses[0] = r->address + 0x0; values[0] = at;        /* VRM_VOLTAGE */
+		addresses[1] = r->address + 0x8; values[1] = mode;      /* VRM_MODE */
+		addresses[2] = r->address + 0x4; values[2] = 1;         /* VRM_ENABLE */
+		count = 3;
+		problem = hakios_rpmh_send_shared(sm_rsc, hakios_board()->rpmh.tcs_offset, addresses, values, count, leaving);
+		done = problem == NULL;
+		sent = done || strcmp(problem, RPMH_SAYS_NO_ANSWER) == 0;
+		if (sent) {
+			r->voted = true;
+		}
+		say("camera: SM7150 %s (%#x) ON asked %u mV, set point %u mV, mode %u: %s\n", r->name, r->address, mv, at, mode,
+		    done ? "RPMh done" : problem);
+		return done;
+	}
+	addresses[0] = r->address + 0x4; values[0] = 0;                 /* VRM_ENABLE off (voltage/mode left, as Linux disable) */
+	count = 1;
+	problem = hakios_rpmh_send_shared(sm_rsc, hakios_board()->rpmh.tcs_offset, addresses, values, count, leaving);
+	done = problem == NULL;
+	if (done) {
+		r->voted = false;
+	}
+	say("camera: SM7150 %s (%#x) OFF: %s%s\n", r->name, r->address, done ? "RPMh done" : problem,
+	    !done ? " (still marked ours, to be asked again)" : "");
+	return done;
+}
+
+static bool
+sm_vrm_supply_on(const struct hakios_camera_supply *s)
+{
+	if (s->kind != SM_SUPPLY_RPMH || s->ldo < SM_RAIL_LDOA16 || s->ldo > SM_RAIL_BOBC1) {
+		say("camera: SM7150: bad RPMh supply (kind %u, rail %u)\n", s->kind, s->ldo);
+		return false;
+	}
+	return sm_vrm_write_rail(&sm_vrm[s->ldo], true, s->mv, s->ramp_us);
+}
+
+static void
+sm_vrm_supply_off(const struct hakios_camera_supply *s)
+{
+	if (s->kind == SM_SUPPLY_RPMH && s->ldo >= SM_RAIL_LDOA16 && s->ldo <= SM_RAIL_BOBC1) {
+		(void)sm_vrm_write_rail(&sm_vrm[s->ldo], false, 0, 0);
+	}
+}
+
+/*
+ * PMIC GPIO over SPMI, PMIC5 layout (mainline pinctrl-spmi-gpio.c): TYPE 0x04 (0x10), SUBTYPE 0x05
+ * (0x10..0x15 = LV/MV, else digital), MODE_CTL 0x40 (LV/MV: 1 = digital output; digital: [4:0] dir<<4 |
+ * value bit0), DIG_VIN_CTL 0x41 ([2:0] VIN0 = 0), DIG_PULL_CTL 0x42 (5 = no pull),
+ * LV_MV_DIG_OUT_SOURCE_CTL 0x44 (out_value << 7 | function 0 -> 0x80 high, 0x00 low), EN_CTL 0x46 ([7]
+ * master enable, written last). Original five registers restored on off. All SPMI calls bounded by
+ * spmi.h's ARB_TRANSFER_TIMEOUT_US and 3 tries on a dropped transfer.
+ */
+#define SM_PG_TYPE              0x04
+#define SM_PG_SUBTYPE           0x05
+#define SM_PG_MODE              0x40
+#define SM_PG_VIN               0x41
+#define SM_PG_PULL              0x42
+#define SM_PG_OUT_SRC           0x44
+#define SM_PG_EN                0x46
+#define SM_PG_EN_BIT            0x80
+#define SM_PG_TYPE_GPIO         0x10
+
+static const uint8_t sm_pg_offsets[5] = { SM_PG_VIN, SM_PG_PULL, SM_PG_MODE, SM_PG_OUT_SRC, SM_PG_EN };
+
+struct sm_pmic_gpio {
+	bool allocated, located, lv_mv, changed;
+	uint16_t id;
+	int channel;
+	bool ours;
+	vm_offset_t write;
+	uint8_t was[5];
+};
+#define SM_PG_SLOTS             4       /* PM6150L GPIO8 (tele) and GPIO3 (wide) both keep their slots across sessions */
+static struct sm_pmic_gpio sm_pg[SM_PG_SLOTS];
+
+static struct sm_pmic_gpio *
+sm_pg_slot(uint16_t id, bool create)
+{
+	for (unsigned i = 0; i < SM_PG_SLOTS; i++) {
+		if (sm_pg[i].allocated && sm_pg[i].id == id) {
+			return &sm_pg[i];
+		}
+	}
+	for (unsigned i = 0; create && i < SM_PG_SLOTS; i++) {
+		if (!sm_pg[i].allocated) {
+			sm_pg[i].allocated = true;
+			sm_pg[i].id = id;
+			return &sm_pg[i];
+		}
+	}
+	return NULL;
+}
+
+static const char *
+sm_pg_read(struct sm_pmic_gpio *g, uint8_t reg, uint8_t *v, unsigned n)
+{
+	const char *problem = "PMIC GPIO channel not found";
+
+	for (unsigned t = 0; g->located && t < 3; t++) {
+		lock();
+		problem = hakios_spmi_read(hakios_spmi_observer(&arb, (uint32_t)g->channel), reg, v, n);
+		unlock();
+		if (problem == NULL || strcmp(problem, SPMI_SAYS_DROPPED) != 0) {
+			break;
+		}
+	}
+	return problem;
+}
+
+static bool
+sm_pg_put(struct sm_pmic_gpio *g, uint8_t reg, uint8_t value, uint8_t mask)
+{
+	uint8_t back = 0;
+	const char *problem = NULL;
+	bool allowed = false;
+
+	for (unsigned i = 0; i < 5; i++) {
+		allowed |= sm_pg_offsets[i] == reg;
+	}
+	if (!allowed || !g->located || !g->ours || g->write == 0) {
+		say("camera: SM7150: refused a PMIC GPIO write (reg %#x, channel %d, ours %u, write %#lx)\n", reg, g->channel,
+		    g->ours, (unsigned long)g->write);
+		return false;
+	}
+	if (SPMI_ID_OF(hakios_spmi_channel_map(&arb, (uint32_t)g->channel)) != g->id) {
+		say("camera: SM7150: SPMI channel %d is no longer PMIC GPIO %#x\n", g->channel, g->id);
+		return false;
+	}
+	for (unsigned t = 0; t < 3; t++) {
+		lock();
+		problem = hakios_spmi_write(g->write, reg, value);
+		unlock();
+		if (problem == NULL || strcmp(problem, SPMI_SAYS_DROPPED) != 0) {
+			break;
+		}
+	}
+	if (problem != NULL || (problem = sm_pg_read(g, reg, &back, 1)) != NULL || (back & mask) != (value & mask)) {
+		say("camera: SM7150 PMIC GPIO %#x reg %#x <- %#x: %s (read %#x)\n", g->id, reg, value,
+		    problem ? problem : "does not read back", back);
+		return false;
+	}
+	return true;
+}
+
+static bool
+sm_pmic_gpio_drive(uint16_t id, bool high)
+{
+	struct sm_pmic_gpio *g = sm_pg_slot(id, true);
+	uint8_t type = 0, subtype = 0, en = 0;
+
+	if (g == NULL) {
+		say("camera: SM7150: no PMIC GPIO slot for %#x\n", id);
+		return false;
+	}
+	if (!g->located) {
+		g->channel = hakios_spmi_find(&arb, id, &g->ours);
+		if (g->channel < 0) {
+			say("camera: SM7150: PMIC GPIO %#x has no SPMI arbiter channel (arbiter version %#x, channels %u)\n", id,
+			    arb.version, arb.channels);
+			return false;
+		}
+		g->write = hakios_spmi_map_write(&arb, (uint32_t)g->channel);
+		g->located = true;
+		say("camera: SM7150 PMIC GPIO %#x on SPMI channel %d (ours %u, write channel %#lx)\n", id, g->channel, g->ours,
+		    (unsigned long)g->write);
+	}
+	if (sm_pg_read(g, SM_PG_TYPE, &type, 1) != NULL || sm_pg_read(g, SM_PG_SUBTYPE, &subtype, 1) != NULL || type != SM_PG_TYPE_GPIO) {
+		say("camera: SM7150 PMIC GPIO %#x is not a GPIO peripheral (type %#x subtype %#x)\n", id, type, subtype);
+		return false;
+	}
+	g->lv_mv = subtype >= 0x10 && subtype <= 0x15;
+	if (!g->changed) {
+		for (unsigned i = 0; i < 5; i++) {
+			if (sm_pg_read(g, sm_pg_offsets[i], &g->was[i], 1) != NULL) {
+				say("camera: SM7150 PMIC GPIO %#x: cannot read its registers to save them first\n", id);
+				return false;
+			}
+		}
+		g->changed = true;
+	}
+	if (!sm_pg_put(g, SM_PG_VIN, g->was[0] & (uint8_t)~7u, 7) ||
+	    !sm_pg_put(g, SM_PG_PULL, (uint8_t)((g->was[1] & ~7u) | 5u), 7) ||
+	    !sm_pg_put(g, SM_PG_MODE, g->lv_mv ? 1 : (uint8_t)(0x10 | (high ? 1 : 0)), g->lv_mv ? 3 : 0x3f) ||
+	    (g->lv_mv && !sm_pg_put(g, SM_PG_OUT_SRC, high ? 0x80 : 0x00, 0x8f)) ||
+	    sm_pg_read(g, SM_PG_EN, &en, 1) != NULL ||
+	    !sm_pg_put(g, SM_PG_EN, en | SM_PG_EN_BIT, SM_PG_EN_BIT)) {
+		say("camera: SM7150 PMIC GPIO %#x drive %s failed\n", id, high ? "high" : "low");
+		return false;
+	}
+	say("camera: SM7150 PMIC GPIO %#x (subtype %#x%s) driven %s (mode reg %#x, en %#x)\n", id, subtype,
+	    g->lv_mv ? ", LV/MV" : "", high ? "HIGH" : "LOW", g->lv_mv ? 1 : (0x10 | (high ? 1 : 0)), en | SM_PG_EN_BIT);
+	return true;
+}
+
+static bool
+sm_pmic_gpio_restore(uint16_t id)
+{
+	struct sm_pmic_gpio *g = sm_pg_slot(id, false);
+	bool ok = true;
+
+	if (g == NULL || !g->changed) {
+		return true;
+	}
+	ok = sm_pg_put(g, SM_PG_OUT_SRC, g->was[3], 0x8f) && ok;
+	ok = sm_pg_put(g, SM_PG_MODE, g->was[2], g->lv_mv ? 3 : 0x3f) && ok;
+	ok = sm_pg_put(g, SM_PG_PULL, g->was[1], 7) && ok;
+	ok = sm_pg_put(g, SM_PG_VIN, g->was[0], 7) && ok;
+	ok = sm_pg_put(g, SM_PG_EN, g->was[4], SM_PG_EN_BIT) && ok;
+	if (ok) {
+		g->changed = false;
+	}
+	say("camera: SM7150 PMIC GPIO %#x %s\n", id, ok ? "restored as found" : "NOT fully restored as found");
+	return ok;
+}
+
+/* VDIG enable GPIO on davinci (vendor gpio-vdig index 2 of each cam-sensor node): tele CAMT_VDIG_EN = PM6150L
+ * GPIO8 (board pmic-reset, 0x4c7 = USID 4 periph 0xc7), wide CAMW_VDIG_EN = PM6150L GPIO3 (0x4c2 = USID 4 periph
+ * 0xc2, pm6150l.dtsi irq <0x4 0xc2>), ultra CAMU_VDIG_EN = TLMM GPIO29 (NORTH tile), front CAMF_VDIG_EN =
+ * TLMM GPIO57 (pinctrl cam_sensor_active_front: gpio23 reset + gpio57 DVDDEN). */
+static uint32_t vdigen_tlmm_cfg, vdigen_tlmm_io;
+static unsigned vdigen_tlmm_pin;
+static bool vdigen_tlmm_saved;
+
+static unsigned
+sm_vdig_tlmm_pin(void)
+{
+	if (strcmp(hw->chip, "S5K3L6") == 0) {
+		return 29;
+	}
+	if (strcmp(hw->chip, "S5K3T2") == 0) {
+		return 57;
+	}
+	return 0;
+}
+
+static bool
+sm_vdig_en(bool high)
+{
+	unsigned pin = high ? sm_vdig_tlmm_pin() : (vdigen_tlmm_saved ? vdigen_tlmm_pin : 0);
+
+	if (pin != 0) {
+		if (high) {
+			if (!vdigen_tlmm_saved) {
+				vdigen_tlmm_pin = pin;
+				vdigen_tlmm_cfg = rd(GPIO_CFG(pin));
+				vdigen_tlmm_io = rd(GPIO_IO(pin));
+				vdigen_tlmm_saved = true;
+			}
+			wr(GPIO_IO(pin), 2);
+			wr(GPIO_CFG(pin), CFG_OUTPUT | CFG_DRIVE_MA(2));
+			if (!(rd(GPIO_IO(pin)) & 2)) {
+				say("camera: SM7150 TLMM gpio%u VDIG_EN does not read high (%#x)\n", pin, rd(GPIO_IO(pin)));
+				return false;
+			}
+			say("camera: SM7150 TLMM gpio%u VDIG_EN driven high\n", pin);
+			return true;
+		}
+		if (vdigen_tlmm_saved) {
+			wr(GPIO_IO(vdigen_tlmm_pin), vdigen_tlmm_io & 2);
+			wr(GPIO_CFG(vdigen_tlmm_pin), vdigen_tlmm_cfg);
+			vdigen_tlmm_saved = false;
+			say("camera: SM7150 TLMM gpio%u restored as found\n", vdigen_tlmm_pin);
+		}
+		return true;
+	}
+	uint16_t id = strcmp(hw->chip, "IMX582") == 0 ? 0x4c2 : hakios_board()->cameras.pmic_reset;
+	if (id < 0x100 || id > 0xfff || (id & 0xff) < 0x88) {
+		id = 0x4c7;
+	}
+	return high ? sm_pmic_gpio_drive(id, true) : sm_pmic_gpio_restore(id);
+}
+
+/* The front S5K3T2 sits behind the pop-up module: cammotor.c overrides these weak stubs when it is linked in
+ * (weak definitions, as lx.c's, so the kernel links with or without cammotor.c; a weak undefined Mach-O symbol
+ * is a plain undefined 'U' and would fail the link). A missing motor driver leaves the stubs returning 0. */
+__attribute__((weak)) int hakios_cammotor_open(void) { return 0; }
+__attribute__((weak)) int hakios_cammotor_close(void) { return 0; }
+__attribute__((weak)) void hakios_cammotor_led(uint32_t rgb) { (void)rgb; }
+
+static bool front_motor_open;
+
+static bool
+front_motor_acquire(void)
+{
+	int (*open_fn)(void) = hakios_cammotor_open;
+	int rc;
+
+	if (!is_sm7150() || strcmp(hw->chip, "S5K3T2") != 0 || front_motor_open) {
+		return true;
+	}
+	rc = open_fn != NULL ? open_fn() : 0;
+	if (rc != 0) {
+		say("camera: FRONT POP-UP motor open FAILED (hakios_cammotor_open = %d): refusing to power the S5K3T2 in a closed module\n",
+		    rc);
+		return false;
+	}
+	front_motor_open = true;
+	say("camera: front pop-up module raised (hakios_cammotor_open ok); powering the S5K3T2\n");
+	return true;
+}
+
+static void
+front_motor_release(void)
+{
+	void (*led_fn)(uint32_t) = hakios_cammotor_led;
+	int (*close_fn)(void) = hakios_cammotor_close;
+
+	if (!front_motor_open) {
+		return;
+	}
+	front_motor_open = false;
+	if (led_fn != NULL) {
+		led_fn(0);
+	}
+	if (close_fn != NULL && close_fn() != 0) {
+		say("camera: WARNING: hakios_cammotor_close reported an error retracting the front pop-up module\n");
+	} else {
+		say("camera: front S5K3T2 unpowered; pop-up module retracted (hakios_cammotor_close)\n");
+	}
+}
+
+static bool power_step(const struct ctab_entry *e, bool up);
+
+static bool
+power_step_sm7150(const struct ctab_entry *e, bool up)
+{
+	const struct hakios_camera_supply *s = e->address == 1 ? &hw->vana : e->address == 2 ? &hw->vdig :
+	    e->address == 3 ? &hw->vio : NULL;
+
+	switch (e->address) {
+	case 8:                                     /* RESET (module kind 8, TLMM gpio; XCLR high = run) */
+		reset_driven = true;
+		reset_pin(e->data != 0);
+		break;
+	case 0:                                     /* MCLK */
+		if (e->data != 0 && e->data != 19200) {
+			give_up("an MCLK rate not 19.2 MHz on SM7150");
+			return false;
+		}
+		if (e->data != 0) {
+			if (!up || !gdsc_on() || !mclk_on(e->data)) {
+				return false;
+			}
+		} else {
+			mclk_off();
+		}
+		break;
+	case 6: case 7:                             /* CUSTOM1 (tele/ultra/front) / CUSTOM2 (wide IMX582): both pm6150l_l9 = ldoc9 */
+		if (e->data != 0) {
+			if (!up || !sm_vrm_supply_on(&sm_custom1_supply)) {
+				return false;
+			}
+		} else {
+			sm_vrm_supply_off(&sm_custom1_supply);
+		}
+		break;
+	case 1: case 3:
+		if (s->kind != SM_SUPPLY_RPMH) {
+			give_up("an SM7150 VANA/VIO supply not given as rpmh(...) in board.dts");
+			return false;
+		}
+		if (e->data != 0) {
+			if (!up || !supply_on(s)) {
+				return false;
+			}
+		} else {
+			supply_off(s);
+		}
+		break;
+	case 2:                                     /* VDIG rail + board's VDIG_EN GPIO */
+		if (s->kind != SM_SUPPLY_RPMH) {
+			give_up("an SM7150 VDIG supply not given as rpmh(...) in board.dts");
+			return false;
+		}
+		if (e->data != 0) {
+			if (!up || !supply_on(s)) {
+				return false;
+			}
+			if (!sm_vdig_en(true)) {
+				say("camera: SM7150 VDIG_EN GPIO failed; powering down\n");
+				return false;
+			}
+		} else {
+			(void)sm_vdig_en(false);
+			supply_off(s);
+		}
+		break;
+	default:
+		say("camera: SM7150: module power step kind %u (data %u) is not one of 0,1,2,3,6,7,8\n", e->address, e->data);
+		give_up("an SM7150 power sequence step not understood");
+		return false;
+	}
+	sensor_delay(e->delay_us);
+	return true;
+}
+
+static void
+power_down_sm7150(void)
+{
+	uint32_t count = 0;
+	const struct ctab_entry *e = ctab != NULL ? ctab_block(ctab_power, 2, "pwrdn", &count) : NULL;
+
+	say("camera: SM7150 powering down (%u pwrdn steps from module, then cleanup)\n", e != NULL ? count : 0);
+	for (uint32_t i = 0; e != NULL && i < count; i++) {
+		(void)power_step(&e[i], false);         /* off steps run even after give_up() */
+	}
+	mclk_off();
+	if (reset_driven) {
+		reset_pin(false);
+	}
+	(void)sm_vdig_en(false);
+	supply_off(&hw->vdig);
+	supply_off(&hw->vio);
+	supply_off(&hw->vana);
+	sm_vrm_supply_off(&sm_custom1_supply);
+	for (unsigned r = SM_RAIL_LDOA16; r <= SM_RAIL_BOBC1; r++) {
+		if (sm_vrm[r].voted) {
+			(void)sm_vrm_write_rail(&sm_vrm[r], false, 0, 0);
+		}
+	}
+	if (reset_driven && pins_found) {
+		wr(GPIO_IO(hw->reset), found_reset_io & 2);
+		wr(GPIO_CFG(hw->reset), found_reset_cfg);
+		reset_driven = false;
+	}
+	gdsc_off();
+	powered = false;
+	say("camera: SM7150 powered down (MCLK branch %#x, reset gpio%u cfg %#x, VDIG GPIO state cleaned)\n",
+	    rd(camcc + MCLK_CBCR), hw->reset, rd(GPIO_CFG(hw->reset)));
+	front_motor_release();                          /* the module descends only after the sensor is off and its pins put back */
+}
+
 /* One step of the module file's power sequence (`up': part of the power-up, where a fault stops it). */
 static bool
 power_step(const struct ctab_entry *e, bool up)
 {
-	const struct hakios_camera_supply *s = e->address == 1 ? &hw->vana : e->address == 2 ? &hw->vdig : e->address == 3 ? &hw->vio : NULL;
+	const struct hakios_camera_supply *s;
+
+	if (is_sm7150()) {
+		return power_step_sm7150(e, up);
+	}
+	s = e->address == 1 ? &hw->vana : e->address == 2 ? &hw->vdig : e->address == 3 ? &hw->vio : NULL;
 
 	switch (e->address) {
 	case 8:
@@ -1207,6 +1843,10 @@ power_step(const struct ctab_entry *e, bool up)
 static void
 power_down(void)
 {
+	if (is_sm7150()) {
+		power_down_sm7150();
+		return;
+	}
 	bool was = powered || mclk_switched || gdsc_switched || reset_driven || chip_enable_switched || pgpio_changed ||
 	    supply_gpio_switched[0] || supply_gpio_switched[1] || supply_gpio_switched[2];
 	uint32_t count = 0;
@@ -1342,8 +1982,11 @@ power_up(void)
 		give_up("no power sequence");
 		return false;
 	}
+	if (!front_motor_acquire()) {
+		return false;
+	}
 	powered = true;
-	if (!pm8008_up()) {
+	if (!is_sm7150() && !pm8008_up()) {
 		return false;
 	}
 	for (uint32_t i = 0; i < count; i++) {
@@ -1355,9 +1998,91 @@ power_up(void)
 	return true;
 }
 
+/* true when the module's own chip-ID read matched ctab->id & ctab->id_mask (gates cam_stream table writes) */
+static bool sm_chip_id_exact;
+
+static bool
+sm_sensor_read_raw(uint32_t reg, uint8_t *buf, unsigned count)
+{
+	uint8_t where[2] = { (uint8_t)(reg >> 8), (uint8_t)reg };
+	unsigned ab = ctab->address_bytes == 2 ? 2 : 1;
+
+	return i2c_transfer(&cci_bus, sensor_address(), ab == 2 ? where : where + 1, ab, buf, count);
+}
+
+/*
+ * SM7150 probe. The module's own (id_address, data_bytes, id, id_mask) is the primary read -- for
+ * OV8856 the module gives id_address 0x300b, data_bytes 2, chip 0x885a, and Linux ov8856.c reads 3
+ * bytes from 0x300a: 0x00, 0x88, 0x5a, so 0x300b..0x300c are exactly 0x88 0x5a. We also read single
+ * bytes 0x300a/0x300b/0x300c separately for the log. 0x8865 (an OV8865 chip on the tele position:
+ * OV8865 has 0x00, 0x88, 0x65 at 0x300a..c per Linux ov8865.c, and the same 0x0100/0x0103/0x350x/0x380x
+ * control register map) is accepted as well: sm_chip_id_exact is set so cam_stream writes the OV8856
+ * tables instead of silently skipping the stream.
+ */
+static bool
+read_chip_id_sm7150(void)
+{
+	uint8_t where[2] = { (uint8_t)(ctab->id_address >> 8), (uint8_t)ctab->id_address }, id[4] = { 0, 0, 0, 0 };
+	unsigned ab = ctab->address_bytes == 2 ? 2 : 1;
+	unsigned in = ctab->data_bytes >= 1 && ctab->data_bytes <= 4 ? ctab->data_bytes : 2;
+	uint32_t chip = 0;
+	bool ov8865 = false;
+	unsigned go;
+
+	say("camera: SM7150 I2C probe: %s, 7-bit address %#x (module slave %#x), SDA gpio%u, SCL gpio%u, reading %u byte(s) at %#x\n",
+	    hw->name, sensor_address(), ctab->slave, hw->sda, hw->scl, in, ctab->id_address);
+	for (go = 0; go < 20; go++) {
+		if (i2c_transfer(&cci_bus, sensor_address(), ab == 2 ? where : where + 1, ab, id, in)) {
+			break;
+		}
+		wait_ms(2);
+	}
+	if (go == 20) {
+		sm_chip_id_exact = false;
+		say("camera: SM7150 FAIL: sensor gave NO I2C ACK at 7-bit %#x after 20 goes: check VRM rails, VDIG_EN GPIO, MCLK pin%u and reset TLMM%u\n",
+		    sensor_address(), hw->mclk_pin, hw->reset);
+		return false;
+	}
+	for (unsigned i = 0; i < in; i++) {
+		chip = chip << 8 | id[i];
+	}
+	bool match = (chip & ctab->id_mask) == (ctab->id & ctab->id_mask);
+
+	if (strcmp(hw->chip, "OV8856") == 0) {
+		uint8_t r0a = 0, r0b = 0, r0c = 0;
+		bool ok_a = sm_sensor_read_raw(0x300a, &r0a, 1), ok_b = sm_sensor_read_raw(0x300b, &r0b, 1),
+		    ok_c = sm_sensor_read_raw(0x300c, &r0c, 1);
+
+		say("camera: SM7150 single-byte ID registers: 0x300a=0x%02x 0x300b=0x%02x 0x300c=0x%02x (ACKs %u/%u/%u; 1 = ACK)\n",
+		    r0a, r0b, r0c, ok_a, ok_b, ok_c);
+		if (!match && ok_b && ok_c && ((uint32_t)r0b << 8 | r0c) == (ctab->id & 0xffff)) {
+			match = true;
+			say("camera: SM7150 chip ID matched via 0x300b:0x300c = %#x\n", (uint32_t)r0b << 8 | r0c);
+		}
+		if (!match && ok_b && ok_c && ((uint32_t)r0b << 8 | r0c) == 0x8865) {
+			match = true;
+			ov8865 = true;
+			say("camera: SM7150 I2C ANSWERED with OV8865 chip ID 0x8865 (0x300a=%02x): accepted OV8856-compatible module, OV8856 init/res tables enabled\n",
+			    ok_a ? r0a : 0);
+		}
+	}
+	sm_chip_id_exact = match;
+	if (match) {
+		say("camera: SM7150 chip ID MATCH: read %#x%s, module expects %#x (mask %#x) at %#x; sensor answered after %u retry(ies)\n",
+		    ov8865 ? 0x8865u : chip, ov8865 ? " (OV8865 variant)" : "", ctab->id, ctab->id_mask, ctab->id_address, go);
+		return true;
+	}
+	say("camera: SM7150 chip ID read %#x != expected %#x (mask %#x): I2C answered, but ID differs; cam_stream needs cam_force=1\n",
+	    chip, ctab->id, ctab->id_mask);
+	return true;                        /* I2C answered: cam=2's presence check succeeded */
+}
+
 static bool
 read_chip_id(void)
 {
+	if (is_sm7150()) {
+		return read_chip_id_sm7150();
+	}
 	uint8_t where[2] = { (uint8_t)(ctab->id_address >> 8), (uint8_t)ctab->id_address }, id[4] = { 0, 0, 0, 0 };
 	unsigned out = ctab->address_bytes == 2 ? 2 : 1, in = ctab->data_bytes >= 1 && ctab->data_bytes <= 4 ? ctab->data_bytes : 2;
 	uint32_t chip = 0;
@@ -1715,6 +2440,7 @@ rails(bool on)
 
 /* camcc's PLL0 (Lucid; where it is: the SoC file's camera { } pll0): the registers of clk-alpha-pll.c's Lucid layout */
 #define PLL0                    (CAMERA.pll0)
+#define PLL3_BASE               0x3000
 #define PLL_MODE                0x00            /* [0] outputs, [2] out of reset, [23] update bypass, [31] locked */
 #define PLL_L_VAL               0x04
 #define PLL_CAL_L_VAL           0x08
@@ -1733,6 +2459,9 @@ static bool pll_on;
 static uint32_t
 pll0_khz(void)
 {
+	if (is_sm7150()) {
+		return 1200000;          /* Fabia, 19.2 MHz * (0x3e + 0x8000/2^16) */
+	}
 	return CAMERA.pll0_config[0] * XO_KHZ + (uint32_t)(((uint64_t)CAMERA.pll0_config[2] * XO_KHZ) >> 16);
 }
 
@@ -1744,6 +2473,9 @@ pll0_khz(void)
 static uint32_t
 pll0_output_khz(bool odd)
 {
+	if (is_sm7150()) {
+		return pll0_khz() / (odd ? 3 : 2);   /* camcc_pll0_out_even = /2, out_odd = /3 */
+	}
 	uint32_t field = (CAMERA.pll0_config[6] >> (odd ? 12 : 8)) & 0xf;
 
 	return pll0_khz() / (odd ? (field ? field : 1) : field + 1);
@@ -1771,6 +2503,46 @@ pll0_up(void)
 	_Static_assert(sizeof(config) / sizeof(config[0]) == sizeof(CAMERA.pll0_config) / sizeof(CAMERA.pll0_config[0]),
 	    "a value each");
 
+	if (is_sm7150()) {
+		/* SM7150's camcc_pll0 is Fabia (camcc-sdmmagpie.c / camcc-sm7150.c): L=0x3e, frac=0x8000,
+		 * post-div 0x31, test_ctl 0x40000000; outputs even = /2 (600 MHz), odd = /3 (400 MHz). */
+		if (rd(camcc + PLL0 + PLL_MODE) & 1) {
+			give_up("camcc's PLL0 is running already (somebody else's)");
+			return false;
+		}
+		if (!camcc_any(PLL0 + 0x04, 0x3e, ~0u) || !camcc_any(PLL0 + 0x38, 0x8000, ~0u) ||
+		    !camcc_any(PLL0 + 0x1c, 0x40000000, ~0u)) {
+			return false;
+		}
+		uint32_t user = rd(camcc + PLL0 + 0x0c);
+
+		if (!camcc_any(PLL0 + 0x0c, (user & ~0xff00u) | 0x3100u, 0xff00u)) {
+			return false;
+		}
+		/* clk_fabia_pll_configure(): update bypass and out of reset */
+		if (!camcc_any(PLL0 + PLL_MODE, rd(camcc + PLL0 + PLL_MODE) | (1u << 23) | (1u << 2), (1u << 23) | (1u << 2))) {
+			return false;
+		}
+		pll_on = true;
+		/* alpha_pll_fabia_enable(): standby, out of reset, run, lock, outputs on */
+		if (!camcc_any(PLL0 + PLL_MODE, rd(camcc + PLL0 + PLL_MODE) & ~1u, 1) ||
+		    !camcc_any(PLL0 + 0x2c, 0, 1) || !camcc_any(PLL0 + PLL_MODE, rd(camcc + PLL0 + PLL_MODE) | (1u << 2), 1u << 2) ||
+		    !camcc_any(PLL0 + 0x2c, 1, 1)) {
+			return false;
+		}
+		if (!wait_bits(PLL0 + PLL_MODE, 1u << 31, 1u << 31, 5000)) {
+			say("camera: camcc's PLL0 (Fabia) does not lock (mode %#x)\n", rd(camcc + PLL0 + PLL_MODE));
+			give_up("a PLL that does not lock");
+			return false;
+		}
+		if (!camcc_any(PLL0 + 0x0c, rd(camcc + PLL0 + 0x0c) | 7u, 7u) ||
+		    !camcc_any(PLL0 + PLL_MODE, rd(camcc + PLL0 + PLL_MODE) | 1u, 1)) {
+			return false;
+		}
+		say("camera: camcc's PLL0 (Fabia) locked at %u MHz (mode %#x, user_ctl %#x)\n", pll0_khz() / 1000,
+		    rd(camcc + PLL0 + PLL_MODE), rd(camcc + PLL0 + 0x0c));
+		return true;
+	}
 	if (rd(camcc + PLL0 + PLL_MODE) & 1) {
 		give_up("camcc's PLL0 is running already (somebody else's)");
 		return false;
@@ -1811,6 +2583,15 @@ pll0_down(void)
 	if (!pll_on) {
 		return;
 	}
+	if (is_sm7150()) {
+		/* alpha_pll_fabia_disable(): outputs off, then standby */
+		wr(camcc + PLL0 + PLL_MODE, rd(camcc + PLL0 + PLL_MODE) & ~1u);
+		wr(camcc + PLL0 + 0x0c, rd(camcc + PLL0 + 0x0c) & ~7u);
+		wr(camcc + PLL0 + 0x2c, 0);
+		pll_on = false;
+		say("camera: camcc's PLL0 (Fabia) off (mode %#x)\n", rd(camcc + PLL0 + PLL_MODE));
+		return;
+	}
 	/* alpha_pll_lucid_disable(), then back into reset as it was found */
 	wr(camcc + PLL0 + PLL_MODE, rd(camcc + PLL0 + PLL_MODE) & ~1u);
 	wr(camcc + PLL0 + PLL_USER_CTL, rd(camcc + PLL0 + PLL_USER_CTL) & ~7u);
@@ -1820,11 +2601,67 @@ pll0_down(void)
 	say("camera: camcc's PLL0 off (mode %#x)\n", rd(camcc + PLL0 + PLL_MODE));
 }
 
+static bool pll3_on;
+
+static bool
+pll3_up(void)
+{
+	/* camcc_pll3 (Fabia, 0x3000): 19.2 MHz * (0x27 + 0x9555/65536) = 760 MHz -> even /2 = 380 MHz
+	 * (mainline camcc-sm7150.c: l=0x27, alpha=0x9555, post_div=2) */
+	if (rd(camcc + PLL3_BASE + PLL_MODE) & 1) {
+		say("camera: camcc's PLL3 is running already (using as is)\n");
+		pll3_on = false;
+		return true;
+	}
+	if (!camcc_any(PLL3_BASE + 0x04, 0x27, ~0u) || !camcc_any(PLL3_BASE + 0x38, 0x9555, ~0u) ||
+	    !camcc_any(PLL3_BASE + 0x1c, 0x40000000, ~0u)) {
+		return false;
+	}
+	uint32_t user = rd(camcc + PLL3_BASE + 0x0c);
+
+	if (!camcc_any(PLL3_BASE + 0x0c, (user & ~0xff00u) | 0x3100u | (1u << 24), 0xff00u | (1u << 24))) {
+		return false;
+	}
+	if (!camcc_any(PLL3_BASE + PLL_MODE, rd(camcc + PLL3_BASE + PLL_MODE) | (1u << 23) | (1u << 2), (1u << 23) | (1u << 2))) {
+		return false;
+	}
+	if (!camcc_any(PLL3_BASE + PLL_MODE, rd(camcc + PLL3_BASE + PLL_MODE) & ~1u, 1) ||
+	    !camcc_any(PLL3_BASE + 0x2c, 0, 1) || !camcc_any(PLL3_BASE + PLL_MODE, rd(camcc + PLL3_BASE + PLL_MODE) | (1u << 2), 1u << 2) ||
+	    !camcc_any(PLL3_BASE + 0x2c, 1, 1)) {
+		return false;
+	}
+	if (!wait_bits(PLL3_BASE + PLL_MODE, 1u << 31, 1u << 31, 5000)) {
+		say("camera: camcc's PLL3 (Fabia) does not lock (mode %#x)\n", rd(camcc + PLL3_BASE + PLL_MODE));
+		give_up("PLL3 that does not lock");
+		return false;
+	}
+	if (!camcc_any(PLL3_BASE + 0x0c, rd(camcc + PLL3_BASE + 0x0c) | 7u, 7u) ||
+	    !camcc_any(PLL3_BASE + PLL_MODE, rd(camcc + PLL3_BASE + PLL_MODE) | 1u, 1)) {
+		return false;
+	}
+	pll3_on = true;
+	say("camera: camcc's PLL3 locked at 760 MHz (even 380 MHz)\n");
+	return true;
+}
+
+static void
+pll3_down(void)
+{
+	if (!pll3_on) return;
+	wr(camcc + PLL3_BASE + PLL_MODE, rd(camcc + PLL3_BASE + PLL_MODE) & ~1u);
+	wr(camcc + PLL3_BASE + 0x0c, rd(camcc + PLL3_BASE + 0x0c) & ~7u);
+	wr(camcc + PLL3_BASE + 0x2c, 0);
+	pll3_on = false;
+	say("camera: camcc's PLL3 off (mode %#x)\n", rd(camcc + PLL3_BASE + PLL_MODE));
+}
+
 /*
  * An RCG set (source, divider field 2n - 1, no M/N) and updated; then branches on. The rates are the
  * device tree's at the "svs" level; the source is one of PLL0's outputs (camera { } pll0-even-source,
  * pll0-odd-source) and the divider what makes the rate of it, in halves.
  */
+static bool use_full_vfe;      /* cam_full=1: VFE0@0xacaf000 + CSID0@0xacb3000 instead of the lite pair */
+
 struct rcg {
 	const char *    name;
 	uint32_t        khz;
@@ -1840,15 +2677,54 @@ static struct rcg rcgs[] = {                    /* (where each is: the SoC file'
 	{ .name = "ife_lite_0", .khz = 400000, .odd = true },          /* (PLL0 odd, 400 MHz, / 1) */
 };
 
+struct rcg full_rcgs[] = {                     /* cam_full=1: VFE0 + CSID0 */
+	{ .name = "slow_ahb", .khz = 80000, .odd = false },
+	{ .name = "camnoc_axi", .khz = 150000, .odd = false },
+	{ .name = "cphy_rx", .khz = 300000, .odd = false },
+	{ .name = "ife0_csid", .khz = 400000, .odd = false },
+	{ .name = "ife0", .khz = 380000, .odd = false },       /* PLL3 even (760/2) / 1 (mainline live ref) */
+};
+
 /* each RCG's source and divider, of PLL0's outputs; false (and said which) when a rate is not to be had */
 static bool
-rcg_plan(void)
+rcg_plan(struct rcg *rgs, unsigned count)
 {
-	for (unsigned i = 0; i < sizeof(rcgs) / sizeof(rcgs[0]); i++) {
-		struct rcg *r = &rcgs[i];
-		uint32_t parent = pll0_output_khz(r->odd), halves = 2 * parent / r->khz;
+	for (unsigned i = 0; i < count; i++) {
+		struct rcg *r = &rgs[i];
+		uint32_t parent, source, halves;
 
-		r->source = r->odd ? CAMERA.pll0_odd_source : CAMERA.pll0_even_source;
+		if (is_sm7150() && strcmp(r->name, "ife0") == 0) {
+			parent = 380000;        /* PLL3_OUT_EVEN (760/2) */
+			source = 6;             /* P_CAMCC_PLL3_OUT_EVEN in camcc_parent_map_4 */
+			halves = 2 * parent / r->khz;
+			r->source = source;
+			if (halves < 2 || halves > 32 || halves * r->khz != 2 * parent) {
+				say("camera: %s at %u kHz cannot be made from %u kHz\n", r->name, r->khz, parent);
+				return false;
+			}
+			r->divider = halves - 1;
+			continue;
+		}
+		if (is_sm7150()) {
+			/* SM7150's parent maps and tables (camcc-sm7150.c / camcc-sdmmagpie.c) */
+			if (strcmp(r->name, "slow_ahb") == 0) {
+				r->odd = true;
+			}
+			if (strcmp(r->name, "cphy_rx") == 0 || strcmp(r->name, "ife_lite_0_csid") == 0 ||
+			    strcmp(r->name, "ife0_csid") == 0) {
+				parent = pll0_khz();
+				source = 1;             /* P_CAMCC_PLL0_OUT_MAIN in camcc_parent_map_0/1 */
+			} else {
+				parent = pll0_output_khz(r->odd);
+				source = r->odd ? CAMERA.pll0_odd_source : CAMERA.pll0_even_source;
+			}
+		} else {
+			parent = pll0_output_khz(r->odd);
+			source = r->odd ? CAMERA.pll0_odd_source : CAMERA.pll0_even_source;
+		}
+		halves = 2 * parent / r->khz;
+
+		r->source = source;
 		if (halves < 2 || halves > 32 || halves * r->khz != 2 * parent) {
 			say("camera: %s at %u kHz is no whole number of halves of PLL0's %s output (%u kHz)\n", r->name, r->khz,
 			    r->odd ? "odd" : "even", parent);
@@ -1868,6 +2744,11 @@ static struct branch branches[] = {            /* (the same) */
 	{ .name = "gcc camera_hf_axi", .gcc = true }, { .name = "gcc camera_sf_axi", .gcc = true },
 	{ .name = "cpas_ahb" }, { .name = "camnoc_axi" }, { .name = "csiphyN" }, { .name = "csiNphytimer" },
 	{ .name = "ife_lite_0_csid" }, { .name = "ife_lite_0_cphy_rx" }, { .name = "ife_lite_0" },
+};
+static struct branch full_branches[] = {
+	{ .name = "gcc camera_hf_axi", .gcc = true }, { .name = "gcc camera_sf_axi", .gcc = true },
+	{ .name = "cpas_ahb" }, { .name = "camnoc_axi" },
+	{ .name = "ife0_csid" }, { .name = "ife0_cphy_rx" }, { .name = "ife0_axi" }, { .name = "ife0" },
 };
 
 /*
@@ -1902,38 +2783,52 @@ clocks_up(void)
 	const uint32_t branch_at[] = { CAMERA.gcc_hf_axi_branch, CAMERA.gcc_sf_axi_branch, CAMERA.cpas_ahb_branch,
 	                               CAMERA.camnoc_axi_branch, hw->phy_cbcr, hw->timer_cbcr, CAMERA.ife_csid_branch,
 	                               CAMERA.ife_cphy_rx_branch, CAMERA.ife_branch };
+	const uint32_t full_rcg_at[] = { CAMERA.slow_ahb_rcg, CAMERA.camnoc_axi_rcg, CAMERA.cphy_rx_rcg, 0xa03c, 0xa010 };
+	const uint32_t full_branch_at[] = { CAMERA.gcc_hf_axi_branch, CAMERA.gcc_sf_axi_branch, CAMERA.cpas_ahb_branch,
+	                                    CAMERA.camnoc_axi_branch, 0xa054, 0xa07c, 0xa080, 0xa028 };
+	struct rcg *R = use_full_vfe ? full_rcgs : rcgs;
+	unsigned RN = use_full_vfe ? (unsigned)(sizeof(full_rcgs) / sizeof(full_rcgs[0])) : (unsigned)(sizeof(rcgs) / sizeof(rcgs[0]));
+	struct branch *B = use_full_vfe ? full_branches : branches;
+	unsigned BN = use_full_vfe ? (unsigned)(sizeof(full_branches) / sizeof(full_branches[0])) : (unsigned)(sizeof(branches) / sizeof(branches[0]));
+	const uint32_t *ra = use_full_vfe ? full_rcg_at : rcg_at;
+	const uint32_t *ba = use_full_vfe ? full_branch_at : branch_at;
 
-	_Static_assert(sizeof(rcg_at) / sizeof(rcg_at[0]) == sizeof(rcgs) / sizeof(rcgs[0]), "an RCG's place each");
-	_Static_assert(sizeof(branch_at) / sizeof(branch_at[0]) == sizeof(branches) / sizeof(branches[0]), "a branch's each");
-	if (!rcg_plan()) {
+	if (!use_full_vfe) {
+		_Static_assert(sizeof(rcg_at) / sizeof(rcg_at[0]) == sizeof(rcgs) / sizeof(rcgs[0]), "an RCG's place each");
+		_Static_assert(sizeof(branch_at) / sizeof(branch_at[0]) == sizeof(branches) / sizeof(branches[0]), "a branch's each");
+	}
+	if (!rcg_plan(R, RN)) {
 		give_up("a clock the PLL cannot make");
 		return false;
 	}
-	for (unsigned i = 0; i < sizeof(rcgs) / sizeof(rcgs[0]); i++) {
-		rcgs[i].cmd = rcg_at[i];
+	for (unsigned i = 0; i < RN; i++) {
+		R[i].cmd = ra[i];
 	}
-	for (unsigned i = 0; i < sizeof(branches) / sizeof(branches[0]); i++) {
-		branches[i].cbcr = branch_at[i];
+	for (unsigned i = 0; i < BN; i++) {
+		B[i].cbcr = ba[i];
 	}
 	titan_camcc.base = camcc;       /* (as mapped now) */
 	titan_gcc.base = gcc;
-	for (unsigned i = 0; i < sizeof(rcgs) / sizeof(rcgs[0]); i++) {
-		const struct hakios_cc_rcg c = { .source = rcgs[i].source, .halves = rcgs[i].divider + 1 };
+	for (unsigned i = 0; i < RN; i++) {
+		const struct hakios_cc_rcg c = { .source = R[i].source, .halves = R[i].divider + 1 };
 
-		if (!hakios_cc_rcg_set(&titan_clocks, &titan_camcc, rcgs[i].cmd, &c, 8, rcgs[i].name)) {
+		if (!hakios_cc_rcg_set(&titan_clocks, &titan_camcc, R[i].cmd, &c, 8, R[i].name)) {
 			give_up("an RCG that does not update");         /* (or one that did not read back, said already) */
 			return false;
 		}
 	}
 	/* (a branch on already is left on at the end too) */
-	for (unsigned i = 0; i < sizeof(branches) / sizeof(branches[0]); i++) {
-		if (!hakios_cc_branch_on(&titan_clocks, branches[i].gcc ? &titan_gcc : &titan_camcc, branches[i].cbcr, branches[i].name)) {
+	for (unsigned i = 0; i < BN; i++) {
+		if (!hakios_cc_branch_on(&titan_clocks, B[i].gcc ? &titan_gcc : &titan_camcc, B[i].cbcr, B[i].name)) {
 			give_up("a clock that does not come on");
 			return false;
 		}
 	}
-	say("camera: the camera's clocks on (%u RCGs, %u branches)\n", (unsigned)(sizeof(rcgs) / sizeof(rcgs[0])),
-	    (unsigned)(sizeof(branches) / sizeof(branches[0])));
+	say("camera: the camera's clocks on (%u RCGs, %u branches)\n", RN, BN);
+	if (use_full_vfe) {
+		say("camera: vfe0 clks a028=%#x a054=%#x a07c=%#x a080=%#x\n",
+		    rd(camcc + 0xa028), rd(camcc + 0xa054), rd(camcc + 0xa07c), rd(camcc + 0xa080));
+	}
 	return true;
 }
 
@@ -1950,8 +2845,33 @@ clocks_down(void)
 #define FRAME_ADDRESSES         0x40000000ull           /* the IFE's addresses for it (in dt's iova pool 0x100000-0xfff00000) */
 #define CAM_HEADER_BYTES        4096
 #define CAM_FRAMES              2
-#define SMMU_SCTLR_ON           (1u << 0 | 1u << 1 | 1u << 2 | 1u << 5 | 1u << 8 | 1u << 12)
+/* vendor arm_smmu_write_context_bank with DOMAIN_ATTR_CB_STALL_DISABLE:
+ * CFIE|CFRE|AFE|TRE|HUPCF|SHCFG_NSH|M|S1_ASIDPNE (no CFCFG, HUPCF set) */
+#define SMMU_SCTLR_ON           0xC01167u
+#define SMMU_SCTLR_SM7150       0x1067u  /* Linux arm_smmu_write_context_bank: M|TRE|AFE|CFRE|CFIE|S1_ASIDPNE */
+#define SMMU_CB_ACTLR           0x04
+#define SMMU_ACTLR_CAM          0x103u  /* qcom,actlr <0x800 0x7ff 0x103>: CMTLB|CPRE|PREFETCH_SHALLOW */
+#define SMMU_ACTLR_SM7150       0x0u     /* sound.c leaves ACTLR as found/zero */
+#define SMMU_TCR2_SM7150        0x38015u /* Linux arm_smmu_lpae_tcr2: 48-bit PA, AS, upstream SEP */
 #define CAM_PTE                 (3ull | 1ull << 6 | 2ull << 8 | 1ull << 10 | 1ull << 11)       /* as board/sound.c's */
+
+/* All IFE SMMU stream IDs (vendor sdmmagpie-camera.dtsi msm_cam_smmu_ife). One
+ * context bank must translate every IFE/VFE-lite port; programming only 0x900
+ * leaves VFE-lite0 (0x820/0xC20 mask 0x440) untranslated -> CAMNOC decode error. */
+static const uint16_t ife_sid_sm7150[][2] = {
+	{ 0x0900, 0x0460 }, { 0x0d00, 0x0460 }, { 0x0880, 0x0460 }, { 0x0c80, 0x0460 },
+	{ 0x0820, 0x0440 }, { 0x0c20, 0x0440 }, { 0x0920, 0x0460 }, { 0x0d20, 0x0460 },
+	{ 0x08a0, 0x0460 }, { 0x0ca0, 0x0460 }, { 0x0940, 0x0460 }, { 0x0d40, 0x0460 },
+	{ 0x08c0, 0x0460 }, { 0x0cc0, 0x0460 },
+	/* the rest of the camss iommus from sm7150.dtsi (ICP/CPAS CDM/JPEG) */
+	{ 0x1000, 0x0000 }, { 0x1042, 0x0000 },
+	{ 0x1180, 0x0000 }, { 0x11a0, 0x0000 }, { 0x11c0, 0x0000 }, { 0x11e0, 0x0000 },
+	{ 0x1200, 0x0000 }, { 0x1220, 0x0000 }, { 0x1240, 0x0000 }, { 0x1260, 0x0000 },
+	{ 0x1280, 0x0020 }, { 0x12a0, 0x0020 }, { 0x12c0, 0x0020 }, { 0x12e0, 0x0020 },
+	{ 0x1300, 0x0060 }, { 0x1320, 0x0060 },
+};
+#define IFE_SID_N (sizeof(ife_sid_sm7150) / sizeof(ife_sid_sm7150[0]))
+
 
 /* What the loader hands to the host (components/camera/tools/camraw.py reads it). */
 struct cam_header {
@@ -1971,17 +2891,18 @@ extern uint64_t loader_recording[3];
 extern lck_mtx_t hakios_smmu_lock;
 
 static vm_offset_t frames, smmu_second, smmu_context, page_tables;
+static uint64_t frame_iova = FRAME_ADDRESSES + CAM_HEADER_BYTES;
 static vm_offset_t keep;                /* memory in one piece, taken at boot (hakios_camera_init()) */
 static uint64_t keep_bytes;
 static uint64_t frames_bytes;
-static uint32_t smmu_match = ~0u, smmu_context_n, smmu_old_smr, smmu_old_s2cr, smmu_pages_size, smmu_pages;
+static uint32_t smmu_match[32];
+static uint32_t smmu_match_old_smr[32];
+static uint32_t smmu_match_old_s2cr[32];
+static uint16_t smmu_match_sid[32];
+static uint16_t smmu_match_msk[32];
+static unsigned smmu_match_n;
+static uint32_t smmu_context_n, smmu_pages_size, smmu_pages;
 static bool smmu_on;
-/*
- * The match register found free was written (smmu_up()): only then is it ours to put back. One found and not
- * taken -- no context left, no memory for the tables -- may be another driver's by the time the session ends
- * (the SMMU's lock is let go in between), and "putting it back" wrote the free register's old value over that
- * driver's stream.
- */
 static bool smmu_match_taken;
 
 static bool
@@ -1991,7 +2912,9 @@ frames_alloc(uint32_t width, uint32_t height, uint32_t stride, uint32_t source)
 	uint32_t frame_bytes = stride * height;
 
 	frames_bytes = round_page(CAM_HEADER_BYTES + (uint64_t)CAM_FRAMES * frame_bytes);
-	if (keep != 0 && keep_bytes >= frames_bytes) {
+	uint32_t nokeep = 0;
+	(void)PE_parse_boot_argn("cam_nokeep", &nokeep, sizeof(nokeep));
+	if (nokeep == 0 && keep != 0 && keep_bytes >= frames_bytes) {
 		frames = keep;                  /* (the piece taken at boot: hakios_camera_init()) */
 		bzero((void *)frames, CAM_HEADER_BYTES);
 	} else if (kmem_alloc_contig(kernel_map, &frames, frames_bytes, PAGE_MASK, 0, 0, KMA_KOBJECT | KMA_ZERO | KMA_DATA,
@@ -2024,39 +2947,95 @@ smmu_find(void)
 {
 	bool used[256] = { false };
 	uint32_t idr0 = rd(smmu + SMMU_IDR0), idr1 = rd(smmu + SMMU_IDR1);
+	const uint16_t (*want)[2];
+	unsigned want_n;
 
 	smmu_pages_size = idr1 >> 31 ? 0x10000 : 0x1000;
 	smmu_pages = 2u << (idr1 >> 28 & 7);
+	smmu_match_n = 0;
 	if (2 * smmu_pages * smmu_pages_size != 0x100000) {
 		say("camera: the SMMU's layout is not the one known here\n");
 		return false;
 	}
+	if (is_sm7150()) {
+		want = ife_sid_sm7150;
+		want_n = (unsigned)IFE_SID_N;
+	} else {
+		static const uint16_t one[1][2];
+		/* filled below using board config */
+		want = (const uint16_t (*)[2])one;
+		want_n = 1;
+	}
+	/* mark used CBs */
 	for (uint32_t n = 0; n < (idr0 & 0xff) && SMMU_SMR(n) < 0xc00; n++) {
 		uint32_t smr = rd(smmu + SMMU_SMR(n)), s2cr = rd(smmu + SMMU_S2CR(n));
-
 		if (smr >> 31) {
 			used[s2cr & 0xff] = true;
-			if ((((smr & 0x7fff) ^ IFE_STREAM) & ~((smr >> 16 & 0x7fff) | IFE_STREAM_MASK)) == 0) {
-				say("camera: SMMU match register %u (%#x) is somebody's for the IFEs' streams: left alone\n", n, smr);
-				return false;
+		}
+	}
+	/* for each wanted SID: reuse an existing SMR that already matches it, else take a free one */
+	for (unsigned i = 0; i < want_n; i++) {
+		uint32_t ws = is_sm7150() ? want[i][0] : IFE_STREAM;
+		uint32_t wm = is_sm7150() ? want[i][1] : IFE_STREAM_MASK;
+		bool found = false;
+		for (uint32_t n = 0; n < (idr0 & 0xff) && SMMU_SMR(n) < 0xc00; n++) {
+			uint32_t smr = rd(smmu + SMMU_SMR(n)), s2cr = rd(smmu + SMMU_S2CR(n));
+			uint32_t sid = smr & 0x7fff, msk = (smr >> 16) & 0x7fff;
+			if ((smr >> 31) && (((sid ^ ws) & ~(msk | wm)) == 0)) {
+				/* already matches this SID - take it over (save/restore) */
+				bool claimed = false;
+				for (unsigned k = 0; k < smmu_match_n; k++) if (smmu_match[k] == n) { claimed = true; break; }
+				if (claimed) continue;
+				smmu_match[smmu_match_n] = n;
+				smmu_match_old_smr[smmu_match_n] = smr;
+				smmu_match_old_s2cr[smmu_match_n] = s2cr;
+				smmu_match_sid[smmu_match_n] = (uint16_t)ws;
+				smmu_match_msk[smmu_match_n] = (uint16_t)wm;
+				smmu_match_n++;
+				say("camera: SMMU SMR%u (%#x) matches sid %#x/%#x -> takeover\n", n, smr, ws, wm);
+				found = true;
+				break;
 			}
-		} else if (smmu_match == ~0u) {
-			smmu_match = n;
-			smmu_old_smr = smr;
-			smmu_old_s2cr = s2cr;
+		}
+		if (found) continue;
+		for (uint32_t n = 0; n < (idr0 & 0xff) && SMMU_SMR(n) < 0xc00; n++) {
+			uint32_t smr = rd(smmu + SMMU_SMR(n)), s2cr = rd(smmu + SMMU_S2CR(n));
+			if ((smr >> 31) == 0) {
+				/* ensure not already claimed */
+				bool claimed = false;
+				for (unsigned k = 0; k < smmu_match_n; k++) if (smmu_match[k] == n) { claimed = true; break; }
+				if (claimed) continue;
+				smmu_match[smmu_match_n] = n;
+				smmu_match_old_smr[smmu_match_n] = smr;
+				smmu_match_old_s2cr[smmu_match_n] = s2cr;
+				smmu_match_sid[smmu_match_n] = (uint16_t)ws;
+				smmu_match_msk[smmu_match_n] = (uint16_t)wm;
+				smmu_match_n++;
+				found = true;
+				break;
+			}
+		}
+		if (!found) {
+			say("camera: the SMMU has no SMR for sid %#x/%#x\n", ws, wm);
 		}
 	}
 	for (smmu_context_n = 0; smmu_context_n < (idr1 & 0xff) && used[smmu_context_n]; smmu_context_n++) {
 	}
-	if (smmu_match == ~0u || smmu_context_n >= (idr1 & 0xff)) {
-		say("camera: the SMMU has no match register or context left\n");
+	{
+		uint32_t wantcb = 0;
+		if (PE_parse_boot_argn("cam_smmu_cb", &wantcb, sizeof(wantcb)) && wantcb < (idr1 & 0xff) && wantcb != 0) {
+			say("camera: SMMU forced cb %u (free scan had %u, used=%u)\n", wantcb, smmu_context_n, used[wantcb]);
+			smmu_context_n = wantcb;
+		}
+	}
+	if (smmu_match_n < want_n || smmu_context_n >= (idr1 & 0xff)) {
+		say("camera: the SMMU has no room (need %u SMRs, got %u, cb %u)\n", want_n, smmu_match_n, smmu_context_n);
+		smmu_match_n = 0;
 		return false;
 	}
-	/* (mapped once a context number: a session after every second of idleness mapped them anew, and nothing unmapped them) */
 	{
 		static uint32_t mapped_context = ~0u;
 		static vm_offset_t second_page, context_page;
-
 		if (second_page == 0) {
 			second_page = ml_io_map(SMMU_PHYS + smmu_pages_size, 0x1000);
 		}
@@ -2071,6 +3050,7 @@ smmu_find(void)
 		say("camera: SMMU context %u is switched on although no stream uses it: somebody's\n", smmu_context_n);
 		return false;
 	}
+	say("camera: SMMU: picked cb %u and %u SMRs for %u IFE SIDs\n", smmu_context_n, smmu_match_n, want_n);
 	return true;
 }
 
@@ -2086,20 +3066,97 @@ smmu_put(vm_offset_t base, uint32_t offset, uint32_t value, uint32_t check)
 	return true;
 }
 
-/* The frames' memory behind FRAME_ADDRESSES for the IFEs' streams, through a free context with tables of ours. */
+/* Map frame_iova -> frames+4096 (identity when frame_iova is the buffer's PA) through a free context. */
+#define SMMU_MAX_L2 8
 static bool
 smmu_up(void)
 {
 	uint64_t *root, *second, table_root;
-	uint32_t thirds = (uint32_t)((frames_bytes + 0x1fffff) >> 21), pages = (uint32_t)(frames_bytes >> 12);
+	uint32_t pages = (uint32_t)((frames_bytes - CAM_HEADER_BYTES) >> 12);
+	uint64_t base = frame_iova & ~0xfffull;
+	uint32_t l2_first = (uint32_t)((base >> 21) & 0x1ff);
+	uint32_t l2_last = (uint32_t)(((base + (uint64_t)pages * 4096 - 1) >> 21) & 0x1ff);
+	uint32_t nseg = l2_last - l2_first + 1;
 
+	if ((base >> 30) != ((base + (uint64_t)pages * 4096 - 1) >> 30) || nseg == 0 || nseg > SMMU_MAX_L2) {
+		give_up("frame IOVA spans two 1 GB regions or too many 2 MB ones");
+		return false;
+	}
 	lck_mtx_lock(&hakios_smmu_lock);
 	if (!smmu_find()) {
 		lck_mtx_unlock(&hakios_smmu_lock);
 		give_up("no place in the SMMU");
 		return false;
 	}
-	if (kmem_alloc(kernel_map, &page_tables, (2 + thirds) * 4096, KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) !=
+	if (is_sm7150()) {
+		uint32_t scr0 = rd(smmu + 0x0);
+		uint32_t acr = rd(smmu + 0x10);
+		wr(smmu + 0x0, scr0 | (1u << 11) | (1u << 12));
+		wr(smmu + 0x10, (acr & ~(1u << 26)) | (1u << 8) | (1u << 10));
+		hakios_barrier();
+		say("camera: SMMU global sCR0 %#x -> %#x, sACR %#x -> %#x\n", scr0, rd(smmu + 0x0), acr, rd(smmu + 0x10));
+	}
+	{
+		uint32_t byp = 0;
+		(void)PE_parse_boot_argn("cam_smmu_bypass", &byp, sizeof(byp));
+		if (byp != 0) {
+			for (unsigned i = 0; i < smmu_match_n; i++) {
+				if (!smmu_put(smmu, SMMU_S2CR(smmu_match[i]), 1u << 16, 0x300ff) ||
+				    !smmu_put(smmu, SMMU_SMR(smmu_match[i]), 1u << 31 | ((uint32_t)smmu_match_msk[i] << 16) | smmu_match_sid[i], ~0u)) {
+					lck_mtx_unlock(&hakios_smmu_lock);
+					return false;
+				}
+			}
+			smmu_on = false;
+			smmu_match_taken = true;
+			say("camera: SMMU BYPASS: %u SMRs point to TYPE_BYPASS\n", smmu_match_n);
+			lck_mtx_unlock(&hakios_smmu_lock);
+			return true;
+		}
+	}
+	{
+		uint32_t idm = 0;
+		(void)PE_parse_boot_argn("cam_smmu_id", &idm, sizeof(idm));
+		if (idm != 0) {
+			/* U-Boot recipe: identity domain: TRANS -> CB with SCTLR=0xE0 (M=0, no tables) */
+			if (!smmu_put(smmu_context, SMMU_CB_SCTLR, 0, ~0u) ||
+			    !smmu_put(smmu_second, SMMU_CBA2R(smmu_context_n), 1, 1) ||
+			    !smmu_put(smmu_second, SMMU_CBAR(smmu_context_n), 0x10000u, 0x30000u) ||
+			    !smmu_put(smmu_context, SMMU_CB_TTBR0, 0, ~0u) ||
+			    !smmu_put(smmu_context, SMMU_CB_TTBR0 + 4, 0, ~0u) ||
+			    !smmu_put(smmu_context, SMMU_CB_TTBR1, 0, ~0u) ||
+			    !smmu_put(smmu_context, SMMU_CB_TTBR1 + 4, 0, ~0u) ||
+			    !smmu_put(smmu_context, SMMU_CB_TCR, 0, ~0u) ||
+			    !smmu_put(smmu_context, SMMU_CB_MAIR0, 0, ~0u) || !smmu_put(smmu_context, SMMU_CB_MAIR1, 0, ~0u)) {
+				lck_mtx_unlock(&hakios_smmu_lock);
+				return false;
+			}
+			wr(smmu_context + SMMU_CB_FSR, SMMU_FSR_ALL);
+			wr(smmu_context + SMMU_CB_TLBIASID, smmu_context_n);
+			wr(smmu_context + SMMU_CB_TLBSYNC, 1);
+			for (unsigned w = 0; w < 1000 && (rd(smmu_context + SMMU_CB_TLBSTATUS) & 1); w++) spin_us(10);
+			if (!smmu_put(smmu_context, SMMU_CB_SCTLR, 0u, 0xF0u)) { /* Linux bypass-quirk identity CB: M=0 */
+				lck_mtx_unlock(&hakios_smmu_lock);
+				return false;
+			}
+			smmu_on = true;
+			smmu_match_taken = true;
+			/* point our SMR list at this identity CB */
+			for (unsigned i = 0; i < smmu_match_n; i++) {
+				uint32_t sid = smmu_match_sid[i], msk = smmu_match_msk[i];
+				if (!smmu_put(smmu, SMMU_S2CR(smmu_match[i]), smmu_context_n, 0x300ff) ||
+				    !smmu_put(smmu, SMMU_SMR(smmu_match[i]), 1u << 31 | (msk << 16) | sid, ~0u)) {
+					lck_mtx_unlock(&hakios_smmu_lock);
+					return false;
+				}
+			}
+			say("camera: SMMU IDENTITY mode: cb %u sctl=%#x cbar=%#x\n", smmu_context_n,
+			    rd(smmu_context + SMMU_CB_SCTLR), rd(smmu_second + SMMU_CBAR(smmu_context_n)));
+			lck_mtx_unlock(&hakios_smmu_lock);
+			return true;
+		}
+	}
+	if (kmem_alloc(kernel_map, &page_tables, (2 + nseg) * 4096, KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) !=
 	    KERN_SUCCESS) {
 		lck_mtx_unlock(&hakios_smmu_lock);
 		give_up("no memory for page tables");
@@ -2107,26 +3164,31 @@ smmu_up(void)
 	}
 	root = (uint64_t *)page_tables;
 	second = (uint64_t *)(page_tables + 4096);
-	root[FRAME_ADDRESSES >> 30 & 0x1ff] = kvtophys((vm_offset_t)second) | 3;
-	for (uint32_t t = 0; t < thirds; t++) {
-		uint64_t *third = (uint64_t *)(page_tables + (2 + t) * 4096);
-
-		second[(FRAME_ADDRESSES >> 21 & 0x1ff) + t] = kvtophys((vm_offset_t)third) | 3;
-		for (uint32_t p = 0; p < 512 && t * 512 + p < pages; p++) {
-			third[p] = kvtophys(frames + 4096ull * (t * 512 + p)) | CAM_PTE;
-		}
+	root[(base >> 30) & 0x1ff] = kvtophys((vm_offset_t)second) | 3;
+	for (uint32_t seg = 0; seg < nseg; seg++) {
+		uint64_t *third = (uint64_t *)(page_tables + (2 + seg) * 4096);
+		second[l2_first + seg] = kvtophys((vm_offset_t)third) | 3;
 	}
-	hakios_cache_flush(page_tables, page_tables + (2 + thirds) * 4096);
+	for (uint32_t p = 0; p < pages; p++) {
+		uint64_t va = base + (uint64_t)p * 4096;
+		uint32_t seg = (uint32_t)(((va >> 21) & 0x1ff) - l2_first);
+		uint64_t *third = (uint64_t *)(page_tables + (2 + seg) * 4096);
+		third[(va >> 12) & 0x1ff] = kvtophys(frames + CAM_HEADER_BYTES + (uint64_t)p * 4096) | CAM_PTE;
+	}
+	hakios_cache_flush(page_tables, page_tables + (2 + nseg) * 4096);
 	table_root = kvtophys(page_tables) | (uint64_t)smmu_context_n << 48;
-	say("camera: SMMU: context %u gets our tables for %llu KB at %#llx; match register %u sends streams %#x/%#x through it\n",
-	    smmu_context_n, frames_bytes >> 10, FRAME_ADDRESSES, smmu_match, IFE_STREAM, IFE_STREAM_MASK);
+	say("camera: SMMU: cb %u maps %llu KB at %#llx (PA %#llx), %u SMRs\n",
+	    smmu_context_n, frames_bytes >> 10, (unsigned long long)frame_iova,
+	    (unsigned long long)kvtophys(frames + CAM_HEADER_BYTES), smmu_match_n);
 	if (!smmu_put(smmu_context, SMMU_CB_SCTLR, 0, ~0u) || !smmu_put(smmu_second, SMMU_CBA2R(smmu_context_n), 1, 1) ||
 	    !smmu_put(smmu_second, SMMU_CBAR(smmu_context_n), SMMU_CBAR_STAGE_1, 0x30000) ||
-	    !smmu_put(smmu_context, SMMU_CB_TCR2, SMMU_TCR2, 0) || !smmu_put(smmu_context, SMMU_CB_TCR, SMMU_TCR_39_BITS, ~0u) ||
+	    !smmu_put(smmu_context, SMMU_CB_TCR2, is_sm7150() ? SMMU_TCR2_SM7150 : SMMU_TCR2, 0) ||
+	    !smmu_put(smmu_context, SMMU_CB_TCR, SMMU_TCR_39_BITS, ~0u) ||
 	    !smmu_put(smmu_context, SMMU_CB_TTBR0, (uint32_t)table_root, ~0u) ||
 	    !smmu_put(smmu_context, SMMU_CB_TTBR0 + 4, (uint32_t)(table_root >> 32), ~0u) ||
 	    !smmu_put(smmu_context, SMMU_CB_TTBR1, 0, ~0u) || !smmu_put(smmu_context, SMMU_CB_TTBR1 + 4, 0, ~0u) ||
-	    !smmu_put(smmu_context, SMMU_CB_MAIR0, SMMU_MAIR0, ~0u) || !smmu_put(smmu_context, SMMU_CB_MAIR1, 0, ~0u)) {
+	    !smmu_put(smmu_context, SMMU_CB_MAIR0, SMMU_MAIR0, ~0u) || !smmu_put(smmu_context, SMMU_CB_MAIR1, 0, ~0u) ||
+	    !smmu_put(smmu_context, SMMU_CB_ACTLR, is_sm7150() ? SMMU_ACTLR_SM7150 : SMMU_ACTLR_CAM, ~0u)) {
 		lck_mtx_unlock(&hakios_smmu_lock);
 		return false;
 	}
@@ -2141,20 +3203,52 @@ smmu_up(void)
 		}
 		spin_us(10);
 	}
-	if (!smmu_put(smmu_context, SMMU_CB_SCTLR, SMMU_SCTLR_ON, 1)) {
+	if (!smmu_put(smmu_context, SMMU_CB_SCTLR, is_sm7150() ? SMMU_SCTLR_SM7150 : SMMU_SCTLR_ON, 1)) {
 		lck_mtx_unlock(&hakios_smmu_lock);
 		return false;
 	}
 	smmu_on = true;
 	smmu_match_taken = true;
-	if (!smmu_put(smmu, SMMU_S2CR(smmu_match), smmu_context_n, 0x300ff) ||
-	    !smmu_put(smmu, SMMU_SMR(smmu_match), 1u << 31 | (uint32_t)IFE_STREAM_MASK << 16 | IFE_STREAM, ~0u)) {
-		lck_mtx_unlock(&hakios_smmu_lock);
-		return false;
+	if (!is_sm7150()) {
+		uint32_t scr0 = rd(smmu + 0x0);
+		wr(smmu + 0x0, scr0 & ~(1u << 10));   /* USFCFG=0: unmatched streams bypass instead of abort */
+		say("camera: SMMU sCR0 %#x -> %#x (unmatched bypass)\n", scr0, rd(smmu + 0x0));
+	}
+	uint32_t s2cr_val = is_sm7150() ? smmu_context_n : (0x300u | smmu_context_n);
+	{
+		uint32_t catch = 0;
+		(void)PE_parse_boot_argn("cam_smmu_catch", &catch, sizeof(catch));
+		if (catch != 0) {
+			uint32_t idr0c = rd(smmu + SMMU_IDR0);
+			for (uint32_t n = 0; n < (idr0c & 0xff) && SMMU_SMR(n) < 0xc00; n++) {
+				bool mine = false;
+				for (unsigned k = 0; k < smmu_match_n; k++) if (smmu_match[k] == n) { mine = true; break; }
+				if (mine) continue;
+				uint32_t old = rd(smmu + SMMU_SMR(n));
+				if (old & 0x80000000u) continue;
+				uint32_t old2 = rd(smmu + SMMU_S2CR(n));
+				wr(smmu + SMMU_S2CR(n), s2cr_val);
+				wr(smmu + SMMU_SMR(n), 0xffff0000u);
+				say("camera: SMMU catch-all SMR%u <- %#x (read %#x), S2CR %#x (read %#x), old %#x/%#x\n",
+				    n, 0xffff0000u, rd(smmu + SMMU_SMR(n)), s2cr_val, rd(smmu + SMMU_S2CR(n)), old, old2);
+				break;
+			}
+		}
+	}
+	for (unsigned i = 0; i < smmu_match_n; i++) {
+		uint32_t sid = smmu_match_sid[i];
+		uint32_t msk = smmu_match_msk[i];
+		if (!smmu_put(smmu, SMMU_S2CR(smmu_match[i]), s2cr_val, 0x300ff) ||
+		    !smmu_put(smmu, SMMU_SMR(smmu_match[i]), 1u << 31 | (msk << 16) | sid, ~0u)) {
+			lck_mtx_unlock(&hakios_smmu_lock);
+			return false;
+		}
+		say("camera: SMMU SMR%u <- sid %#x/%#x s2cr=%#x cb %u\n", smmu_match[i], sid, msk, s2cr_val, smmu_context_n);
 	}
 	lck_mtx_unlock(&hakios_smmu_lock);
 	return true;
 }
+
 
 static void
 smmu_faults(void)
@@ -2179,7 +3273,7 @@ static void
 smmu_down(void)
 {
 	if (!smmu_on && !smmu_match_taken) {
-		smmu_match = ~0u;       /* (found, not taken: not ours to put back) */
+		smmu_match_n = 0;
 		return;
 	}
 	smmu_faults();
@@ -2187,8 +3281,10 @@ smmu_down(void)
 		lck_mtx_lock(&hakios_smmu_lock);
 	}
 	if (smmu_match_taken) {
-		wr(smmu + SMMU_SMR(smmu_match), smmu_old_smr);
-		wr(smmu + SMMU_S2CR(smmu_match), smmu_old_s2cr);
+		for (unsigned i = 0; i < smmu_match_n; i++) {
+			wr(smmu + SMMU_SMR(smmu_match[i]), smmu_match_old_smr[i]);
+			wr(smmu + SMMU_S2CR(smmu_match[i]), smmu_match_old_s2cr[i]);
+		}
 	}
 	if (smmu_on) {
 		wr(smmu_context + SMMU_CB_SCTLR, 0);
@@ -2200,8 +3296,8 @@ smmu_down(void)
 	}
 	smmu_on = false;
 	smmu_match_taken = false;
-	smmu_match = ~0u;
-	say("camera: the SMMU's match register and context put back as they were found\n");
+	smmu_match_n = 0;
+	say("camera: the SMMU's match registers and context put back as they were found\n");
 }
 
 /* ---- CSID-lite 0 and IFE-lite 0 ----------------------------------------------------------------------- */
@@ -2249,8 +3345,8 @@ smmu_down(void)
 #define CSID_TPG_DT0_CFG1       0x614
 #define CSID_TPG_DT0_CFG2       0x618
 #define CSID_TPG_COLOR_BARS_CFG 0x640
-#define CSID_TPG_COMMON_GEN_CFG 0x648
-#define TPG_VC                  0xa
+#define CSID_TPG_COLOR_BOX_CFG  0x644
+#define TPG_VC                  0x0
 #define RAW10_DT                0x2b
 /*
  * A line's bytes as the write master lays them out: RAW10 (four pixels in five bytes), the line
@@ -2300,6 +3396,335 @@ smmu_down(void)
 #define WM0_BURST_LIMIT         0x225c
 
 static vm_offset_t csid, ife, csiphy;
+
+/* CAMNOC (CPAS) power-on LUTs and error logger, per vendor cam_cpastop_hw.c */
+struct cn_wr { uint32_t off, mask, val; };
+static const struct cn_wr cn_tab_100[23] = {
+	{0x30u, 0x0u, 0x22222222u},
+	{0x34u, 0x0u, 0x22222222u},
+	{0x38u, 0x7u, 0x2u},
+	{0x430u, 0x0u, 0x66666543u},
+	{0x434u, 0x0u, 0x66666666u},
+	{0x438u, 0x70u, 0x30u},
+	{0x440u, 0x0u, 0xffffff00u},
+	{0x448u, 0x0u, 0x1u},
+	{0x830u, 0x0u, 0x66666543u},
+	{0x834u, 0x0u, 0x66666666u},
+	{0x838u, 0x70u, 0x30u},
+	{0x840u, 0x0u, 0xffffff00u},
+	{0x848u, 0x0u, 0x1u},
+	{0xc30u, 0x0u, 0x33333333u},
+	{0xc34u, 0x0u, 0x33333333u},
+	{0xc38u, 0x7u, 0x3u},
+	{0x1030u, 0x0u, 0x33333333u},
+	{0x1034u, 0x0u, 0x33333333u},
+	{0x1038u, 0x70u, 0x30u},
+	{0x1430u, 0x0u, 0x22222222u},
+	{0x1434u, 0x0u, 0x22222222u},
+	{0x1438u, 0x0u, 0x22u},
+	{0x2088u, 0x0u, 0x100000u},
+};
+
+static const struct cn_wr cn_tab_101[23] = {
+	{0x30u, 0x0u, 0x22222222u},
+	{0x34u, 0x0u, 0x22222222u},
+	{0x38u, 0x7u, 0x2u},
+	{0x430u, 0x0u, 0x66666543u},
+	{0x434u, 0x0u, 0x66666666u},
+	{0x438u, 0x70u, 0x30u},
+	{0x440u, 0x0u, 0xffffff00u},
+	{0x448u, 0x0u, 0x1u},
+	{0x830u, 0x0u, 0x66666543u},
+	{0x834u, 0x0u, 0x66666666u},
+	{0x838u, 0x70u, 0x30u},
+	{0x840u, 0x0u, 0xffffff00u},
+	{0x848u, 0x0u, 0x1u},
+	{0xc30u, 0x0u, 0x33333333u},
+	{0xc34u, 0x0u, 0x33333333u},
+	{0xc38u, 0x7u, 0x3u},
+	{0x1030u, 0x0u, 0x33333333u},
+	{0x1034u, 0x0u, 0x33333333u},
+	{0x1038u, 0x70u, 0x30u},
+	{0x1430u, 0x0u, 0x22222222u},
+	{0x1434u, 0x0u, 0x22222222u},
+	{0x1438u, 0x0u, 0x22u},
+	{0x2088u, 0x0u, 0x100000u},
+};
+
+static const struct cn_wr cn_tab_120[41] = {
+	{0x4230u, 0x0u, 0x22222222u},
+	{0x4234u, 0x0u, 0x22222222u},
+	{0x4238u, 0x7u, 0x2u},
+	{0x3630u, 0x0u, 0x66665433u},
+	{0x3634u, 0x0u, 0x66666666u},
+	{0x3638u, 0x70u, 0x30u},
+	{0x3640u, 0x0u, 0xffffff00u},
+	{0x3648u, 0x0u, 0xfu},
+	{0x3a30u, 0x0u, 0x66665433u},
+	{0x3a34u, 0x0u, 0x66666666u},
+	{0x3a38u, 0x70u, 0x30u},
+	{0x3a40u, 0x0u, 0xffffff00u},
+	{0x3a48u, 0x0u, 0xfu},
+	{0x3b88u, 0x0u, 0x1u},
+	{0x3230u, 0x0u, 0x44443333u},
+	{0x3234u, 0x0u, 0x66665555u},
+	{0x3238u, 0x7u, 0x3u},
+	{0x3240u, 0x0u, 0x0u},
+	{0x3248u, 0x0u, 0xfu},
+	{0x5430u, 0x0u, 0x66665433u},
+	{0x5434u, 0x0u, 0x66666666u},
+	{0x5438u, 0x70u, 0x30u},
+	{0x5440u, 0x0u, 0xffffff00u},
+	{0x5448u, 0x0u, 0xfu},
+	{0x5588u, 0x0u, 0x1u},
+	{0x2e30u, 0x0u, 0x33333333u},
+	{0x2e34u, 0x0u, 0x33333333u},
+	{0x2e38u, 0x7u, 0x3u},
+	{0x2a30u, 0x0u, 0x33333333u},
+	{0x2a34u, 0x0u, 0x33333333u},
+	{0x2a38u, 0x70u, 0x30u},
+	{0x5e30u, 0x0u, 0x33333333u},
+	{0x5e34u, 0x0u, 0x33333333u},
+	{0x5e38u, 0x70u, 0x30u},
+	{0x2630u, 0x0u, 0x22222222u},
+	{0x2634u, 0x0u, 0x22222222u},
+	{0x2638u, 0x0u, 0x22u},
+	{0x3e30u, 0x0u, 0x44444444u},
+	{0x3e34u, 0x0u, 0x44444444u},
+	{0x3e38u, 0x0u, 0x44u},
+	{0x2288u, 0x0u, 0x100000u},
+};
+
+static vm_offset_t cn_cpt, cn_cn;
+static int cn_rev;
+static int cn_eo[7];   /* mainctrl, errvld, errlog0_low, errlog0_high, errlog1_low, errlog2_low, errlog3_low */
+static uint32_t cn_sbm_off;
+static uint32_t cn_pre[80], cn_post[80];
+
+/* Camera interconnect bandwidth (SM7150 MM BCMs). Without this, WM0 DMA starves
+ * on a busy memory bus and hangs the interconnect (sm7150-mainline PR #59: 4 GiB/s
+ * needed on camnoc hf/sf paths; 2-3 GiB/s stalls within seconds). */
+#include "qcom_icc.h"
+static bool cam_icc_voted;
+static struct hakios_icc_bcm cam_icc_bcms[8];
+static unsigned cam_icc_n;
+
+static void
+cam_icc_vote(uint32_t x, uint32_t y)
+{
+	uint32_t nobw = 0;
+	const struct cmd_db_header *db;
+	uint32_t addr[RPMH_MOST_COMMANDS];
+	uint32_t data[RPMH_MOST_COMMANDS];
+	unsigned order[RPMH_MOST_COMMANDS];
+	struct hakios_icc_bcm *list[RPMH_MOST_COMMANDS];
+	unsigned n;
+	const char *problem;
+
+	(void)PE_parse_boot_argn("cam_nobw", &nobw, sizeof(nobw));
+	if (nobw != 0) {
+		say("camera: icc vote skipped (cam_nobw=1)\n");
+		return;
+	}
+	if (cam_icc_n == 0) {
+		static const char *names[] = { "MM0", "MM1", "MM2", "MM3", "MC0", "SH0", "ACV" };
+		static const uint32_t masks[] = { 0, 0, 0, 0, 0, 0, 8 };
+		db = (const struct cmd_db_header *)ml_io_map_wcomb(hakios_board()->rpmh.cmd_db, hakios_board()->rpmh.cmd_db_size);
+		if (!hakios_cmd_db_valid(db)) {
+			say("camera: icc: no cmd-db\n");
+			return;
+		}
+		for (unsigned i = 0; i < 7; i++) {
+			if (hakios_icc_find(&cam_icc_bcms[cam_icc_n], db, hakios_board()->rpmh.cmd_db_size, names[i], masks[i])) {
+				cam_icc_n++;
+			}
+		}
+		say("camera: icc: %u BCMs found (MM0-3, MC0, SH0, ACV)\n", cam_icc_n);
+	}
+	if (cam_icc_n == 0) return;
+	for (unsigned i = 0; i < cam_icc_n; i++) {
+		if (cam_icc_bcms[i].enable_mask != 0) {
+			hakios_icc_raw(&cam_icc_bcms[i], 0, (x | y) ? cam_icc_bcms[i].enable_mask : 0);
+		} else {
+			hakios_icc_raw(&cam_icc_bcms[i], x, y);
+		}
+		list[i] = &cam_icc_bcms[i];
+	}
+	n = hakios_icc_commands((struct hakios_icc_bcm *const *)list, cam_icc_n, addr, data, order);
+	if (n == 0) { say("camera: icc: no commands\n"); return; }
+#ifndef RSC_SIZE
+#define RSC_SIZE 0x10000UL
+#endif
+	vm_offset_t rsc = ml_io_map(hakios_board()->rpmh.rsc, RSC_SIZE);
+	hakios_rpmh_lock();
+	problem = hakios_rpmh_send_rsc(rsc, hakios_board()->rpmh.tcs_offset + 672u * CAMERA_TCS, addr, data, n);
+	hakios_rpmh_unlock();
+	cam_icc_voted = (problem == NULL || strcmp(problem, RPMH_SAYS_NO_ANSWER) == 0);
+	say("camera: icc vote TCS%u x=%#x y=%#x %s\n", CAMERA_TCS, x, y, problem == NULL ? "ok" : cam_icc_voted ? "no-answer(still marked)" : problem);
+}
+
+static void
+cam_icc_up(void)
+{
+	cam_icc_vote(0x3fff, 0x3fff);
+}
+
+static void
+cam_icc_down(void)
+{
+	if (cam_icc_voted) {
+		cam_icc_vote(0, 0);
+		cam_icc_voted = false;
+	}
+}
+
+
+static void
+cn_map(void)
+{
+	if (cn_cpt == 0) {
+		cn_cpt = ml_io_map(0xac40000, 0x1000);
+		cn_cn = ml_io_map(0xac42000, 0x6000);
+	}
+}
+
+static void
+cn_select_rev(void)
+{
+	uint32_t v0 = rd(cn_cpt), v4 = rd(cn_cpt + 4);
+	unsigned cmaj = (v0 >> 16) & 0xff, cmin = (v0 >> 8) & 0xff, cinc = v0 & 0xff;
+	unsigned pmaj = (v4 >> 28) & 0xf, pmin = (v4 >> 16) & 0xfff, pinc = v4 & 0xffff;
+	cn_rev = 100;
+	if (cmaj == 1 && cmin == 7 && cinc == 5) {
+		if (pmaj == 1 && pmin == 0 && pinc == 0) cn_rev = 100;
+		else if (pmaj == 1 && pmin == 0 && pinc == 1) cn_rev = 101;
+		else if (pmaj == 1 && pmin == 2 && pinc == 0) cn_rev = 120;
+	} else {
+		cn_rev = 0;
+	}
+	const int o100[7] = {9992,10000,10016,10020,10024,10032,10040};
+	const int o120[7] = {20232,20240,20256,20260,20264,20272,20280};
+	const int *eo = (cn_rev == 120) ? o120 : o100;
+	for (int i = 0; i < 7; i++) cn_eo[i] = eo[i];
+	cn_sbm_off = (cn_rev == 120) ? 8776u : 8264u;
+}
+
+static bool
+cn_skip(void)
+{
+	uint32_t skip = 0;
+
+	if (is_sm7150()) {
+		return true;    /* mainline does not touch CPAS/CAMNOC on SM7150 */
+	}
+	(void)PE_parse_boot_argn("cam_nocn", &skip, sizeof(skip));
+	return skip != 0;
+}
+
+static void
+cn_poweron_apply(void)
+{
+	if (cn_skip()) {
+		say("camera: CN/CPAS writes skipped (SM7150 mainline path or cam_nocn=1)\n");
+		return;
+	}
+	cn_map();
+	cn_select_rev();
+	uint32_t pre_lut = rd(cn_cn + (cn_rev == 120 ? 0x3630 : 0x430));
+	uint32_t pre_urg = rd(cn_cn + (cn_rev == 120 ? 0x3638 : 0x438));
+	unsigned n = 0;
+	if (cn_rev == 100 || cn_rev == 101) {
+		for (unsigned i = 0; i < 23u; i++) {
+			uint32_t m = cn_tab_100[i].mask, v = cn_tab_100[i].val;
+			uint32_t off = cn_tab_100[i].off;
+			wr(cn_cn + off, m ? ((rd(cn_cn + off) & ~m) | v) : v);
+			n++;
+		}
+	} else if (cn_rev == 120) {
+		for (unsigned i = 0; i < 41u; i++) {
+			uint32_t m = cn_tab_120[i].mask, v = cn_tab_120[i].val;
+			uint32_t off = cn_tab_120[i].off;
+			wr(cn_cn + off, m ? ((rd(cn_cn + off) & ~m) | v) : v);
+			n++;
+		}
+	}
+	hakios_barrier();
+	say("camera: CN v=%#x/%#x rev=%d nw=%u\n", rd(cn_cpt), rd(cn_cpt + 4), cn_rev, n);
+	say("camera: CN lut pre=%#x urg=%#x post=%#x\n", pre_lut, pre_urg, rd(cn_cn + (cn_rev == 120 ? 0x3630 : 0x430)));
+}
+
+static void
+cn_sample(uint32_t *out)
+{
+	for (int i = 0; i < 80; i++) out[i] = 0;
+	if (cn_skip()) return;
+	cn_map();
+	if (cn_rev == 0) cn_select_rev();
+	for (int i = 0; i < 7; i++) out[i] = rd(cn_cn + (uint32_t)cn_eo[i]);
+	out[7] = rd(cn_cn + cn_sbm_off);
+	out[8] = rd(ife + WM0_CFG);
+	out[9] = rd(ife + WM0_IMAGE_ADDR);
+	out[10] = rd(ife + WM0_IMAGE_ADDR_OFFSET);
+	out[11] = rd(ife + WM0_STRIDE);
+	out[12] = rd(ife + WM0_FRAME_INC);
+	out[13] = rd(ife + WM0_WIDTH);
+	out[14] = rd(ife + BUS_IRQ_STATUS0);
+	out[15] = rd(ife + BUS_COMP_ERROR);
+	out[16] = rd(cn_cn + (uint32_t)cn_eo[4] + 4);
+	out[17] = rd(cn_cn + (uint32_t)cn_eo[5] + 4);
+	out[18] = rd(cn_cn + (uint32_t)cn_eo[6] + 4);
+	if (smmu) {
+		out[19] = rd(smmu + 0x48);
+		out[20] = rd(smmu + 0x54);
+		out[68] = rd(smmu + 0x440);
+		out[69] = rd(smmu + 0x448);
+		out[70] = rd(smmu + 0x450);
+		out[71] = rd(smmu + 0x454);
+		out[21] = rd(smmu + SMMU_SMR(9));
+		out[22] = rd(smmu + SMMU_S2CR(9));
+		out[23] = rd(smmu + SMMU_SMR(13));
+		out[24] = rd(smmu + SMMU_S2CR(13));
+		static vm_offset_t cbwin;
+		if (cbwin == 0 && smmu_pages && smmu_pages_size) {
+			cbwin = ml_io_map(SMMU_PHYS + (uint64_t)smmu_pages * smmu_pages_size, 6 * smmu_pages_size);
+		}
+		if (cbwin) {
+			for (unsigned c = 0; c < 6 && 25 + c * 7 + 7 <= 80; c++) {
+				vm_offset_t cb = cbwin + c * smmu_pages_size;
+				out[25 + c * 7 + 0] = rd(cb + SMMU_CB_SCTLR);
+				out[25 + c * 7 + 1] = rd(cb + SMMU_CB_ACTLR);
+				out[25 + c * 7 + 2] = rd(cb + SMMU_CB_TTBR0);
+				out[25 + c * 7 + 3] = rd(cb + SMMU_CB_FSR);
+				out[25 + c * 7 + 4] = rd(cb + SMMU_CB_FAR);
+				out[25 + c * 7 + 5] = rd(cb + SMMU_CB_FSYNR0);
+				out[25 + c * 7 + 6] = rd(smmu_second + SMMU_CBAR(c));
+			}
+		}
+	}
+}
+
+static void
+cn_print_snap(void)
+{
+	say("camera: CNpost mc=%#x ev=%#x sbm=%#x\n", cn_post[0], cn_post[1], cn_post[7]);
+	say("camera: CNpost e0=%#x e0h=%#x e1=%#x\n", cn_post[2], cn_post[3], cn_post[4]);
+	say("camera: CNpost e2=%#x e3=%#x comp=%#x\n", cn_post[5], cn_post[6], cn_post[15]);
+	say("camera: CNpost cfg=%#x ad=%#x of=%#x\n", cn_post[8], cn_post[9], cn_post[10]);
+	say("camera: CNpost str=%#x fin=%#x wid=%#x\n", cn_post[11], cn_post[12], cn_post[13]);
+	say("camera: CNpost e1h=%#x e2h=%#x e3h=%#x\n", cn_post[16], cn_post[17], cn_post[18]);
+	say("camera: CNpre mc=%#x ev=%#x e0=%#x e1=%#x\n", cn_pre[0], cn_pre[1], cn_pre[2], cn_pre[4]);
+	say("camera: live GFSR=%#x GFSYNR1=%#x SMR9=%#x/%#x\n", cn_post[19], cn_post[20], cn_post[21], cn_post[22]);
+	say("camera: NS scr0=%#x gfsr=%#x sy0=%#x sy1=%#x\n", cn_post[68], cn_post[69], cn_post[70], cn_post[71]);
+	say("camera: live SMR13=%#x/%#x\n", cn_post[23], cn_post[24]);
+	for (unsigned c = 0; c < 6; c++) {
+		uint32_t *v = &cn_post[25 + c * 7];
+		say("camera: CB%u sctl=%#x act=%#x ttbr=%#x\n", c, v[0], v[1], v[2]);
+		say("camera: CB%u fsr=%#x far=%#x fsy=%#x cbar=%#x\n", c, v[3], v[4], v[5], v[6]);
+	}
+}
+static uint32_t csid_rdi0_cfg0_off = 0x200, csid_rdi0_irq_off = 0x30;
+#define CSID_RDI_CFG(rel) (csid_rdi0_cfg0_off + (rel))
+#define CSID_RDI_IRQ(rel) (csid_rdi0_irq_off + (rel))
 static bool csid_running, ife_running, tpg_running;
 
 /* A register of the three camera blocks: written, and read back where it is one that keeps what it is given. */
@@ -2332,42 +3757,56 @@ wait_reg(vm_offset_t base, uint32_t offset, uint32_t mask, uint32_t want, uint32
 static bool
 csid_reset(void)
 {
+	unsigned nrdi = use_full_vfe ? 3 : 4;
+	uint32_t rdi_clear = use_full_vfe ? 0xffffu : 0x7fffu;
+
+	/* vendor cam_ife_csid_global_reset() */
+	say("camera: CSID probe version=%#x top_status=%#x\n", rd(csid + CSID_HW_VERSION), rd(csid + CSID_TOP_IRQ_STATUS));
 	blk_put(csid, "CSID", CSID_CSI2_RX_IRQ_MASK, 0, false);
-	for (unsigned r = 0; r < 4; r++) {
-		blk_put(csid, "CSID", CSID_RDI0_IRQ_MASK + 0x10 * r, 0, false);
+	if (use_full_vfe) {
+		blk_put(csid, "CSID", 0x34, 0, false);   /* IPP (PXL) irq mask */
+		blk_put(csid, "CSID", 0xa4, 0, false);   /* PPP irq mask */
+	}
+	for (unsigned r = 0; r < nrdi; r++) {
+		blk_put(csid, "CSID", CSID_RDI_IRQ(0x04) + 0x10 * r, 0, false);
 	}
 	blk_put(csid, "CSID", CSID_TOP_IRQ_CLEAR, 1, false);
 	blk_put(csid, "CSID", CSID_CSI2_RX_IRQ_CLEAR, 0xfffffff, false);
-	for (unsigned r = 0; r < 4; r++) {
-		blk_put(csid, "CSID", CSID_RDI0_IRQ_CLEAR + 0x10 * r, 0x7fff, false);
+	if (use_full_vfe) {
+		blk_put(csid, "CSID", 0x38, 0xffff, false);
+		blk_put(csid, "CSID", 0xa8, 0xffff, false);
+	}
+	for (unsigned r = 0; r < nrdi; r++) {
+		blk_put(csid, "CSID", CSID_RDI_IRQ(0x08) + 0x10 * r, rdi_clear, false);
 	}
 	blk_put(csid, "CSID", CSID_IRQ_CMD, 1, false);
 	blk_put(csid, "CSID", CSID_CSI2_RX_CFG1, 0x80, false);
-	for (unsigned r = 0; r < 4; r++) {
-		blk_put(csid, "CSID", CSID_RDI0_CFG0 + 0x100 * r, 2, false);
+	if (use_full_vfe) {
+		blk_put(csid, "CSID", 0x200, 0x1, false);     /* PXL format measure */
+		blk_put(csid, "CSID", 0x700, 0x1, false);     /* PPP format measure */
 	}
+	for (unsigned r = 0; r < nrdi; r++) {
+		blk_put(csid, "CSID", CSID_RDI_CFG(0) + 0x100 * r, 2, false);
+	}
+	blk_put(csid, "CSID", CSID_TOP_IRQ_MASK, 1, false);
+	/* HW reset first, then SW register reset (vendor order) */
+	static const uint32_t strobes[2] = { 0x1e, 0x1 };
 	for (unsigned hw = 0; hw < 2; hw++) {
 		blk_put(csid, "CSID", CSID_TOP_IRQ_CLEAR, 1, false);
 		blk_put(csid, "CSID", CSID_IRQ_CMD, 1, false);
-		if (hw) {
-			blk_put(csid, "CSID", CSID_TOP_IRQ_MASK, 1, false);
-			blk_put(csid, "CSID", CSID_IRQ_CMD, 1, false);
-		}
-		blk_put(csid, "CSID", CSID_RST_STROBES, hw ? 0x1e : 0x1, false);
-		if (!hw) {
-			blk_put(csid, "CSID", CSID_TOP_IRQ_MASK, 1, false);
-			blk_put(csid, "CSID", CSID_IRQ_CMD, 1, false);
-		}
+		blk_put(csid, "CSID", CSID_RST_STROBES, strobes[hw], false);
 		if (!wait_reg(csid, CSID_TOP_IRQ_STATUS, 1, 1, 100000)) {
-			say("camera: the CSID's %s reset does not finish (top irq %#x)\n", hw ? "hardware" : "registers'",
-			    rd(csid + CSID_TOP_IRQ_STATUS));
+			say("camera: the CSID's %s reset does not finish (top irq %#x strobes %#x version %#x)\n",
+			    hw == 0 ? "hardware" : "registers'", rd(csid + CSID_TOP_IRQ_STATUS), rd(csid + CSID_RST_STROBES),
+			    rd(csid + CSID_HW_VERSION));
 			give_up("a CSID that does not reset");
 			return false;
 		}
 		blk_put(csid, "CSID", CSID_TOP_IRQ_CLEAR, 1, false);
 		blk_put(csid, "CSID", CSID_IRQ_CMD, 1, false);
 	}
-	say("camera: CSID-lite 0 reset (version %#x)\n", rd(csid + CSID_HW_VERSION));
+	spin_us(3000);
+	say("camera: CSID%s reset (version %#x)\n", use_full_vfe ? "0" : "-lite 0", rd(csid + CSID_HW_VERSION));
 	return true;
 }
 
@@ -2377,45 +3816,66 @@ csid_config(int phy, unsigned lanes, uint32_t lane_cfg, uint32_t vc, uint32_t wi
 {
 	uint32_t cfg0 = vc << 22 | RAW10_DT << 16 | 0u << 27 | 0xfu << 12 | 0u << 10 | 1u << 2 | 3u;
 
+	say("camera: step csid_config start lanes=%u cfg0=%#x\n", lanes, cfg0);
 	if (!blk_put(csid, "CSID", CSID_CSI2_RX_CFG0, (lanes - 1) | lane_cfg << 4 | (uint32_t)cphy << 24 |
 	    (uint32_t)(phy < 0 ? 0 : phy & 3) << 20,
-	    true) || !blk_put(csid, "CSID", CSID_CSI2_RX_CFG1, 1u << 6 | 1u, true)) {
+	    true) || !blk_put(csid, "CSID", CSID_CSI2_RX_CFG1, 1u << 6 | (vc > 3 ? 1u << 2 : 0u) | 1u, true)) {
 		return false;
 	}
+	say("camera: step rx_cfg0/1 written\n");
 	if (phy < 0) {
-		/* cam_ife_csid_config_tpg(): one data type, frames without end, blanking 0x3ff lines and 0x740 pixels, RAW10, colour bars */
-		if (!blk_put(csid, "CSID", CSID_TPG_VC_CFG0, 0u << 16 | 1u << 10 | vc, true) ||
-		    !blk_put(csid, "CSID", CSID_TPG_VC_CFG1, 0x3ffu << 12 | 0x740, true) ||
+		/* camss-csid-gen2.c __csid_configure_testgen(): RAW10 decode_format=2, color bars mode=9:
+	 * DT0_CFG2 = (mode-1)<<0 | 0xBE<<4 | decode_format<<16.  VC_CFG0=VC|ONE_SHOT<<10. */
+		if (!blk_put(csid, "CSID", CSID_TPG_VC_CFG0, vc | 1u << 10, true) ||
+		    !blk_put(csid, "CSID", CSID_TPG_VC_CFG1, 0x740 | 0x3ffu << 12, true) ||
 		    !blk_put(csid, "CSID", CSID_TPG_LFSR_SEED, 0x12345678, true) ||
 		    !blk_put(csid, "CSID", CSID_TPG_DT0_CFG0, width << 16 | height, true) ||
 		    !blk_put(csid, "CSID", CSID_TPG_DT0_CFG1, RAW10_DT, true) ||
-		    !blk_put(csid, "CSID", CSID_TPG_DT0_CFG2, (3u - 1) << 16 | 0x8, true) ||
-		    !blk_put(csid, "CSID", CSID_TPG_COLOR_BARS_CFG, 1u << 5, true) ||
-		    !blk_put(csid, "CSID", CSID_TPG_COMMON_GEN_CFG, 0, true)) {
+		    !blk_put(csid, "CSID", CSID_TPG_DT0_CFG2, (9u - 1u) | 0xBEu << 4 | 2u << 16, true) ||
+		    !blk_put(csid, "CSID", CSID_TPG_COLOR_BARS_CFG, 0, true) ||
+		    !blk_put(csid, "CSID", CSID_TPG_COLOR_BOX_CFG, 0, true)) {
 			return false;
 		}
 	}
+	say("camera: step tpg regs written\n");
 	/* cam_ife_csid_init_config_rdi_path() */
-	if (!blk_put(csid, "CSID", CSID_RDI0_CFG0, cfg0, true) || !blk_put(csid, "CSID", CSID_RDI0_CFG1, 2, true) ||
-	    !blk_put(csid, "CSID", CSID_RDI0_FRM_DROP_PERIOD, 1, true) || !blk_put(csid, "CSID", CSID_RDI0_FRM_DROP_PATTERN, 0, true) ||
-	    !blk_put(csid, "CSID", CSID_RDI0_IRQ_SUB_PERIOD, 1, true) || !blk_put(csid, "CSID", CSID_RDI0_IRQ_SUB_PATTERN, 0, true) ||
-	    !blk_put(csid, "CSID", CSID_RDI0_PIX_DROP_PATTERN, 0, true) || !blk_put(csid, "CSID", CSID_RDI0_PIX_DROP_PERIOD, 1, true) ||
-	    !blk_put(csid, "CSID", CSID_RDI0_LINE_DROP_PATTERN, 0, true) ||
-	    !blk_put(csid, "CSID", CSID_RDI0_LINE_DROP_PERIOD, 1, true) || !blk_put(csid, "CSID", CSID_RDI0_CTRL, 0, true) ||
-	    !blk_put(csid, "CSID", CSID_RDI0_CFG0, cfg0 | 1u << 31, true)) {
+	if (!blk_put(csid, "CSID", CSID_RDI_CFG(0x00), cfg0, true) || !blk_put(csid, "CSID", CSID_RDI_CFG(0x04), 2, true) ||
+	    !blk_put(csid, "CSID", CSID_RDI_CFG(0x10), 1, true) || !blk_put(csid, "CSID", CSID_RDI_CFG(0x0c), 0, true) ||
+	    !blk_put(csid, "CSID", CSID_RDI_CFG(0x18), 1, true) || !blk_put(csid, "CSID", CSID_RDI_CFG(0x14), 0, true) ||
+	    !blk_put(csid, "CSID", CSID_RDI_CFG(0x24), 0, true) || !blk_put(csid, "CSID", CSID_RDI_CFG(0x28), 1, true) ||
+	    !blk_put(csid, "CSID", CSID_RDI_CFG(0x2c), 0, true) ||
+	    !blk_put(csid, "CSID", CSID_RDI_CFG(0x30), 1, true) || !blk_put(csid, "CSID", CSID_RDI_CFG(0x08), 0, true) ||
+	    !blk_put(csid, "CSID", CSID_RDI_CFG(0x00), cfg0 | 1u << 31, true)) {
 		return false;
 	}
 	csid_running = true;
-	/* cam_ife_csid_enable_rdi_path(): resume at the frame's boundary; the reset, overflow and count errors seen */
-	return blk_put(csid, "CSID", CSID_RDI0_CTRL, 1, true) &&
-	       blk_put(csid, "CSID", CSID_RDI0_IRQ_MASK, 1u << 1 | 1u << 2 | 1u << 3 | 1u << 4 | 1u << 5 | 1u << 6, true);
+	say("camera: step rdi regs written, before RDI0_CTRL=1\n");
+	bool r1 = blk_put(csid, "CSID", CSID_RDI_CFG(0x08), 1, true);
+	say("camera: step RDI0_CTRL=1 done r1=%u, before irq mask\n", r1);
+	bool r2 = blk_put(csid, "CSID", CSID_RDI_IRQ(0x04), 1u << 1 | 1u << 2 | 1u << 3 | 1u << 4 | 1u << 5 | 1u << 6, true);
+	say("camera: step rdi irq mask done r2=%u\n", r2);
+	return r1 && r2;
+}
+
+static void
+cn_force_ife_clock(bool on)
+{
+	if (cn_skip()) return;
+	if (cn_cpt == 0) {
+		cn_map();
+	}
+	/* vendor csid tpg: tpg_cpas_ife_reg_offset=0x28 + 4*hw_index; lite0 is cell-index 2 */
+	unsigned idx = use_full_vfe ? 0 : 2;
+	wr(cn_cpt + 0x28 + 4 * idx, on ? 1u : 0u);
+	hakios_barrier();
 }
 
 static bool
 tpg_start(void)
 {
-	/* cam_ife_csid_tpg_start(): four lanes' worth */
-	if (!blk_put(csid, "CSID", CSID_TPG_CTRL, 4u << 20 | 0x80u << 8 | 3u << 4 | 7u, true)) {
+	/* camss-csid-gen2.c: TEST_EN|FS|FE, 4 lanes, cycles 0x64, trail 0xA = 0xA06437 */
+	cn_force_ife_clock(true);
+	if (!blk_put(csid, "CSID", CSID_TPG_CTRL, 1u << 0 | 1u << 1 | 1u << 2 | 3u << 4 | 0x64u << 8 | 0xAu << 20, true)) {
 		return false;
 	}
 	tpg_running = true;
@@ -2426,8 +3886,11 @@ tpg_start(void)
 static bool
 ife_config(uint64_t address, uint32_t frame_bytes, uint32_t frame_inc)
 {
+	say("camera: step ife_config entered\n");
 	blk_put(ife, "IFE", IFE_IRQ_MASK0, 1u << 31, false);
+	say("camera: step before IFE_GLOBAL_RESET\n");
 	blk_put(ife, "IFE", IFE_GLOBAL_RESET, 0x3f9f, false);
+	say("camera: step IFE_GLOBAL_RESET written\n");
 	if (!wait_reg(ife, IFE_IRQ_STATUS0, 1u << 31, 1u << 31, 100000)) {
 		say("camera: the IFE does not reset (irq %#x)\n", rd(ife + IFE_IRQ_STATUS0));
 		give_up("an IFE that does not reset");
@@ -2436,16 +3899,25 @@ ife_config(uint64_t address, uint32_t frame_bytes, uint32_t frame_inc)
 	blk_put(ife, "IFE", IFE_IRQ_CLEAR0, 0xffffffff, false);
 	blk_put(ife, "IFE", IFE_IRQ_CLEAR1, 0xffffffff, false);
 	blk_put(ife, "IFE", IFE_IRQ_GLOBAL_CLEAR, 1, false);
-	say("camera: IFE-lite 0 reset (version %#x, bus %#x)\n", rd(ife + IFE_HW_VERSION), rd(ife + BUS_HW_VERSION));
-	if (!blk_put(ife, "IFE", BUS_ADDR_SYNC_FRAME_HDR, 0, true) || !blk_put(ife, "IFE", BUS_CGC_OVD, 0xfffff, false) ||
+	say("camera: %s reset (version %#x, bus %#x)\n", use_full_vfe ? "IFE0" : "IFE-lite 0", rd(ife + IFE_HW_VERSION), rd(ife + BUS_HW_VERSION));
+	/* mainline camss-vfe-17x.c vfe_enable_irq_common + vfe_wm_start order */
+	blk_put(ife, "IFE", IFE_IRQ_MASK0, 0xffffffff, false);
+	blk_put(ife, "IFE", IFE_IRQ_MASK1, 0xffffffff, false);
+	blk_put(ife, "IFE", 0x2044, 0xffffffff, false);
+	blk_put(ife, "IFE", BUS_IRQ_MASK1, 0xffffffff, false);
+	blk_put(ife, "IFE", 0x204c, 0xffffffff, false);
+	if (!blk_put(ife, "IFE", 0x226c, 0x82, true) ||
+	    !blk_put(ife, "IFE", BUS_ADDR_SYNC_FRAME_HDR, 0, true) || !blk_put(ife, "IFE", BUS_CGC_OVD, 0xfffff, false) ||
 	    !blk_put(ife, "IFE", BUS_TEST_CTRL, 0, false) || !blk_put(ife, "IFE", BUS_ADDR_SYNC_NO_SYNC, 0xffffff, false) ||
 	    !blk_put(ife, "IFE", WM0_BURST_LIMIT, 0xf, true) || !blk_put(ife, "IFE", WM0_WIDTH, 0xff01, true) ||
 	    !blk_put(ife, "IFE", WM0_HEIGHT, 0, true) || !blk_put(ife, "IFE", WM0_PACKER, 0, true) ||
 	    !blk_put(ife, "IFE", WM0_STRIDE, 0xff01, true) || !blk_put(ife, "IFE", WM0_FRAMEDROP_PERIOD, 0, true) ||
-	    !blk_put(ife, "IFE", WM0_FRAMEDROP_PATTERN, 1, true) || !blk_put(ife, "IFE", WM0_IRQ_SUB_PERIOD, 0, true) ||
-	    !blk_put(ife, "IFE", WM0_IRQ_SUB_PATTERN, 1, true) || !blk_put(ife, "IFE", BUS_IRQ_MASK1, 1, false) ||
-	    !blk_put(ife, "IFE", WM0_IMAGE_ADDR, (uint32_t)address, false) || !blk_put(ife, "IFE", WM0_FRAME_INC, frame_inc, true) ||
-	    !blk_put(ife, "IFE", WM0_CFG, 3, true)) {
+	    !blk_put(ife, "IFE", WM0_FRAMEDROP_PATTERN, 0xffffffff, true) ||
+	    !blk_put(ife, "IFE", WM0_IRQ_SUB_PERIOD, 0, true) ||
+	    !blk_put(ife, "IFE", WM0_IRQ_SUB_PATTERN, 0xffffffff, true) ||
+	    !blk_put(ife, "IFE", WM0_CFG, 3, true) ||
+	    !blk_put(ife, "IFE", WM0_IMAGE_ADDR, (uint32_t)address, false) ||
+	    !blk_put(ife, "IFE", WM0_FRAME_INC, frame_inc, true)) {
 		return false;
 	}
 	ife_running = true;
@@ -2456,35 +3928,76 @@ ife_config(uint64_t address, uint32_t frame_bytes, uint32_t frame_inc)
 static void
 show_paths(const char *when)
 {
-	say("camera: %s: CSID rx irq %#x, packets %u, ecc %#x, crc %u; RDI0 irq %#x status %#x, bytes %u/%u; IFE irq %#x %#x, "
-	    "violation %#x; bus irq %#x %#x %#x, comp error %#x; WM0 status %#x %#x\n", when, rd(csid + CSID_CSI2_RX_IRQ_STATUS),
-	    rd(csid + CSID_CSI2_RX_PKTS), rd(csid + CSID_CSI2_RX_ECC), rd(csid + CSID_CSI2_RX_CRC), rd(csid + CSID_RDI0_IRQ_STATUS),
-	    rd(csid + CSID_RDI0_STATUS), rd(csid + CSID_RDI0_BYTES_PING), rd(csid + CSID_RDI0_BYTES_PONG), rd(ife + IFE_IRQ_STATUS0),
-	    rd(ife + IFE_IRQ_STATUS1), rd(ife + IFE_VIOLATION_STATUS), rd(ife + BUS_IRQ_STATUS0), rd(ife + BUS_IRQ_STATUS1),
-	    rd(ife + BUS_IRQ_STATUS2), rd(ife + BUS_COMP_ERROR), rd(ife + WM0_STATUS0), rd(ife + WM0_STATUS1));
+	say("camera: %s A csidirq=%#x pkts=%u crc=%u\n", when, rd(csid + CSID_CSI2_RX_IRQ_STATUS),
+	    rd(csid + CSID_CSI2_RX_PKTS), rd(csid + CSID_CSI2_RX_CRC));
+	say("camera: %s B rdiirq=%#x st=%#x B=%u/%u\n", when, rd(csid + CSID_RDI_IRQ(0x00)),
+	    rd(csid + CSID_RDI_CFG(0x50)), rd(csid + CSID_RDI_CFG(0xe0)), rd(csid + CSID_RDI_CFG(0xe4)));
+	say("camera: %s C ifeirq=%#x bus=%#x/%#x wm=%#x/%#x\n", when, rd(ife + IFE_IRQ_STATUS0),
+	    rd(ife + BUS_IRQ_STATUS0), rd(ife + BUS_IRQ_STATUS1), rd(ife + WM0_STATUS0), rd(ife + WM0_STATUS1));
 }
 
 static void
 paths_down(void)
 {
+	/* mask every IFE, bus and CSID interrupt line FIRST, so nothing can re-assert while we stop */
+	wr(ife + IFE_IRQ_MASK0, 0);
+	wr(ife + IFE_IRQ_MASK1, 0);
+	wr(ife + 0x2044, 0);            /* bus irq mask 0 */
+	wr(ife + BUS_IRQ_MASK1, 0);     /* 0x2048 */
+	wr(ife + 0x204c, 0);            /* bus irq mask 2 */
+	wr(csid + CSID_CSI2_RX_IRQ_MASK, 0);
+	wr(csid + CSID_RDI_IRQ(0x04), 0);
+	wr(csid + CSID_TOP_IRQ_MASK, 0);
 	if (tpg_running) {
 		wr(csid + CSID_TPG_CTRL, 0);
+		cn_force_ife_clock(false);
 		tpg_running = false;
 	}
-	if (csid_running) {
+	if (csid_running || csid != 0) {
 		/* cam_ife_csid_disable_rdi_path(): halted at once, then the path off */
-		wr(csid + CSID_RDI0_IRQ_MASK, 0);
-		wr(csid + CSID_RDI0_CTRL, (rd(csid + CSID_RDI0_CTRL) & ~3u) | 2);
-		wr(csid + CSID_RDI0_CFG0, rd(csid + CSID_RDI0_CFG0) & ~(1u << 31));
+		wr(csid + CSID_RDI_IRQ(0x04), 0);
+		wr(csid + CSID_RDI_CFG(0x08), (rd(csid + CSID_RDI_CFG(0x08)) & ~3u) | 2);
+		wr(csid + CSID_RDI_CFG(0x00), rd(csid + CSID_RDI_CFG(0x00)) & ~(1u << 31));
 		wr(csid + CSID_CSI2_RX_CFG0, 0);
+		wr(csid + CSID_CSI2_RX_CFG1, 0);
 		csid_running = false;
 	}
-	if (ife_running) {
+	if (ife_running || ife != 0) {
 		wr(ife + WM0_CFG, 0);
 		wr(ife + IFE_REG_UPDATE, 0x2);
-		spin_us(1000);
+		spin_us(2000);
 		ife_running = false;
 	}
+	/* and acknowledge/clear every pending interrupt status, including global clear */
+	wr(ife + IFE_IRQ_CLEAR0, 0xffffffffu);
+	wr(ife + IFE_IRQ_CLEAR1, 0xffffffffu);
+	wr(ife + IFE_IRQ_GLOBAL_CLEAR, 1);
+	wr(ife + BUS_IRQ_CLEAR0, 0xffffffffu);
+	wr(ife + BUS_IRQ_CLEAR1, 0xffffffffu);
+	wr(ife + BUS_IRQ_CLEAR2, 0xffffffffu);
+	wr(ife + BUS_IRQ_GLOBAL_CLEAR, 1);
+	wr(csid + CSID_CSI2_RX_IRQ_CLEAR, 0xffffffffu);
+	wr(csid + CSID_RDI_IRQ(0x08), 0xffffffffu);
+	wr(csid + CSID_TOP_IRQ_CLEAR, 0xffffffffu);
+	say("camera: irqs masked and cleared: IFE st %#x/%#x bus st %#x/%#x CSID st %#x/%#x\n",
+	    rd(ife + IFE_IRQ_STATUS0), rd(ife + IFE_IRQ_STATUS1), rd(ife + BUS_IRQ_STATUS0),
+	    rd(ife + BUS_IRQ_STATUS1), rd(csid + CSID_CSI2_RX_IRQ_STATUS), rd(csid + CSID_RDI_IRQ(0x00)));
+}
+
+static bool ife0_gdsc_switched;
+static bool
+ife0_gdsc_on(void)
+{
+	uint32_t found = rd(camcc + 0xa004);
+	if (!(found & 0x10) && (found & GDSC_ON)) {
+		return true;    /* [4] SW_COLLAPSE: 0 and on already */
+	}
+	if (!hakios_cc_gdsc_on(NULL, sensor_cc(), 0xa004, "ife0 GDSC")) {
+		return false;
+	}
+	ife0_gdsc_switched = !(rd(camcc + 0xa004) & 0x10);
+	say("camera: ife0 GDSC on (%#x)\n", rd(camcc + 0xa004));
+	return true;
 }
 
 /* The camera's blocks up to their clocks; false (and everything taken back by titan_down()) on any fault. */
@@ -2495,8 +4008,17 @@ titan_up(void)
 	static vm_offset_t csiphys[HAKIOS_CAMERA_CLOCKS];
 
 	if (csid == 0) {
-		csid = ml_io_map(CSID_PHYS, 0x1000);
-		ife = ml_io_map(IFE_PHYS, 0x4000);
+		if (use_full_vfe) {
+			csid = ml_io_map(0x0acb3000, 0x1000);
+			ife = ml_io_map(0x0acaf000, 0x6000);
+			csid_rdi0_cfg0_off = 0x300;
+			csid_rdi0_irq_off = 0x40;
+		} else {
+			csid = ml_io_map(CSID_PHYS, 0x1000);
+			ife = ml_io_map(IFE_PHYS, 0x4000);
+			csid_rdi0_cfg0_off = 0x200;
+			csid_rdi0_irq_off = 0x30;
+		}
 	}
 	if (csiphys[hw->csiphy] == 0) {
 		csiphys[hw->csiphy] = ml_io_map(CSIPHY_PHYS(hw->csiphy), 0x2000);
@@ -2505,11 +4027,17 @@ titan_up(void)
 	if (!(rd(camcc + TITAN_TOP_GDSCR) & GDSC_ON) && !gdsc_on()) {
 		return false;
 	}
+	if (use_full_vfe && !ife0_gdsc_on()) {
+		return false;
+	}
+	cam_icc_up();
 	if (!rails(true)) {
 		give_up("RPMh did not take the camera's rails");
 		return false;
 	}
-	return pll0_up() && clocks_up();
+	if (!pll0_up() || (use_full_vfe && !pll3_up()) || !clocks_up()) return false;
+	cn_poweron_apply();
+	return true;
 }
 
 static void
@@ -2519,45 +4047,189 @@ titan_down(void)
 	smmu_down();
 	clocks_down();
 	pll0_down();
+	if (use_full_vfe) pll3_down();
+	cam_icc_down();
+	if (ife0_gdsc_switched) {
+		(void)hakios_cc_gdsc_off(sensor_cc(), 0xa004, "ife0 GDSC");
+		ife0_gdsc_switched = false;
+	}
 	if (rails_voted) {
 		(void)rails(false);     /* (still marked when RPMh did not say done: asked again next time, at the latest at the run's end) */
 	}
 }
 
 /* cam=3: a few frames of the CSID's test pattern through RDI 0 and IFE-lite 0 into memory. */
+static uint32_t tpg_stage_arg;      /* cam_tpg_stage: 0 = full cam=3, 1 = after smmu_up only, 2 = trace tables around DMA */
+static uint32_t pwrdn_arg = 1;      /* cam_pwrdn: 1 = normal, 0 = skip power_down, 2 = 2 s pause before power_down */
+
+static void
+pt_dump_state(const char *tag)
+{
+	uint64_t tt0 = (uint64_t)rd(smmu_context + SMMU_CB_TTBR0) | ((uint64_t)rd(smmu_context + SMMU_CB_TTBR0 + 4) << 32);
+	uint64_t root_va1 = ((volatile uint64_t *)page_tables)[1];
+	vm_offset_t mroot = ml_io_map(kvtophys(page_tables), 0x1000);
+	uint64_t root_pa1 = mroot ? *(volatile uint64_t *)(mroot + 8) : 0;
+	uint64_t s2 = 0, t0 = 0, t1 = 0;
+
+	if ((root_va1 & 3) == 3) {
+		uint64_t p2 = root_va1 & 0x0000fffffffff000ULL;
+		vm_offset_t m2 = ml_io_map(p2, 0x1000);
+		if (m2) {
+			uint64_t e2 = *(volatile uint64_t *)(m2);
+			s2 = e2;
+			if ((e2 & 3) == 3) {
+				uint64_t p3 = e2 & 0x0000fffffffff000ULL;
+				vm_offset_t m3 = ml_io_map(p3, 0x1000);
+				if (m3) {
+					t0 = *(volatile uint64_t *)(m3 + 0);
+					t1 = *(volatile uint64_t *)(m3 + 8);
+				}
+			}
+		}
+	}
+	say("camera: PT[%s] tptpa=%#llx ttbr0=%#llx sctlr=%#x r1va=%#llx r1pa=%#llx e2=%#llx t0=%#llx t1=%#llx\n",
+	    tag, (unsigned long long)kvtophys(page_tables), (unsigned long long)tt0,
+	    rd(smmu_context + SMMU_CB_SCTLR), (unsigned long long)root_va1, (unsigned long long)root_pa1,
+	    (unsigned long long)s2, (unsigned long long)t0, (unsigned long long)t1);
+}
+
+static void
+smmu_ats_check(const char *tag)
+{
+	uint32_t w;
+	uint64_t par;
+	__asm__ volatile ("dsb sy" ::: "memory");
+	wr(smmu_context + 0x800, (uint32_t)frame_iova);
+	wr(smmu_context + 0x804, (uint32_t)(frame_iova >> 32));
+	__asm__ volatile ("dsb sy" ::: "memory");
+	for (w = 0; w < 5000 && (rd(smmu_context + 0x8f0) & 1); w++) {
+		spin_us(10);
+	}
+	par = (uint64_t)rd(smmu_context + 0x50) | ((uint64_t)rd(smmu_context + 0x54) << 32);
+	say("camera: ATS[%s] va=%#llx PAR=%#llx F=%u atsr_wait=%u fsr=%#x far=%#x\n", tag, (unsigned long long)frame_iova,
+	    (unsigned long long)par, (unsigned)(par & 1), w, rd(smmu_context + SMMU_CB_FSR), rd(smmu_context + SMMU_CB_FAR));
+}
+
 static void
 capture_tpg(void)
 {
 	const uint32_t width = 1600, height = 1200, stride = width * 10 / 8;
 	struct cam_header *h;
 
-	if (!frames_alloc(width, height, stride, 0) || !titan_up() || !smmu_up() || !csid_reset() ||
-	    !csid_config(-1, 4, 0x3210, TPG_VC, width, height, false) || !ife_config(FRAME_ADDRESSES + CAM_HEADER_BYTES, stride * height, stride * height)) {
+	if (!frames_alloc(width, height, stride, 0)) {
 		titan_down();
 		return;
 	}
+	frame_iova = kvtophys(frames) + CAM_HEADER_BYTES;
+	if (!titan_up() || !smmu_up()) {
+		titan_down();
+		return;
+	}
+	if (tpg_stage_arg == 1) {
+		pt_dump_state("after_smmu_up");
+		smmu_ats_check("after_smmu_up");
+		titan_down();
+		pt_dump_state("after_titan_down");
+		return;
+	}
+	if (!csid_reset()) { titan_down(); return; }
+	bool ok_cfg = csid_config(-1, 4, 0x3210, TPG_VC, width, height, false);
+	say("camera: step csid_config returned %u\n", ok_cfg);
+	if (tpg_stage_arg == 5) {
+		say("camera: stage 5: CSID TPG without IFE config\n");
+		if (ok_cfg && tpg_start()) {
+			wait_ms(100);
+			show_paths("stage5");
+		}
+		titan_down();
+		return;
+	}
+	if (!ok_cfg || !ife_config(frame_iova, stride * height, stride * height)) {
+		say("camera: step csid/ife config failed\n");
+		titan_down();
+		return;
+	}
+	say("camera: step ife_config returned ok\n");
 	show_paths("configured");
+	if (tpg_stage_arg == 2) {
+		pt_dump_state("before_tpg_start");
+		smmu_ats_check("before_tpg_start");
+	}
+	if (tpg_stage_arg == 3) {
+		say("camera: stage 3: CSID/IFE configured, stopping before tpg_start\n");
+		show_paths("stage3");
+		titan_down();
+		return;
+	}
+	if (tpg_stage_arg == 6) {
+		say("camera: stage 6: IFE configured with WM0 output disabled, starting TPG\n");
+		(void)blk_put(ife, "IFE", WM0_CFG, 0, true);
+		(void)blk_put(ife, "IFE", IFE_REG_UPDATE, 0x2, false);
+		if (tpg_start()) {
+			wait_ms(100);
+			show_paths("stage6");
+		}
+		titan_down();
+		return;
+	}
+	if (tpg_stage_arg == 7) {
+		say("camera: stage 7: WM0 enabled but ALL VFE/BUS irq masks cleared\n");
+		wr(ife + IFE_IRQ_MASK0, 0);
+		wr(ife + IFE_IRQ_MASK1, 0);
+		wr(ife + 0x2044, 0);
+		wr(ife + BUS_IRQ_MASK1, 0);
+		wr(ife + 0x204c, 0);
+		if (tpg_start()) {
+			wait_ms(100);
+			show_paths("stage7");
+		}
+		titan_down();
+		return;
+	}
+	say("camera: before tpg_start\n");
+	cn_sample(cn_pre);
+	cam_icc_up();                   /* re-vote immediately before the write master can start */
 	if (!tpg_start()) {
 		titan_down();
 		return;
 	}
+	if (tpg_stage_arg == 8) {
+		say("camera: stage 8: tpg_start done, NO VFE reads, returning\n");
+		wait_ms(200);
+		return;
+	}
+	if (tpg_stage_arg == 4) {
+		say("camera: stage 4: tpg_start done, waiting 100 ms\n");
+		wait_ms(100);
+		show_paths("stage4");
+		titan_down();
+		return;
+	}
+	say("camera: after tpg_start, polling\n");
 	h = (struct cam_header *)frames;
 	for (unsigned ms = 0; ms < 2000; ms += 100) {
 		wait_ms(100);
-		if (rd(ife + BUS_IRQ_STATUS1) & 1) {
+		uint32_t bi = rd(ife + BUS_IRQ_STATUS1);
+		say("camera: t=%u busi1=%#x wm=%#x/%#x\n", ms + 100, bi, rd(ife + WM0_STATUS0), rd(ife + WM0_STATUS1));
+		if (bi & 1) {
 			h->frames = 1;
-			say("camera: write master 0 says its frame is done after %u ms\n", ms + 100);
+			say("camera: WM0 done at %u ms\n", ms + 100);
 			break;
 		}
 	}
-	show_paths("after the frames");
+	show_paths("after frames");
 	smmu_faults();
+	cn_sample(cn_post);
+	if (tpg_stage_arg == 2) {
+		pt_dump_state("after_frames_before_down");
+	}
 	titan_down();
-	/* (what the IFE wrote, a look: the first bytes of the frame, past the processor's caches) */
+	if (tpg_stage_arg == 2) {
+		pt_dump_state("after_titan_down");
+	}
 	hakios_cache_flush(frames, frames + CAM_HEADER_BYTES + 256);
 	const uint8_t *p = (const uint8_t *)(frames + CAM_HEADER_BYTES);
-	say("camera: the frame's first bytes: %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x ... (frames done: %u)\n", p[0], p[1], p[2],
-	    p[3], p[4], p[5], p[6], p[7], p[8], p[9], h->frames);
+	say("camera: bytes %02x %02x %02x %02x f=%u\n", p[0], p[1], p[2], p[3], h->frames);
 	hakios_cache_clean(frames, frames + CAM_HEADER_BYTES);
 }
 
@@ -2588,6 +4260,7 @@ static bool
 sensor_table(const char *name)
 {
 	uint32_t count;
+	unsigned retries = 0;
 	const struct ctab_entry *e = ctab_find(name, &count);
 
 	if (e == NULL) {
@@ -2596,7 +4269,7 @@ sensor_table(const char *name)
 	}
 	for (uint32_t i = 0; i < count; i++) {
 		uint8_t out[4];
-		unsigned n = 0;
+		unsigned n = 0, max_goes = is_sm7150() ? 5 : 1, go;
 
 		if (e[i].operation != 0 || e[i].address_bytes < 1 || e[i].address_bytes > 2 || e[i].data_bytes < 1 || e[i].data_bytes > 2) {
 			say("camera: \"%s\" %u: an operation not known here (%u, %u/%u bytes)\n", name, i, e[i].operation, e[i].address_bytes,
@@ -2612,16 +4285,30 @@ sensor_table(const char *name)
 			out[n++] = (uint8_t)(e[i].data >> 8);
 		}
 		out[n++] = (uint8_t)e[i].data;
-		if (broken || !i2c_transfer(&cci_bus, sensor_address(), out, n, NULL, 0)) {
+		for (go = 0; go < max_goes; go++) {
+			if (!broken && i2c_transfer(&cci_bus, sensor_address(), out, n, NULL, 0)) {
+				break;
+			}
+			wait_ms(2);
+		}
+		if (go == max_goes) {
 			say("camera: \"%s\" %u: %#x <- %#x not acknowledged\n", name, i, e[i].address, e[i].data);
 			give_up("a sensor write nobody acknowledged");
 			return false;
 		}
+		retries += go;
 		if (e[i].delay_us != 0) {
 			spin_us(e[i].delay_us > 100000 ? 100000 : e[i].delay_us);
 		}
+		/* OV sensors' 0x0103 software reset clears itself; give it 5 ms before the next register */
+		if (is_sm7150() && e[i].address == 0x0103 && e[i].data == 1) {
+			sensor_delay(5000);
+		}
 	}
 	say("camera: the sensor's \"%s\": %u writes\n", name, count);
+	if (is_sm7150() && retries != 0) {
+		say("camera: SM7150 \"%s\": %u I2C NACK retries needed in total\n", name, retries);
+	}
 	return true;
 }
 
@@ -4287,6 +5974,76 @@ look(void)
 }
 
 static void
+look_sm7150(void)
+{
+	show_clocks();
+	show_pin(hw->mclk_pin, "SM7150 sensor MCLK");
+	show_pin(hw->sda, "SM7150 CCI SDA (bit-banged I2C)");
+	show_pin(hw->scl, "SM7150 CCI SCL (bit-banged I2C)");
+	show_pin(hw->reset, "SM7150 sensor RESET");
+	say("camera: SM7150 TLMM maps: north %#lx, south %#lx, west %#lx; PMIC GPIO VDIG_EN PPID %#x; supplies vana={%u,%u,%umV,mode %u} "
+	    "vdig={%u,%u,%umV,mode %u} vio={%u,%u,%umV,mode %u}; custom1 = ldoc9 2856mV mode 7\n",
+	    (unsigned long)tlmm, (unsigned long)tlmm_south_map, (unsigned long)tlmm_west_map,
+	    hakios_board()->cameras.pmic_reset,
+	    hw->vana.kind, hw->vana.ldo, hw->vana.mv, hw->vana.ramp_us,
+	    hw->vdig.kind, hw->vdig.ldo, hw->vdig.mv, hw->vdig.ramp_us,
+	    hw->vio.kind, hw->vio.ldo, hw->vio.mv, hw->vio.ramp_us);
+	say("camera: SM7150 SPMI arbiter version %#x, channels %u, system %u\n", arb.version, arb.channels, arb.system);
+}
+
+/* cam=2 cam_stream=1 on SM7150: sensor init + mode registers + stream on, readback over I2C (no ISP/DMA). */
+static void
+stream_probe_sm7150(void)
+{
+	uint32_t mode_n = 0, force = 0;
+	char res[8];
+
+	(void)PE_parse_boot_argn("cam_mode", &mode_n, sizeof(mode_n));
+	(void)PE_parse_boot_argn("cam_force", &force, sizeof(force));
+	if (!sm_chip_id_exact && force == 0) {
+		say("camera: SM7150 cam_stream=1 skipped: chip ID did not match module's (use cam_force=1 to override after checking log)\n");
+		return;
+	}
+	if (mode_n >= ctab->modes) {
+		say("camera: SM7150 cam_stream=1: cam_mode=%u is past the %u modes of the table\n", mode_n, ctab->modes);
+		return;
+	}
+	mode_n %= 100u;                 /* (< ctab->modes <= 16 anyway: keeps snprintf's size provably within res[8]) */
+	snprintf(res, sizeof(res), "res%u", mode_n);
+	say("camera: SM7150 cam_stream=1: writing init + %s on the %s (%ux%u, %u lanes), NO DMA/ISP started\n", res, hw->name,
+	    ctab_modes[mode_n].width, ctab_modes[mode_n].height, ctab_modes[mode_n].lanes);
+	if (!sensor_table("init")) {
+		return;
+	}
+	if (!sensor_table(res)) {
+		return;
+	}
+	uint8_t before[2] = { 0xff, 0xff };
+
+	if (sm_sensor_read_raw(0x0100, before, 2)) {
+		say("camera: SM7150 before \"on\": reg 0x0100 bytes %02x %02x\n", before[0], before[1]);
+	}
+	if (!sensor_table("on")) {
+		return;
+	}
+	say("camera: SM7150 sensor stream-on table acknowledged over I2C\n");
+	sensor_delay(30000);
+	uint8_t after[2] = { 0xff, 0xff };
+
+	if (sm_sensor_read_raw(0x0100, after, 2)) {
+		say("camera: SM7150 STREAM STATUS: reg 0x0100 reads %02x %02x after 30 ms (%s, first byte %s 1)\n", after[0], after[1],
+		    after[0] == 1 ? "STREAMING ON" : "NOT STREAMING", after[0] == 1 ? "=" : "!=");
+	} else {
+		say("camera: SM7150 stream status read at 0x0100 not acknowledged (sensor may be streaming; check log)\n");
+	}
+	if (!broken) {
+		(void)sensor_table("off");
+	}
+	sensor_delay(20000);
+	say("camera: SM7150 stream probe sequence complete\n");
+}
+
+static void
 camera_thread(__unused void *parameter, __unused wait_result_t result)
 {
 	uint32_t secs = 20;
@@ -4294,6 +6051,14 @@ camera_thread(__unused void *parameter, __unused wait_result_t result)
 
 	/* boot-arg cam_after=N: how many seconds after the start the camera is looked at (default 20: the system up first) */
 	(void)PE_parse_boot_argn("cam_after", &secs, sizeof(secs));
+		(void)PE_parse_boot_argn("cam_tpg_stage", &tpg_stage_arg, sizeof(tpg_stage_arg));
+	{
+		uint32_t full = 0;
+		(void)PE_parse_boot_argn("cam_full", &full, sizeof(full));
+		use_full_vfe = is_sm7150() || full != 0;    /* SM7150: only the full VFE0+CSID0 path works (mainline) */
+	}
+	pwrdn_arg = 1;
+	(void)PE_parse_boot_argn("cam_pwrdn", &pwrdn_arg, sizeof(pwrdn_arg));
 	if (level == 5) {
 		camdev_make();
 	}
@@ -4315,29 +6080,78 @@ camera_thread(__unused void *parameter, __unused wait_result_t result)
 	}
 	wait_ms(secs * 1000);           /* (the system up first: nothing else is on these buses then) */
 	tlmm = ml_io_map(TLMM_PHYS, TLMM_SIZE);
+	if (is_sm7150()) {
+		if (hakios_board()->pins.tlmm_south != 0) {
+			tlmm_south_map = ml_io_map(hakios_board()->pins.tlmm_south, TLMM_SIZE);
+		}
+		if (hakios_board()->pins.tlmm_west != 0) {
+			tlmm_west_map = ml_io_map(hakios_board()->pins.tlmm_west, TLMM_SIZE);
+		}
+	}
 	gcc = ml_io_map(GCC_PHYS, 0x30000);
 	camcc = ml_io_map(CAMCC_PHYS, CAMCC_SIZE);
+	if (rsc == 0) {
+		rsc = ml_io_map(RSC_PHYS, 0x10000);
+	}
+	if (smmu == 0) {
+		smmu = ml_io_map(SMMU_PHYS, 0x1000);
+	}
+	if (rsc == 0 || smmu == 0) {
+		say("camera: disabled: could not map RPMh's RSC (%#lx) or the SMMU (%#lx)\n", (unsigned long)RSC_PHYS, SMMU_PHYS);
+		return;
+	}
 	if (!hakios_spmi_map(&arb)) {
-		say("camera: PMIC arbiter version %#x, not 5, 7 or 8: the PM8008i's reset GPIO is left alone\n", arb.version);
+		say("camera: PMIC arbiter version %#x, not 5, 7 or 8: %s\n", arb.version,
+		    is_sm7150() ? "PMIC GPIOs on SM7150 cannot be written (SPMI reads/writes left alone)" :
+		    "the PM8008i's reset GPIO is left alone");
 		arb.channels = 0;       /* (no channel is looked for, so nothing of a PMIC is read or written) */
 	}
 	say("camera: cam=%u: the %s camera%s\n", level, hw->name, level == 5 ? ": its frames for Darwin" :
 	    level == 4 ? ": its frames through its CSIPHY and RDI 0 into memory" :
 	    level == 3 ? ": the CSID's test pattern through RDI 0 into memory" :
-	    level == 2 ? ": powered up, its chip ID read, powered down" : ": a look, reading only");
-	pgpio_find();
+	    level == 2 ? (is_sm7150() ? ": powered up, its chip ID read (cam_stream=1 adds stream check), powered down" :
+	    ": powered up, its chip ID read, powered down") : ": a look, reading only");
+	if (!is_sm7150()) {
+		pgpio_find();
+	}
 	find_pins();
-	look();
-	look_around();
+	if (is_sm7150()) {
+		look_sm7150();
+	} else {
+		look();
+		look_around();
+	}
 	if (level == 3) {
 		capture_tpg();
-		power_down();
+		if (pwrdn_arg == 0) {
+			say("camera: cam_pwrdn=0: power_down skipped\n");
+		} else {
+			if (pwrdn_arg == 2) {
+				say("camera: cam_pwrdn=2: waiting 2 s before power_down\n");
+				wait_ms(2000);
+			}
+			power_down();
+		}
 	} else if (level == 5) {
 		serve_darwin();
 		power_down();
 	} else if (level == 4) {
 		capture_sensor();
 		power_down();
+	} else if (level >= 2 && is_sm7150()) {
+		uint32_t stream = 0;
+
+		(void)PE_parse_boot_argn("cam_stream", &stream, sizeof(stream));
+		if (ctab_load() && power_up() && healthy()) {
+			bool id_ok = read_chip_id();
+
+			(void)healthy();
+			if (id_ok && stream != 0) {
+				stream_probe_sm7150();
+			}
+		}
+		power_down();
+		look_sm7150();
 	} else if (level >= 2) {
 		if (ctab_load() && power_up() && healthy()) {
 			(void)read_chip_id();
@@ -4348,6 +6162,7 @@ camera_thread(__unused void *parameter, __unused wait_result_t result)
 		look();
 	}
 	say("camera: done\n");
+	if (level == 3) cn_print_snap();
 	thread_terminate(current_thread());
 }
 
@@ -4359,7 +6174,15 @@ hakios_camera_init(void)
 	if (!PE_parse_boot_argn("cam", &level, sizeof(level)) || level == 0) {
 		return;
 	}
-	if (!hakios_board_has(HAKIOS_HAS_CAMERA_SM7325)) {
+	bool sm7150 = is_sm7150();
+
+	if (sm7150 && level != 1 && level != 2 && level != 3) {
+		say("camera: disabled on SM7150: cam=%u (DMA/ISP/Darwin capture of SM7325 is not ported to SM7150); use cam=1, cam=2 "
+		    "or cam=3 (test pattern through RDI 0 into memory)\n", level);
+		level = 0;
+		return;
+	}
+	if (!sm7150 && !hakios_board_has(HAKIOS_HAS_CAMERA_SM7325)) {
 		/* the camera blocks are an SM7325's, the sensors' supplies a PM8008's: not on a board that does not say so */
 		say("camera: disabled: this board's board.dts lists no \"camera-sm7325\"\n");
 		level = 0;
@@ -4376,7 +6199,9 @@ hakios_camera_init(void)
 		level = 0;
 		return;
 	}
-	if (hakios_board()->pins.tlmm == 0 || hakios_board()->clocks.gcc == 0 || hakios_board()->rpmh.cmd_db == 0 ||
+	if (hakios_board()->pins.tlmm == 0 || (sm7150 && hakios_board()->pins.tlmm_south == 0) ||
+	    hakios_board()->clocks.gcc == 0 || hakios_board()->rpmh.cmd_db == 0 ||
+	    (sm7150 && (hakios_board()->rpmh.rsc == 0 || hakios_board()->rpmh.tcs_offset == 0)) ||
 	    hakios_board()->smmu.apps == 0 || hakios_board()->camera.camcc == 0 || hakios_board()->camera.ife == 0 ||
 	    hakios_board()->camera.csid == 0 || hakios_board()->camera.csiphy == 0) {
 		say("camera: disabled: the SoC file does not say where the pins, the clock controller, RPMh, the SMMU and the "
@@ -4419,6 +6244,10 @@ hakios_camera_quiesce(void)
 	}
 	leaving = true;
 	broken = false;                 /* (one last time, whatever went before) */
+	if (is_sm7150()) {
+		power_down();
+		return;
+	}
 	csiphy_down();
 	titan_down();
 	af_down();                      /* (the lens motor's supply vote too: it stayed on after the kernel had left) */

@@ -17,6 +17,7 @@
 #include <pexpert/pexpert.h>
 #include <sys/board/apfs_check.h>
 #include <sys/board/audio.h>
+#include <sys/board/cammotor.h>
 #include <sys/board/input.h>
 #include <sys/board/sparse.h>
 #include <sys/board/virtio_blk.h>
@@ -154,6 +155,7 @@ hakios_drivers_init(void)
 	}
 	if (CONFIG_CAMERA_SM7325) {
 		hakios_camera_init();  /* boot-arg cam=N: the cameras */
+		hakios_cammotor_init();  /* boot-arg cammotor=N: the front pop-up motor and its ring (no-op on non-SM7150) */
 	}
 	if (CONFIG_BT_WCN_UART) {
 		hakios_bt_uart_init();  /* boot-arg bt=1: Bluetooth UART identification, after RPMh/SPMI users */
