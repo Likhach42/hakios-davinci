@@ -219,7 +219,7 @@ wire(void)
 	CHECK(hakios_loc_client_open(&client, &ops, NULL, NULL) == 0, "open");
 	client.connected = true;
 	CHECK(hakios_loc_client_xtra_part(&client, 64145, 63, 5, data, sizeof(data)) == 0, "sent");
-	CHECK(sent[0] == 0 && sent[3] == 0xa7 && sent[4] == 0, "Inject XTRA Data");
+	CHECK(sent[0] == 0 && sent[3] == 0x35 && sent[4] == 0, "Inject XTRA Data via 0x35");
 	CHECK((size_t)(sent[5] | sent[6] << 8) == sent_length - 7, "the length");
 	q = sent + 7;
 	CHECK(q[0] == 1 && q[1] == 4 && (q[3] | q[4] << 8 | q[5] << 16) == 64145, "the total size");

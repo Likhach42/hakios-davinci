@@ -4,8 +4,7 @@
  * satellites, and the help it is given -- a rough position and the time, as Android's location HAL gives
  * them before a session. Wire IDs and TLVs follow Qualcomm's location_service_v02.h (Register Events 0x21,
  * Start 0x22, Stop 0x23, Position Report 0x24, GNSS SV Info 0x25, Engine State 0x2b, Inject UTC Time 0x38,
- * Inject Position 0x39, Set Operation Mode 0x4a; for XTRA, the predicted orbits: Inject XTRA Data 0xa7 (this modem
- * refuses the older Inject Predicted Orbits Data 0x35: QMI error 94, not supported), Get Predicted Orbits Data Source
+ * Inject Position 0x39, Set Operation Mode 0x4a, Set Engine Lock 0x3a, Inform Client Revision 0x20; for XTRA, Inject XTRA Data 0xa7 or Inject Predicted Orbits Data 0x35 chosen from the supported-messages bitmask, Get Predicted Orbits Data Source
  * 0x36 and Validity 0x37, and the receiver's request for them 0x29).
  * Transport-independent like board/nas.h.
  */
@@ -32,7 +31,7 @@ struct hakios_gnss_fix {
 	uint32_t valid;         /* 1: a position report with latitude, longitude and its uncertainty */
 	uint64_t lat;           /* double, degrees (WGS 84) */
 	uint64_t lon;           /* double, degrees */
-	uint32_t alt;           /* float, metres above the ellipsoid */
+	uint32_t alt;           /* float, metres above mean sea level (ellipsoid when MSL not given) */
 	uint32_t hacc;          /* float, horizontal uncertainty (circular), metres */
 	uint32_t vacc;          /* float, vertical uncertainty, metres */
 	uint32_t speed;         /* float, horizontal speed, m/s */
@@ -111,7 +110,13 @@ struct hakios_loc_state {
 	int32_t time_status;       /* and Inject UTC Time; -1: none yet */
 	uint32_t positions_given, times_given;
 	struct hakios_loc_xtra xtra;
+	uint32_t last_error_msg;      /* message ID of the failed response (0 when last_error is 0) */
+	uint32_t supported_known;     /* Get Supported Messages (0x1e) answered */
+	uint32_t supported_len;       /* bytes stored of the bitmask */
+	uint8_t supported[32];        /* supported message bitmask, 1 bit per message ID (up to 256) */
 };
+
+
 
 /* Apply one complete QMI LOC frame. 1: state changed; 0: ignored; -1: malformed. */
 int hakios_loc_apply(struct hakios_loc_state *state, const void *frame, size_t length);
@@ -130,6 +135,10 @@ struct hakios_loc_client {
 	uint32_t answers;          /* LOC frames received */
 	bool connected;            /* the modem's LOC server is there */
 	bool running;              /* a session was started and not stopped */
+	uint16_t last_resp_msg, last_resp_txn;
+	uint32_t last_resp_ok;      /* 1 when last_resp's result TLV says success */
+	uint16_t last_ind_msg;
+	uint32_t ind_count;         /* indications received */
 };
 
 int hakios_loc_client_open(struct hakios_loc_client *client, const struct hakios_qrtr_ops *transport,
@@ -144,9 +153,18 @@ int hakios_loc_client_hint(struct hakios_loc_client *client, const struct hakios
 int hakios_loc_client_stop(struct hakios_loc_client *client);
 /* Ask what XTRA data the receiver has and where it would get more (indications 0x37 and 0x36 into state.xtra). */
 int hakios_loc_client_xtra_query(struct hakios_loc_client *client);
+int hakios_loc_client_supported_query(struct hakios_loc_client *client);
+int hakios_loc_client_supported_query(struct hakios_loc_client *client);
 /* One part (1..parts, at most 1024 bytes) of an XTRA file of TOTAL bytes; its indication comes into state.xtra. */
 int hakios_loc_client_xtra_part(struct hakios_loc_client *client, uint32_t total, uint16_t parts, uint16_t part,
     const uint8_t *data, uint16_t size);
+int hakios_loc_client_xtra_part_to(struct hakios_loc_client *client, uint16_t msg, uint32_t total, uint16_t parts, uint16_t part,
+    const uint8_t *data, uint16_t size);
+int hakios_loc_client_register(struct hakios_loc_client *client, uint32_t mask);
+int hakios_loc_client_inform_revision(struct hakios_loc_client *client);
+int hakios_loc_client_engine_lock(struct hakios_loc_client *client, uint32_t lock);
+int hakios_loc_client_set_opmode(struct hakios_loc_client *client, uint32_t opmode);
+int hakios_loc_client_start_step(struct hakios_loc_client *client, uint8_t session_id);
 void hakios_loc_client_close(struct hakios_loc_client *client);
 
 #endif

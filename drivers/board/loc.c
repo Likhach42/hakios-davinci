@@ -15,6 +15,7 @@
 #include <sys/board/qrtr.h>
 
 #define QMI_LOC                 16
+#define LOC_INFORM_CLIENT_REVISION 0x0020
 #define LOC_REGISTER_EVENTS     0x0021
 #define LOC_START               0x0022
 #define LOC_STOP                0x0023
@@ -29,6 +30,7 @@
 #define LOC_INJECT_UTC_TIME     0x0038
 #define LOC_INJECT_POSITION     0x0039
 #define LOC_SET_OPERATION_MODE  0x004a
+#define LOC_SET_ENGINE_LOCK     0x003a
 
 #define LOC_EVENT_POSITION_REPORT       (1ull << 0)
 #define LOC_EVENT_GNSS_SV_INFO          (1ull << 1)
@@ -113,7 +115,8 @@ hakios_loc_apply(struct hakios_loc_state *state, const void *frame, size_t lengt
 	struct hakios_loc_state next;
 	uint16_t message, payload_size;
 	bool report, have_lat = false, have_lon = false, have_hacc = false, changed = false;
-
+	bool have_msl = false, have_tech = false, session_ok = true, sv_info_seen = false;
+	
 	if (state == NULL || data == NULL || length < 7) return -1;
 	if (data[0] != 2 && data[0] != 4) return 0;
 	message = le16(data + 3);
@@ -141,9 +144,13 @@ hakios_loc_apply(struct hakios_loc_state *state, const void *frame, size_t lengt
 		value = data + at;
 		at += size;
 		if (data[0] == 2 && type == 2 && size == 4) {
-			/* a response's result: result, error */
-			if (le16(value) != 0 && (int32_t)le16(value + 2) != next.last_error) {
-				next.last_error = le16(value + 2);
+			/* a response's result: result, error; clear last_error again on success */
+			int32_t err = le16(value) != 0 ? (int32_t)le16(value + 2) : 0;
+			uint32_t emsg = err != 0 ? message : 0;
+
+			if (err != next.last_error || emsg != next.last_error_msg) {
+				next.last_error = err;
+				next.last_error_msg = emsg;
 				changed = true;
 			}
 			if (le16(value) != 0 && (message == LOC_INJECT_XTRA || message == LOC_INJECT_ORBITS)) {
@@ -152,6 +159,16 @@ hakios_loc_apply(struct hakios_loc_state *state, const void *frame, size_t lengt
 				next.xtra.refused_error = le16(value + 2);
 				changed = true;
 			}
+		} else if (data[0] == 2 && message == 0x001eu && type == 0x10 && size >= 2) {
+			uint32_t bytes = le16(value);
+			uint32_t keep = bytes < 32u ? bytes : 32u;
+
+			if (keep > (uint32_t)(size - 2)) keep = (uint32_t)(size - 2);
+			memset(next.supported, 0, sizeof(next.supported));
+			if (keep > 0) memcpy(next.supported, value + 2, keep);
+			next.supported_len = (uint8_t)keep;
+			next.supported_known = 1;
+			changed = true;
 		} else if (data[0] == 4 && message == LOC_ENGINE_STATE && type == 1 && size == 4) {
 			next.engine = (int32_t)le32(value);
 			changed = next.engine != state->engine;
@@ -206,28 +223,40 @@ hakios_loc_apply(struct hakios_loc_state *state, const void *frame, size_t lengt
 			next.sky_reports++;
 			next.sky_tlv_size = size;
 			changed = true;
+			sv_info_seen = true;
 		} else if (data[0] == 4 && message == LOC_SV_INFO && type == 0x10) {
 			/* a list laid out otherwise than this file knows: said, not read */
 			next.sky_reports++;
 			next.sky_tlv_size = size;
 			next.sky = (struct hakios_loc_sky){0};
 			changed = true;
+			sv_info_seen = true;
 		} else if (report) {
 			switch (type) {
 			case 0x01: if (size == 4) next.fix.session_status = le32(value); break;
 			case 0x10: if (size == 8) { next.fix.lat = le64(value); have_lat = true; } break;
 			case 0x11: if (size == 8) { next.fix.lon = le64(value); have_lon = true; } break;
 			case 0x12: if (size == 4) { next.fix.hacc = le32(value); have_hacc = true; } break;
+			case 0x14: if (size == 4 && !have_hacc) { next.fix.hacc = le32(value); have_hacc = true; } break;
+			case 0x02: if (size == 1 && value[0] != LOC_SESSION_ID) session_ok = false; break;
 			case 0x18: if (size == 4) { next.fix.speed = le32(value); next.fix.has |= HAKIOS_GNSS_HAS_SPEED; } break;
-			case 0x1a: if (size == 4) { next.fix.alt = le32(value); next.fix.has |= HAKIOS_GNSS_HAS_ALT; } break;
+			case 0x1a: if (size == 4) { if (!have_msl) { next.fix.alt = le32(value); next.fix.has |= HAKIOS_GNSS_HAS_ALT; } } break;
+			case 0x1b: if (size == 4) { have_msl = true; next.fix.alt = le32(value); next.fix.has |= HAKIOS_GNSS_HAS_ALT; } break;
 			case 0x1c: if (size == 4) { next.fix.vacc = le32(value); next.fix.has |= HAKIOS_GNSS_HAS_VACC; } break;
 			case 0x20: if (size == 4) { next.fix.course = le32(value); next.fix.has |= HAKIOS_GNSS_HAS_COURSE; } break;
-			case 0x23: if (size == 4) next.technology = le32(value); break;
+			case 0x23: if (size == 4) { next.technology = le32(value); have_tech = true; } break;
 			case 0x25: if (size == 8) { next.fix.utc_ms = (int64_t)le64(value); next.fix.has |= HAKIOS_GNSS_HAS_UTC; } break;
-			case 0x2c: if (size >= 1) next.fix.satellites = value[0]; break;
+			case 0x2c: if (size >= 1 && size == (uint16_t)(1u + 2u * value[0])) next.fix.satellites = value[0]; break;
 			default: break;
 			}
 		}
+	}
+	if (data[0] == 4 && message == LOC_SV_INFO && !sv_info_seen) {
+		/* svList (TLV 0x10) is optional in QMI LOC v02: an empty report may come without it */
+		next.sky = (struct hakios_loc_sky){0};
+		next.sky_reports++;
+		next.sky_tlv_size = 0;
+		changed = true;
 	}
 	if (data[0] == 4 && (message == LOC_INJECT_XTRA || message == LOC_INJECT_ORBITS) && next.xtra.part_status == 0)
 		next.xtra.parts_taken++;
@@ -245,8 +274,8 @@ hakios_loc_apply(struct hakios_loc_state *state, const void *frame, size_t lengt
 		 * its reports give back the rough position it was given (Wi-Fi, 0x24) or a cell's -- which are
 		 * locationd's own, and no GNSS fix.
 		 */
-		next.fix.valid = have_lat && have_lon && hacc_ok && (next.technology & LOC_TECHNOLOGY_SATELLITE) &&
-		    (next.fix.session_status == 0 || next.fix.session_status == 1);
+		next.fix.valid = have_lat && have_lon && hacc_ok && session_ok && next.fix.session_status == 0 &&
+		    (!have_tech || (next.technology & LOC_TECHNOLOGY_SATELLITE));
 		if (next.fix.valid) next.fixes++;
 	}
 	if (!changed) return 0;
@@ -254,14 +283,180 @@ hakios_loc_apply(struct hakios_loc_state *state, const void *frame, size_t lengt
 	return 1;
 }
 
+static uint32_t diag_ind_counts[256], diag_wrong_peer, diag_last_sum_ind, diag_sv_seen, diag_sv_szchg_said;
+
+static void
+diag_hex_bytes(char *dst, size_t cap, const uint8_t *p, size_t n)
+{
+	static const char hx[] = "0123456789abcdef";
+	size_t at = 0;
+
+	for (size_t i = 0; i < n && at + 4 < cap; i++) {
+		if (i != 0) dst[at++] = ' ';
+		dst[at++] = hx[p[i] >> 4];
+		dst[at++] = hx[p[i] & 0xf];
+	}
+	dst[at] = 0;
+}
+
+static void
+diag_tlvs_desc(char *dst, size_t cap, const uint8_t *d, size_t length)
+{
+	static const char hx[] = "0123456789abcdef";
+	size_t out = 0;
+
+	dst[0] = 0;
+	for (size_t at = 7; at + 3 <= length && out + 12 < cap; at += 3 + le16(d + at + 1)) {
+		uint16_t sz = le16(d + at + 1);
+		unsigned t = d[at];
+		if (out != 0) dst[out++] = ' ';
+		dst[out++] = hx[(t >> 4) & 0xf];
+		dst[out++] = hx[t & 0xf];
+		dst[out++] = ':';
+		if (sz >= 100) dst[out++] = (char)('0' + (sz / 100) % 10);
+		if (sz >= 10) dst[out++] = (char)('0' + (sz / 10) % 10);
+		dst[out++] = (char)('0' + sz % 10);
+		dst[out] = 0;
+	}
+}
+
+static void
+diag_on_sv_info(const uint8_t *d, size_t length)
+{
+	const uint8_t *v10 = NULL;
+	uint16_t sz10 = 0;
+	char hexbuf[96];
+
+	diag_sv_seen++;
+	for (size_t at = 7; at + 3 <= length; at += 3 + le16(d + at + 1)) {
+		uint16_t sz = le16(d + at + 1);
+		if (sz > length - at - 3) break;
+		if (d[at] == 0x10) { v10 = d + at + 3; sz10 = sz; break; }
+	}
+	static uint16_t first_sz;
+	if (diag_sv_seen == 1) first_sz = sz10;
+	bool want = diag_sv_seen <= 2 || diag_sv_seen == 28 || diag_sv_seen == 29 || diag_sv_seen == 30 ||
+	    (sz10 != first_sz && diag_sv_szchg_said++ < 10);
+	if (!want) return;
+	printf("loc: diag SV #%u tlv10=%u (first %u) count %u\n", diag_sv_seen, sz10, first_sz, v10 && sz10 >= 1 ? v10[0] : 0);
+	if (!v10 || sz10 < 1) return;
+	unsigned cnt = v10[0];
+	if (cnt > (unsigned)(sz10 - 1) / LOC_SV_INFO_SIZE) cnt = (unsigned)(sz10 - 1) / LOC_SV_INFO_SIZE;
+	for (unsigned i = 0; i < cnt && i < 4; i++) {
+		const uint8_t *sv = v10 + 1 + i * LOC_SV_INFO_SIZE;
+		printf("loc: diag   sv[%u] valid=%#x sys=%u id=%u hlth=%u st=%u info=%#x snr=%#x\n",
+		    i, le32(sv), le32(sv + 4), le16(sv + 8), sv[10], le32(sv + 11), sv[15], le32(sv + 24));
+	}
+	if (length > 7) {
+		size_t n = length - 7 < 24 ? length - 7 : 24;
+		diag_hex_bytes(hexbuf, sizeof(hexbuf), d + 7, n);
+		printf("loc: diag   head: %s\n", hexbuf);
+	}
+}
+
+static void
+diag_on_indication(const uint8_t *d, size_t length)
+{
+	uint16_t m = le16(d + 3);
+	static uint8_t nonpos_said[256];
+	char tlvs[200], hexbuf[100];
+
+	if (m < 256) diag_ind_counts[m]++;
+	if (m != LOC_POSITION_REPORT && m != LOC_INJECT_XTRA && m != LOC_INJECT_ORBITS && m < 256 && nonpos_said[m] < 4) {
+		unsigned k = nonpos_said[m]++;
+		diag_tlvs_desc(tlvs, sizeof(tlvs), d, length);
+		diag_hex_bytes(hexbuf, sizeof(hexbuf), d + 7, length - 7 < 24 ? length - 7 : 24);
+		printf("loc: diag ind m=%#06x #%u len=%zu tlvs=[%s] head=%s\n", m, k + 1, length, tlvs, hexbuf);
+	}
+	if (m == LOC_SV_INFO) diag_on_sv_info(d, length);
+}
+
+static void
+diag_on_wrong_peer(uint32_t node, uint32_t port, const void *data, size_t length)
+{
+	const uint8_t *d = data;
+	static uint32_t said;
+
+	diag_wrong_peer++;
+	if (d[0] != 4 && d[0] != 2) return;
+	if (said < 12 || diag_wrong_peer % 200 == 0) {
+		printf("loc: diag wrong-peer node %u port %u kind %u msg %#06x len %zu (total %u)\n",
+		    node, port, d[0], le16(d + 3), length, diag_wrong_peer);
+		said++;
+	}
+}
+
+static void
+diag_periodic_summary(struct hakios_loc_client *client)
+{
+	uint32_t best_c[4] = {0, 0, 0, 0};
+	unsigned best_m[4] = {0, 0, 0, 0};
+
+	if (client->ind_count - diag_last_sum_ind < 50) return;
+	diag_last_sum_ind = client->ind_count;
+	for (unsigned m = 0; m < 256; m++) {
+		uint32_t c = diag_ind_counts[m];
+		if (m == LOC_POSITION_REPORT || m == LOC_SV_INFO) continue;
+		if (c > best_c[0]) {
+			best_c[3] = best_c[2]; best_c[2] = best_c[1]; best_c[1] = best_c[0];
+			best_m[3] = best_m[2]; best_m[2] = best_m[1]; best_m[1] = best_m[0];
+			best_c[0] = c; best_m[0] = m;
+		} else if (c > best_c[1]) {
+			best_c[3] = best_c[2]; best_c[2] = best_c[1];
+			best_m[3] = best_m[2]; best_m[2] = best_m[1];
+			best_c[1] = c; best_m[1] = m;
+		} else if (c > best_c[2]) {
+			best_c[3] = best_c[2]; best_m[3] = best_m[2];
+			best_c[2] = c; best_m[2] = m;
+		} else if (c > best_c[3]) {
+			best_c[3] = c; best_m[3] = m;
+		}
+	}
+	printf("loc: diag ind summary ind=%u wrong_peer=%u pos=%u sv=%u top: 0x%02x=%u 0x%02x=%u 0x%02x=%u 0x%02x=%u\n",
+	    client->ind_count, diag_wrong_peer, diag_ind_counts[LOC_POSITION_REPORT], diag_ind_counts[LOC_SV_INFO],
+	    best_m[0], best_c[0], best_m[1], best_c[1], best_m[2], best_c[2], best_m[3], best_c[3]);
+}
+
 static void
 loc_receive(void *context, uint32_t node, uint32_t port, const void *data, size_t length)
 {
 	struct hakios_loc_client *client = context;
 
-	if (!client->connected || node != client->peer_node || port != client->peer_port) return;
+	if (!client->connected || node != client->peer_node || port != client->peer_port) {
+		if (client->connected && length >= 7) diag_on_wrong_peer(node, port, data, length);
+		return;
+	}
 	client->answers++;
-	if (hakios_loc_apply(&client->state, data, length) == 1 && client->changed != NULL)
+	if (length >= 7 && ((const uint8_t *)data)[0] == 2) {
+		const uint8_t *d = data;
+		uint16_t m = le16(d + 3);
+		client->last_resp_msg = m;
+		client->last_resp_txn = le16(d + 1);
+		for (size_t at = 7; at + 3 <= length;) {
+			uint16_t sz = le16(d + at + 1);
+			if (sz > length - at - 3) break;
+			if (d[at] == 2 && sz == 4) {
+				client->last_resp_ok = (le16(d + at + 3) == 0) ? 1 : 0;
+				if (m == LOC_START) client->running = (le16(d + at + 3) == 0);
+				if (m == LOC_STOP && le16(d + at + 3) == 0) client->running = false;
+				break;
+			}
+			at += 3 + sz;
+		}
+	} else if (length >= 7 && ((const uint8_t *)data)[0] == 4) {
+		client->last_ind_msg = le16((const uint8_t *)data + 3);
+		client->ind_count++;
+		diag_on_indication((const uint8_t *)data, length);
+	}
+	diag_periodic_summary(client);
+	int changed = hakios_loc_apply(&client->state, data, length);
+	if (changed < 0) {
+		static uint32_t bad_frames;
+		if (bad_frames++ < 16 && length >= 7)
+			printf("loc: diag bad frame #%u len=%zu kind=%u msg=%#06x\n", bad_frames, length,
+			    ((const uint8_t *)data)[0], le16((const uint8_t *)data + 3));
+	}
+	if ((changed == 1 || (length >= 7 && ((const uint8_t *)data)[0] == 2)) && client->changed != NULL)
 		client->changed(client->context, &client->state);
 }
 
@@ -354,12 +549,11 @@ hakios_loc_client_start(struct hakios_loc_client *client)
 	    LOC_EVENT_FIX_SESSION_STATE | LOC_EVENT_XTRA_REQUEST, 8);
 	/*
 	 * Who registers, as Android's HAL says it (TLVs newer than location_service_v02.h of 2016, taken from its
-	 * request): a client name 0x10 ("MHAL"), a client type 0x11 (1), no position request notices 0x12. (GNSS SV
-	 * Info, which Android gets about once a second, has not come to this client either way: still to be found.)
+	 * request): a client name 0x10 ("MHAL", 4 bytes), a client type 0x11 (1 = AFW, required by modem firmware
+	 * so the session does not start as NFW). No 0x12 TLV: it is not in qmiLocRegEventsReqMsgT and earns QMI error 1.
 	 */
 	n += put_tlv(tlvs + n, 0x10, 0x4c41484d, 4);
 	n += put_tlv(tlvs + n, 0x11, 1, 4);
-	n += put_tlv(tlvs + n, 0x12, 0, 1);
 	error = loc_send(client, LOC_REGISTER_EVENTS, tlvs, n);
 	if (error != 0) return error;
 	n = put_tlv(tlvs, 0x01, LOC_OPER_MODE_STANDALONE, 4);
@@ -369,11 +563,69 @@ hakios_loc_client_start(struct hakios_loc_client *client)
 	n += put_tlv(tlvs + n, 0x01, LOC_SESSION_ID, 1);
 	n += put_tlv(tlvs + n, 0x10, 1, 4);         /* fix recurrence: periodic */
 	n += put_tlv(tlvs + n, 0x11, 3, 4);         /* horizontal accuracy: high */
-	n += put_tlv(tlvs + n, 0x12, 1, 4);         /* intermediate reports: on (positions while it converges) */
+	n += put_tlv(tlvs + n, 0x12, 2, 4);         /* intermediate reports: off, as Android's HAL asks (no interim CellID flood) */
 	n += put_tlv(tlvs + n, 0x13, 1000, 4);      /* minimum interval between reports, ms */
 	error = loc_send(client, LOC_START, tlvs, n);
 	if (error == 0) client->running = true;
 	return error;
+}
+
+int
+hakios_loc_client_register(struct hakios_loc_client *client, uint32_t mask)
+{
+	uint8_t tlvs[32];
+	size_t n = 0;
+
+	if (client == NULL || client->port == NULL || !client->connected) return -1;
+	n += put_tlv(tlvs + n, 0x01, mask, 8);
+	n += put_tlv(tlvs + n, 0x10, 0x4c41484d, 4);   /* "MHAL" */
+	n += put_tlv(tlvs + n, 0x11, 1, 4);            /* clientType = AFW (1) */
+	return loc_send(client, LOC_REGISTER_EVENTS, tlvs, n);
+}
+
+int
+hakios_loc_client_set_opmode(struct hakios_loc_client *client, uint32_t opmode)
+{
+	uint8_t tlvs[8];
+
+	if (client == NULL || client->port == NULL || !client->connected) return -1;
+	(void)put_tlv(tlvs, 0x01, opmode, 4);
+	return loc_send(client, LOC_SET_OPERATION_MODE, tlvs, 7);
+}
+
+int
+hakios_loc_client_inform_revision(struct hakios_loc_client *client)
+{
+	uint8_t tlvs[8];
+
+	if (client == NULL || client->port == NULL || !client->connected) return -1;
+	(void)put_tlv(tlvs, 0x01, 2, 4);
+	return loc_send(client, LOC_INFORM_CLIENT_REVISION, tlvs, 7);
+}
+
+int
+hakios_loc_client_engine_lock(struct hakios_loc_client *client, uint32_t lock)
+{
+	uint8_t tlvs[8];
+
+	if (client == NULL || client->port == NULL || !client->connected) return -1;
+	(void)put_tlv(tlvs, 0x01, lock, 4);
+	return loc_send(client, LOC_SET_ENGINE_LOCK, tlvs, 7);
+}
+
+int
+hakios_loc_client_start_step(struct hakios_loc_client *client, uint8_t session_id)
+{
+	uint8_t tlvs[48];
+	size_t n = 0;
+
+	if (client == NULL || client->port == NULL || !client->connected) return -1;
+	n += put_tlv(tlvs + n, 0x01, session_id, 1);
+	n += put_tlv(tlvs + n, 0x10, 1, 4);          /* fix recurrence: periodic */
+	n += put_tlv(tlvs + n, 0x11, 3, 4);          /* horizontal accuracy: high (3), as alioth */
+	n += put_tlv(tlvs + n, 0x12, 1, 4);          /* intermediate reports: on (1), as alioth */
+	n += put_tlv(tlvs + n, 0x13, 1000, 4);       /* minimum interval 1000 ms */
+	return loc_send(client, LOC_START, tlvs, n);
 }
 
 int
@@ -424,6 +676,13 @@ hakios_loc_client_stop(struct hakios_loc_client *client)
 }
 
 int
+hakios_loc_client_supported_query(struct hakios_loc_client *client)
+{
+	if (client == NULL || client->port == NULL || !client->connected) return -1;
+	return loc_send(client, 0x001e, NULL, 0);
+}
+
+int
 hakios_loc_client_xtra_query(struct hakios_loc_client *client)
 {
 	int error;
@@ -436,16 +695,17 @@ hakios_loc_client_xtra_query(struct hakios_loc_client *client)
 
 /*
  * Inject XTRA Data: Total Size 0x01, Total Parts 0x02, Part Number 0x03, the part 0x04 (its length in two bytes, then the
- * bytes), Format 0x10 (0: Qualcomm's XTRA) -- the TLVs of the older Inject Predicted Orbits Data, which this modem
- * refuses. The receiver answers each part with an indication; the next part goes after it.
+ * bytes), Format 0x10 (0: Qualcomm's XTRA). Sent to MSG (0x35 Inject Predicted Orbits Data or 0xa7 Inject XTRA Data,
+ * chosen by the caller from the supported-messages bitmask). The receiver answers each part.
  */
 int
-hakios_loc_client_xtra_part(struct hakios_loc_client *client, uint32_t total, uint16_t parts, uint16_t part,
+hakios_loc_client_xtra_part_to(struct hakios_loc_client *client, uint16_t msg, uint32_t total, uint16_t parts, uint16_t part,
     const uint8_t *data, uint16_t size)
 {
 	uint8_t tlvs[32 + LOC_XTRA_PART_MAX];
 	size_t n = 0;
 
+	if (msg != LOC_INJECT_XTRA && msg != LOC_INJECT_ORBITS) return -1;
 	if (client == NULL || client->port == NULL || !client->connected || data == NULL || size == 0 ||
 	    size > LOC_XTRA_PART_MAX || part == 0 || part > parts) return -1;
 	n += put_tlv(tlvs + n, 0x01, total, 4);
@@ -459,7 +719,14 @@ hakios_loc_client_xtra_part(struct hakios_loc_client *client, uint32_t total, ui
 	memcpy(tlvs + n, data, size);
 	n += size;
 	n += put_tlv(tlvs + n, 0x10, 0, 4);
-	return loc_send(client, LOC_INJECT_XTRA, tlvs, n);
+	return loc_send(client, msg, tlvs, n);
+}
+
+int
+hakios_loc_client_xtra_part(struct hakios_loc_client *client, uint32_t total, uint16_t parts, uint16_t part,
+    const uint8_t *data, uint16_t size)
+{
+	return hakios_loc_client_xtra_part_to(client, LOC_INJECT_ORBITS, total, parts, part, data, size);
 }
 
 void
