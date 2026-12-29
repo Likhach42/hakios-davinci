@@ -22,6 +22,7 @@
 #define memcpy loader_memcpy
 #define memcmp loader_memcmp
 #define memmove loader_memmove
+#include "src/conventions.h"
 #include "src/base.c"
 #undef memset
 #undef memcpy
@@ -61,7 +62,6 @@ print(const char *format, ...)
 	__builtin_va_end(list);
 }
 
-#include "src/conventions.h"
 #include "src/logstore.c"
 
 /* ... and whether UEFI's transfer list is the one in the UFS controller (ufs_block.c: the kernel may have put its own in) */

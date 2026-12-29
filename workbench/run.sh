@@ -211,7 +211,7 @@ fi
 # backboardd and Settings (components/brightness/inject_brightness.c), on the host under the sanitizers: Darwin's headers they
 # include are empty files of the same names here, and the HAL's four-character constants are no warning
 DARWIN_STUBS=$WORK/darwin-headers
-for header in CoreFoundation/CoreFoundation.h CoreFoundation/CFPlugInCOM.h CoreAudioTypes/CoreAudioTypes.h mach/mach_time.h \
+for header in CoreFoundation/CoreFoundation.h CoreFoundation/CFPlugInCOM.h CoreAudioTypes/CoreAudioTypes.h mach/mach.h mach/mach_time.h \
 	sys/ioccom.h objc/message.h objc/runtime.h dispatch/dispatch.h sys/sysctl.h CoreMedia/CoreMedia.h CoreVideo/CoreVideo.h \
 	IOSurface/IOSurfaceRef.h; do
 	mkdir -p "$DARWIN_STUBS/$(dirname "$header")"
@@ -219,6 +219,7 @@ for header in CoreFoundation/CoreFoundation.h CoreFoundation/CFPlugInCOM.h CoreA
 done
 mkdir -p "$DARWIN_STUBS/libkern"
 printf 'static inline void sys_icache_invalidate(void *start, size_t len) { (void)start; (void)len; }\n' > "$DARWIN_STUBS/libkern/OSCacheControl.h"
+printf '#define ptrauth_key_function_pointer 0\nstatic inline void *ptrauth_strip(const void *p, int key) { (void)key; return (void *)p; }\n' > "$DARWIN_STUBS/ptrauth.h"
 for test in audio_plugin_test record_analysis_test brightness_slider_test; do
 	echo "== $test (host${SANITIZE[0]:+, sanitizers})"
 	if "$CC" -std=gnu11 -Wall -Wextra -Werror -Wno-multichar -O2 -pthread "${SANITIZE[@]}" -I"$DARWIN_STUBS" "$HERE/$test.c" \

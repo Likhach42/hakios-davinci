@@ -267,8 +267,10 @@ brightness_dict(double slider)
 /* ---- the Objective-C runtime: CoreBrightness's two classes, with a method each that the library replaces ---- */
 
 typedef struct objc_object *id;
+#define nil ((id)0)
 typedef struct objc_selector *SEL;
 typedef void (*IMP)(void);
+static char objc_msgSend[8];
 typedef struct test_method *Method;
 typedef struct test_class *Class;
 struct mach_header;
@@ -360,6 +362,24 @@ static void objc_addLoadImageFunc(void (*func)(const struct mach_header *)) { lo
 
 /* what trace_key() calls to name a value that is not a CoreFoundation type */
 static const char *object_getClassName(id object) { (void)object; return "TestObject"; }
+static Class object_getClass(id object) { return (Class)(void *)object; }
+static void CFPreferencesSetAppValue(CFTypeRef key, CFTypeRef value, CFTypeRef app) { (void)key; (void)value; (void)app; }
+static Boolean CFPreferencesAppSynchronize(CFTypeRef app) { (void)app; return 1; }
+enum { kCFCompareEqualTo = 0 };
+static CFIndex CFStringCompare(CFStringRef a, CFStringRef b, int options) { (void)a; (void)b; (void)options; return kCFCompareEqualTo; }
+typedef unsigned long vm_address_t;
+typedef unsigned long vm_size_t;
+static const vm_size_t vm_page_size = 4096;
+typedef int kern_return_t;
+#define KERN_SUCCESS 0
+#define VM_PROT_READ 1
+#define VM_PROT_WRITE 2
+#define VM_PROT_EXECUTE 4
+#define VM_PROT_COPY 0x10
+static int mach_task_self(void) { return 0; }
+static kern_return_t vm_protect(int task, vm_address_t addr, vm_size_t size, int set_max, int prot) {
+	(void)task; (void)addr; (void)size; (void)set_max; (void)prot; return KERN_SUCCESS;
+}
 
 /* ---- libdispatch: what is put on the main queue is not run ------------------------------------------------- */
 
@@ -482,7 +502,10 @@ test_write(int fd, const void *data, size_t size)
 }
 #define write test_write
 
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wcast-function-type"
 #include "../components/brightness/inject_brightness.c"
+#pragma GCC diagnostic pop
 
 /* ---- the scenarios ----------------------------------------------------------------------------------------- */
 
