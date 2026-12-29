@@ -9,7 +9,7 @@
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/kernel.h>
-#include <sys/mbuf.h>
+#include <sys/kpi_mbuf.h>
 #include <sys/socket.h>
 #include <sys/sockio.h>
 #include <sys/sysctl.h>
@@ -34,7 +34,7 @@
 #include <pexpert/pexpert.h>
 #include <sys/board/lx.h>
 #include <sys/board/net.h>
-#include <sys/board/awdl.h>
+#include "awdl.h"
 #include "awdl_proto.h"
 
 #ifndef SIOCSA80211

@@ -41,7 +41,7 @@
 #include <sys/kernel.h>
 #include <sys/proc.h>
 #include <sys/board/input.h>
-#include <sys/board/awdl.h>
+#include "awdl.h"
 #include <sys/board/net.h>
 #include <sys/board/sta.h>
 #include <sys/sockio.h>
