@@ -4095,6 +4095,29 @@ wcn3990_power_on(void)
 			return false;
 		}
 	}
+	/*
+	 * WCN3998 PMU swctrl: mainline sm7150-xiaomi-common.dtsi has
+	 * wcn3998-pmu { swctrl-gpios = <&tlmm 73 GPIO_ACTIVE_HIGH>; pinctrl-0 = <&sw_ctrl_default>; }.
+	 * Without driving this pin high the modem never starts its WLAN PD / wlanmdsp, so WLFW never
+	 * answers and ath10k never registers (only visible after a true cold boot; a warm reboot had
+	 * left the pin high from an earlier boot).
+	 */
+	{
+		struct block sw = { "tlmm", 0, 0x1000 };
+		uint32_t cfg, io;
+
+		sw.phys = hakios_board()->pins.tlmm + 0x1000ULL * 73ULL;
+		need(&sw);
+		cfg = rd(sw.base + GPIO_CFG);
+		io = rd(sw.base + GPIO_IO);
+		io |= 2u;
+		wr(sw.base + GPIO_IO, io);
+		cfg = (cfg & ~(0x3u | (0xfu << 2) | (0x7u << 6) | (1u << 9))) | (1u << 9) | 1u;
+		wr(sw.base + GPIO_CFG, cfg);
+		hakios_barrier();
+		hakios_wifi_tell("wifi: power: WLAN_SW_CTRL gpio73 high (cfg %#x -> %#x, io %#x -> %#x)\n",
+		    rd(sw.base + GPIO_CFG), cfg, io, rd(sw.base + GPIO_IO));
+	}
 	sleep_ms(20);
 	return true;
 }

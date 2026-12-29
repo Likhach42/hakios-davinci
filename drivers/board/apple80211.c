@@ -41,6 +41,7 @@
 #include <sys/kernel.h>
 #include <sys/proc.h>
 #include <sys/board/input.h>
+#include <sys/board/awdl.h>
 #include <sys/board/net.h>
 #include <sys/board/sta.h>
 #include <sys/sockio.h>
@@ -420,11 +421,14 @@ get(struct apple80211req *request)
 		 * for a WPA2 network ("Unable to join"). Not 52 (protected management frames) nor 75 (SAE): the
 		 * station does neither, and with them Darwin would build joins of the kinds set_join() refuses.
 		 */
-		uint8_t bits[13] = { 0 };
+		uint8_t bits[21] = { 0 };
 		static const uint8_t has[] = { 2, 3, 6, 9, 10, 14, 17, 19 };
 
 		for (unsigned i = 0; i < sizeof(has); i++) {
 			bits[has[i] / 8] |= (uint8_t)(1u << (has[i] % 8));
+		}
+		if (hakios_awdl_up()) {
+			bits[32 / 8] |= 1u;     /* APPLE80211_CAP_AWDL / AirLink */
 		}
 		return give(request, bits, sizeof(bits));
 	}
@@ -1041,7 +1045,7 @@ hakios_apple80211_summary(void)
 
 /* An Apple80211 request for the radio's interface, from the process that is running now. */
 errno_t
-hakios_apple80211_ioctl(u_long command, void *data)
+hakios_apple80211_ioctl(u_long command, void *data, bool awdl)
 {
 	static unsigned said;
 	struct apple80211req *request = data;
@@ -1053,13 +1057,54 @@ hakios_apple80211_ioctl(u_long command, void *data)
 		return EOPNOTSUPP;
 	}
 	proc_selfname(who, sizeof(who));
-	/*
-	 * A set changes the radio for everybody: its power, the network joined -- and with a join the network the kernel
-	 * was given, which it replaces -- or a scan. Only wifid has that say, and it runs as root; what the radio is and
-	 * what it heard anybody may read.
-	 */
-	error = !is_set ? get(request) : suser(kauth_cred_get(), NULL) != 0 ? EPERM : set(request, what, sizeof(what));
-	note(request, is_set, error);
+	if (awdl) {
+		uint32_t role = 6;             /* APPLE80211_VIF_AWDL */
+
+		error = EOPNOTSUPP;
+		if (!is_set) {
+			switch (request->req_type) {
+			case 12:               /* CARD_CAPABILITIES */
+			case 19:               /* POWER */
+				error = get(request);
+				break;
+			case 96:               /* virtual interface role */
+				request->req_val = (int32_t)role;
+				error = give(request, &role, sizeof(role));
+				break;
+			case 97: {             /* parent interface */
+				static const char parent[16] = "en0";
+				error = request->req_len < 4 ? EINVAL : give(request, parent, sizeof(parent));
+				break;
+			}
+			case 117: {            /* AWDL sync / active */
+				uint32_t sync[3] = { 1, 0, 1 };
+				request->req_val = (int32_t)sync[2];
+				error = give(request, sync, sizeof(sync));
+				break;
+			}
+			case 134: {            /* AWDL state */
+				uint32_t st[6] = { 1, 1, 0, 0, 0, 0 };
+				request->req_val = 1;
+				error = give(request, st, sizeof(st));
+				break;
+			}
+			default:
+				break;
+			}
+		} else if (request->req_type == 120 || request->req_type == 415) {
+			/* wifip2pd service/presence tables: accepted until the AWDL service codec is wired */
+			error = 0;
+		}
+		strlcpy(what, " on awdl0", sizeof(what));
+	} else {
+		/*
+		 * A set changes the radio for everybody: its power, the network joined -- and with a join the network the kernel
+		 * was given, which it replaces -- or a scan. Only wifid has that say, and it runs as root; what the radio is and
+		 * what it heard anybody may read.
+		 */
+		error = !is_set ? get(request) : suser(kauth_cred_get(), NULL) != 0 ? EPERM : set(request, what, sizeof(what));
+		note(request, is_set, error);
+	}
 	/* (a request that is repeated for ever is said a few hundred times) */
 	if (said < 800) {
 		said++;

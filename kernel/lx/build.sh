@@ -217,7 +217,7 @@ missing=
 for s in $(cat out/undefined.txt); do
 	case " $(echo $KERNEL) " in *" $s "*) continue ;; esac
 	case $s in
-	lx_os_*|qmi_*|hakios_qmi_*|section\$*) continue ;;
+	lx_os_*|qmi_*|hakios_qmi_*|hakios_awdl_*|section\$*) continue ;;
 	ath11k_*|__ath11k_*|ath10k_*|__ath10k_*|ath_*|__ath_*) ;;
 	*) echo "lx/build.sh: nothing defines $s" >&2; missing=1; continue ;;
 	esac

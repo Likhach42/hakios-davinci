@@ -90,6 +90,13 @@ void	 lx_os_irq_disable(unsigned vector);			/* returns when its function is not 
 void	 lx_os_irq_detach_all(void);				/* returns when no function is running */
 unsigned long long lx_os_irq_count(unsigned vector);		/* how many have arrived */
 
+/* ---- AWDL raw 802.11 access, provided by the Wi-Fi object (board/awdl.c) ---- */
+int	 lx_awdl_mgmt_tx(const unsigned char *frame, unsigned long length);
+int	 lx_awdl_data_tx(const unsigned char *frame, unsigned long length);
+int	 lx_awdl_dwell_start(unsigned int freq_mhz, unsigned int duration_ms, const uint8_t *awdl_mac);
+void	 lx_awdl_dwell_stop(void);
+unsigned lx_awdl_sta_freq(void);
+
 /* ---- the station: scanning and joining, for whoever asks the kernel (board/sta.h) ---- */
 void	 lx_os_station(const struct hakios_sta_ops *ops);	/* here it is, to be asked; NULL: no longer (returns when no call is under way) */
 void	 lx_os_station_lost(int error);				/* the network joined is gone by itself */

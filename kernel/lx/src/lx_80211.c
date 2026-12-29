@@ -35,6 +35,16 @@
 #include "lx.h"
 #include "lx_wpa.h"
 
+extern int hakios_awdl_rx_action(const uint8_t *frame, uint32_t length, int rssi, unsigned frequency);
+extern int ath10k_hakios_rx_filter(struct ieee80211_hw *hw, struct ieee80211_vif *vif, const u8 mac[6], u16 freq, int enable);
+extern int ath10k_hakios_ndi_start(struct ieee80211_hw *hw, const u8 awdl_mac[6], u16 freq);
+extern int ath10k_hakios_promisc(struct ieee80211_hw *hw, int enable);
+extern int ath10k_hakios_monitor_start(struct ieee80211_hw *hw, u16 freq);
+extern int ath10k_hakios_monitor_stop(struct ieee80211_hw *hw);
+extern int ath10k_hakios_station_start(struct ieee80211_hw *hw, struct ieee80211_vif *vif, u16 freq);
+extern int hakios_awdl_rx_data(const uint8_t *frame, uint32_t length, unsigned header, unsigned frequency);
+extern void hakios_awdl_radio_ready(const uint8_t *address);
+
 /* the noise floor ath11k measures every signal against (ATH11K_DEFAULT_NOISE_FLOOR): it reports a signal as an SNR above it */
 #define LX_NOISE_FLOOR  (-95)
 
@@ -84,6 +94,11 @@ struct lx_radio {
 	struct workqueue_struct *work;		/* for what the driver has "the stack" run for it */
 	struct linuxkpi_ieee80211_regdomain *regd;
 	struct ieee80211_vif *vif;		/* the one interface, while it is up */
+	struct ieee80211_vif *p2p_vif;		/* AWDL P2P-device vdev for vdevless broadcast RX */
+	void *p2p_memory;
+	bool awdl_dwell_active;
+	uint16_t awdl_dwell_freq;
+
 	void *vif_memory;
 	bool started;
 
@@ -515,9 +530,17 @@ linuxkpi_ieee80211_handle_wake_tx_queue(struct ieee80211_hw *hw, struct ieee8021
 {
 }
 
+extern void hakios_awdl_tx_complete(const uint8_t *frame, unsigned length, int ack);
+
 void
 linuxkpi_ieee80211_tx_status(struct ieee80211_hw *hw, struct sk_buff *skb)
 {
+	struct ieee80211_tx_info *info = IEEE80211_SKB_CB(skb);
+
+	if (skb->len >= 30 && (skb->data[0] & 0xfc) == 0xd0 && skb->data[24] == 0x7f &&
+	    skb->data[25] == 0x00 && skb->data[26] == 0x17 && skb->data[27] == 0xf2 && skb->data[28] == 0x08) {
+		hakios_awdl_tx_complete(skb->data, skb->len, (info->flags & IEEE80211_TX_STAT_ACK) ? 1 : 0);
+	}
 	dev_kfree_skb_any(skb);
 }
 
@@ -1125,10 +1148,33 @@ linuxkpi_ieee80211_rx(struct ieee80211_hw *hw, struct sk_buff *skb, struct ieee8
 	} else if (skb->len >= 36 && (skb->data[0] == 0x80 || skb->data[0] == 0x50)) {	/* a beacon, an answer to a probe */
 		heard(radio, skb->data, skb->len, status->freq, status->signal);
 	} else if (skb->len >= 24 && (skb->data[0] & 0x0c) == 0x00) {
+		if (skb->len >= 40 && (skb->data[0] & 0xfc) == 0xd0 &&
+		    hakios_awdl_rx_action(skb->data, skb->len, status->signal, status->freq)) {
+			dev_kfree_skb_any(skb);
+			return;
+		}
 		radio->others++;
 		if (station_use(radio)) {
 			management_received(radio, skb->data, skb->len);
 			station_done(radio);
+		}
+	} else if (skb->len >= 24 && (skb->data[0] & 0x0c) == 0x08) {
+		unsigned hdr = 24;
+		unsigned ctl = skb->data[0] | skb->data[1] << 8;
+
+		if ((ctl & 0x0300) == 0x0300) hdr += 6;
+		if (ctl & 0x0080) hdr += 2;
+		if ((ctl & 0x8080) == 0x8080) hdr += 4;
+		if ((ctl & 0x4000) && !(status->flag & RX_FLAG_IV_STRIPPED)) hdr += 8;
+		if (skb->len >= hdr + 16 && hakios_awdl_rx_data(skb->data, skb->len, hdr, status->freq)) {
+			dev_kfree_skb_any(skb);
+			return;
+		}
+		radio->others++;
+		if (to_ethernet(skb, (status->flag & RX_FLAG_IV_STRIPPED) != 0)) {
+			ethernet_received(radio, skb, status->flag);
+		} else {
+			radio->group_lost += skb->len >= 10 && (skb->data[0] & 0x0c) == 0x08 && (skb->data[4] & 1);
 		}
 	} else if (to_ethernet(skb, (status->flag & RX_FLAG_IV_STRIPPED) != 0)) {
 		ethernet_received(radio, skb, status->flag);
@@ -1137,6 +1183,217 @@ linuxkpi_ieee80211_rx(struct ieee80211_hw *hw, struct sk_buff *skb, struct ieee8
 		radio->group_lost += skb->len >= 10 && (skb->data[0] & 0x0c) == 0x08 && (skb->data[4] & 1);
 	}
 	dev_kfree_skb_any(skb);
+}
+
+/* ---- AWDL raw frame transmit and off-channel dwell ----------------------------------------------- */
+
+void lx_awdl_dwell_stop(void);
+
+static int
+lx_awdl_tx_raw(const uint8_t *frame, unsigned long length)
+{
+	struct lx_radio *radio = the_radio;
+	struct sk_buff *skb;
+	struct ieee80211_tx_control control;
+	uint8_t *bytes;
+
+	if (radio == NULL || !radio->registered || radio->vif == NULL || frame == NULL || length < 24 || length > 2048) {
+		return (ENXIO);
+	}
+	if (!station_use(radio)) {
+		return (ENETDOWN);
+	}
+	skb = frame_new(radio, (unsigned)length, &bytes);
+	if (skb == NULL) {
+		station_done(radio);
+		return (ENOBUFS);
+	}
+	memcpy(bytes, frame, length);
+	if (radio->awdl_dwell_active) {
+		IEEE80211_SKB_CB(skb)->flags |= IEEE80211_TX_CTL_TX_OFFCHAN;
+	}
+	bzero(&control, sizeof(control));
+	radio->ops->tx(&radio->hw, &control, skb);
+	station_done(radio);
+	return (0);
+}
+
+int
+lx_awdl_mgmt_tx(const unsigned char *frame, unsigned long length)
+{
+	return (lx_awdl_tx_raw(frame, length));
+}
+
+int
+lx_awdl_data_tx(const unsigned char *frame, unsigned long length)
+{
+	return (lx_awdl_tx_raw(frame, length));
+}
+
+static int
+awdl_p2p_start(struct lx_radio *radio, const uint8_t mac[6])
+{
+	struct ieee80211_vif *vif;
+	int ret;
+
+	if (radio->p2p_vif != NULL) return 0;
+	radio->p2p_memory = kzalloc(64 + sizeof(*vif) + radio->hw.vif_data_size, GFP_KERNEL);
+	if (radio->p2p_memory == NULL) return ENOMEM;
+	vif = (struct ieee80211_vif *)roundup2((uintptr_t)radio->p2p_memory, 64);
+	vif->type = NL80211_IFTYPE_P2P_DEVICE;
+	memcpy(vif->addr, mac, ETH_ALEN);
+	memcpy(vif->bss_conf.addr, mac, ETH_ALEN);
+	vif->bss_conf.vif = vif;
+	vif->bss_conf.bssid = no_network;
+	vif->link_conf[0] = &vif->bss_conf;
+	mutex_lock(&radio->wiphy->mtx);
+	ret = radio->ops->add_interface(&radio->hw, vif);
+	mutex_unlock(&radio->wiphy->mtx);
+	printf("lx: awdl p2p vif added: %d\n", ret);
+	if (ret != 0) {
+		kfree(radio->p2p_memory);
+		radio->p2p_memory = NULL;
+		return (-ret);
+	}
+	radio->p2p_vif = vif;
+	return 0;
+}
+
+int
+lx_awdl_dwell_start(unsigned int freq_mhz, unsigned int duration_ms, const uint8_t *awdl_mac)
+{
+	struct lx_radio *radio = the_radio;
+	struct ieee80211_channel *channel;
+	static uint8_t programmed_mac[6];
+	static uint16_t programmed_freq;
+	static int programmed;
+	bool p2p_skip_mon = false;
+	int ret;
+
+	if (radio == NULL || !radio->registered || radio->vif == NULL || radio->ops == NULL) {
+		return (ENXIO);
+	}
+	if (radio->awdl_dwell_active) {
+		lx_awdl_dwell_stop();
+	}
+	channel = linuxkpi_ieee80211_get_channel(radio->wiphy, freq_mhz);
+	if (channel == NULL || (channel->flags & IEEE80211_CHAN_DISABLED) || radio->ops->remain_on_channel == NULL) {
+		return (EINVAL);
+	}
+	if (duration_ms < 10) duration_ms = 10;
+	if (duration_ms > 200) duration_ms = 200;
+	if (lx_os_option("awdl_ndi")) {
+		static int ndi_ready;
+		if (!ndi_ready && awdl_mac != NULL) {
+			ret = ath10k_hakios_station_start(&radio->hw, radio->vif, (uint16_t)freq_mhz);
+			printf("lx: awdl ndi station start: %d\n", ret);
+			ret = ath10k_hakios_ndi_start(&radio->hw, awdl_mac, (uint16_t)freq_mhz);
+			printf("lx: awdl ndi vdev: %d\n", ret);
+			ndi_ready = 1;
+		}
+		return 0;
+	}
+	if (lx_os_option("awdl_p2p")) {
+		static int p2p_ready;
+		if (!p2p_ready && awdl_mac != NULL) {
+			static const uint8_t bcast[6] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
+			ret = awdl_p2p_start(radio, awdl_mac);
+			if (ret == 0) {
+				int sret = ath10k_hakios_station_start(&radio->hw, radio->p2p_vif, (uint16_t)freq_mhz);
+				int f2 = ath10k_hakios_rx_filter(&radio->hw, radio->p2p_vif, bcast, (uint16_t)freq_mhz, 1);
+				printf("lx: awdl p2p vif ready, start=%d bcast filter=%d\n", sret, f2);
+				p2p_ready = 1;
+			}
+		}
+		p2p_skip_mon = true;
+	}
+	if (lx_os_option("awdl_ibss")) {
+		static int ibss_ready;
+		if (!ibss_ready) {
+			ret = ath10k_hakios_station_start(&radio->hw, radio->vif, (uint16_t)freq_mhz);
+			printf("lx: awdl ibss vif start on %u MHz: %d\n", freq_mhz, ret);
+			if (ret != 0) return (ret < 0 ? -ret : ret);
+			ibss_ready = 1;
+		}
+		return 0;
+	}
+	if (!p2p_skip_mon) {
+		static int mon_ready;
+
+		if (!mon_ready) {
+			ret = ath10k_hakios_monitor_start(&radio->hw, (uint16_t)freq_mhz);
+			printf("lx: awdl monitor vdev on %u MHz: %d\n", freq_mhz, ret);
+			if (ret == 0) mon_ready = 1;
+		}
+		if (mon_ready) {
+			static unsigned mon_age;
+			/* Monitor vdev (plus the started station vdev) puts the radio on
+			 * the AWDL channel; no ROC needed.  Recycle the monitor vdev every
+			 * ~24 s: WCN3998 firmware crashes after ~80-100 s with a
+			 * long-lived monitor vdev. */
+			if (++mon_age >= 12) {
+				mon_age = 0;
+				(void)ath10k_hakios_monitor_stop(&radio->hw);
+				ret = ath10k_hakios_monitor_start(&radio->hw, (uint16_t)freq_mhz);
+				printf("lx: awdl monitor vdev recycled on %u MHz: %d\n", freq_mhz, ret);
+				if (ret != 0) mon_ready = 0;
+			}
+			return 0;
+		}
+	}
+	{
+		/* The driver's ROC timeout work fires at the requested duration.  Our dwell is shorter
+		 * than this upper bound (normally 40 ms), so let the firmware's ROC last 500 ms and stop
+		 * it ourselves; a 40 ms driver timeout can race with a busy system, leaving scan.state
+		 * ABORTING and every later ROC failing with EBUSY. */
+		int roc_ms = (int)duration_ms * 4;
+
+		if (roc_ms < 250) roc_ms = 250;
+		if (roc_ms > 500) roc_ms = 500;
+		mutex_lock(&radio->hw.wiphy->mtx);
+		ret = radio->ops->remain_on_channel(&radio->hw, radio->vif, channel, roc_ms, IEEE80211_ROC_TYPE_NORMAL);
+		mutex_unlock(&radio->hw.wiphy->mtx);
+		if (ret == -EBUSY && radio->ops->cancel_remain_on_channel != NULL) {
+			/* recover from a previous ROC whose abort was not finished: abort it and retry */
+			mutex_lock(&radio->hw.wiphy->mtx);
+			(void)radio->ops->cancel_remain_on_channel(&radio->hw, radio->vif);
+			ret = radio->ops->remain_on_channel(&radio->hw, radio->vif, channel, roc_ms, IEEE80211_ROC_TYPE_NORMAL);
+			mutex_unlock(&radio->hw.wiphy->mtx);
+		}
+	}
+	if (ret == 0) {
+		radio->awdl_dwell_active = true;
+		radio->awdl_dwell_freq = (uint16_t)freq_mhz;
+	}
+	return (ret < 0 ? -ret : ret);
+}
+
+void
+lx_awdl_dwell_stop(void)
+{
+	struct lx_radio *radio = the_radio;
+
+	if (radio == NULL || !radio->awdl_dwell_active) {
+		return;
+	}
+	if (radio->ops != NULL && radio->ops->cancel_remain_on_channel != NULL && radio->vif != NULL) {
+		mutex_lock(&radio->hw.wiphy->mtx);
+		(void)radio->ops->cancel_remain_on_channel(&radio->hw, radio->vif);
+		mutex_unlock(&radio->hw.wiphy->mtx);
+	}
+	radio->awdl_dwell_active = false;
+	radio->awdl_dwell_freq = 0;
+}
+
+unsigned
+lx_awdl_sta_freq(void)
+{
+	struct lx_radio *radio = the_radio;
+
+	if (radio == NULL || radio->channel == NULL || radio->channel->def.chan == NULL) {
+		return (0);
+	}
+	return (radio->channel->def.chan->center_freq);
 }
 
 /* ---- the station: an interface, a scan ---------------------------------------------------------------- */
@@ -1161,7 +1418,10 @@ station_up(struct lx_radio *radio)
 		return (ENOMEM);
 	}
 	vif = (struct ieee80211_vif *)roundup2((uintptr_t)radio->vif_memory, 64);
-	vif->type = NL80211_IFTYPE_STATION;
+	vif->type = lx_os_option("awdl_ibss") ? NL80211_IFTYPE_ADHOC : NL80211_IFTYPE_STATION;
+	if (vif->type == NL80211_IFTYPE_ADHOC) {
+		printf("lx: the interface is made AD-HOC (awdl_ibss) for broadcast Action reception\n");
+	}
 	memcpy(vif->addr, hw->wiphy->perm_addr, ETH_ALEN);
 	memcpy(vif->bss_conf.addr, hw->wiphy->perm_addr, ETH_ALEN);
 	vif->bss_conf.vif = vif;
@@ -2612,6 +2872,7 @@ lx_station_offer(void)
 	}
 	memcpy(boundary.address, radio->wiphy->perm_addr, ETH_ALEN);
 	lx_os_station(&boundary);
+	hakios_awdl_radio_ready(radio->wiphy->perm_addr);
 	return (0);
 }
 

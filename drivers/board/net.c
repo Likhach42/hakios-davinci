@@ -263,7 +263,7 @@ net_ioctl(ifnet_t ifp, u_long command, void *data)
 		break;                          /* the link hands us everything anyway */
 	default:
 		/* what Darwin's Wi-Fi side asks of a radio's interface: bsd/dev/board/apple80211.c */
-		error = n->link->wireless ? hakios_apple80211_ioctl(command, data) : EOPNOTSUPP;
+		error = n->link->wireless ? hakios_apple80211_ioctl(command, data, false) : EOPNOTSUPP;
 		break;
 	}
 	return error;
