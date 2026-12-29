@@ -5,6 +5,8 @@
 #
 #   Linux's ath11k        drivers/net/wireless/ath/ath11k of a pinned release of Linux
 #                         (BSD-3-Clause-Clear; the one header of ath/ it includes is ISC);
+#   Linux's ath10k        drivers/net/wireless/ath/ath10k of the same release, with HakiOS's
+#                         AWDL RX-filter/NDI patch in kernel/lx/patches-ath10k;
 #   FreeBSD's LinuxKPI    the headers with which FreeBSD compiles Linux drivers, with the kernel
 #                         headers those are written against (BSD-2-Clause, of a pinned release
 #                         of FreeBSD); patched with kernel/lx/patches/*.patch. Its source files
@@ -42,6 +44,7 @@ ROOT=$(cd "$(dirname "$(readlink -f "$0")")/../.." && pwd)
 # shellcheck source=../env.sh
 source "$ROOT/kernel/env.sh"
 B=$XNUDEPS/build/ath11k
+W=$ROOT/kernel/lx
 ATH=drivers/net/wireless/ath
 mkdir -p "$B"
 cd "$B"
@@ -69,7 +72,8 @@ if [ "$(cat src/.release 2>/dev/null)" != "$VERSION $SHA256" ]; then
 	echo "$VERSION $SHA256" > src/.release
 fi
 # ath10k and the ath common code, for a WCN3990-family radio on SNOC (the second radio this object carries)
-if [ "$(cat src/ath10k/.release 2>/dev/null)" != "$VERSION $SHA256" ]; then
+A10PATCHES=$(cat "$W"/patches-ath10k/*.patch 2>/dev/null | sha256sum | cut -d' ' -f1)
+if [ "$(cat src/ath10k/.release 2>/dev/null)" != "$VERSION $SHA256 $A10PATCHES" ]; then
 	[ -f linux-$VERSION.tar.xz ] || curl -sL --fail -o linux-$VERSION.tar.xz \
 		https://cdn.kernel.org/pub/linux/kernel/v${VERSION%%.*}.x/linux-$VERSION.tar.xz
 	echo "$SHA256  linux-$VERSION.tar.xz" | sha256sum -c --quiet
@@ -88,10 +92,12 @@ if [ "$(cat src/ath10k/.release 2>/dev/null)" != "$VERSION $SHA256" ]; then
 	mv src/ath10k-extract/ath10k src/ath10k
 	cp src/ath10k-extract/*.c src/ath10k-extract/*.h src/
 	rm -rf src/ath10k-extract
-	echo "$VERSION $SHA256" > src/ath10k/.release
+	for p in "$W"/patches-ath10k/*.patch; do
+		[ -f "$p" ] && patch -s --no-backup-if-mismatch -d src/ath10k -p1 < "$p"
+	done
+	echo "$VERSION $SHA256 $A10PATCHES" > src/ath10k/.release
 fi
 [ "$1" = fetch ] && { echo "lx/build.sh: ath10k of Linux $VERSION: $B/src/ath10k"; exit 0; }
-W=$ROOT/kernel/lx
 
 # --- FreeBSD's LinuxKPI and the kernel headers under it, with our patches on top. When the patches
 # change, the tree is taken from the archive again (as components/metal/tools/mk-mesa.sh does with Mesa's).
