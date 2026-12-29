@@ -16,6 +16,8 @@ import files  # noqa: E402  (the repository's files: git's list, or a release's)
 
 ROOT = Path(__file__).resolve().parents[1]
 LEGACY = ('userland/',)
+# The Metal plug-in was removed from this branch in favour of graphics/arcturus; old notes still name its paths.
+REMOVED = ('components/metal', 'darwin/userland/metal.sh', 'darwin/tools/metal-cache-pull.sh')
 
 
 def made_here():
@@ -66,8 +68,11 @@ def main():
                 # components/metal's scripts are run, from components/metal)
                 parts = Path(name).parts
                 component = ROOT / parts[0] / parts[1] if len(parts) > 2 and parts[0] == 'components' else None
-                if not (ROOT / target.rstrip('/.')).exists() and not (path.parent / target.rstrip('/.')).exists() and \
-                        not (component and (component / target.rstrip('/.')).exists()) and not made(target, outputs):
+                stripped = target.rstrip('/.')
+                if stripped in REMOVED or any(stripped.startswith(r + '/') for r in REMOVED):
+                    continue
+                if not (ROOT / stripped).exists() and not (path.parent / stripped).exists() and \
+                        not (component and (component / stripped).exists()) and not made(target, outputs):
                     problems.append(f'{name}:{number}: `{target}` is not in the repository')
     for problem in problems:
         print(problem, file=sys.stderr)
