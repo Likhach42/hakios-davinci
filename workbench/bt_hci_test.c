@@ -125,7 +125,8 @@ vendor_commands(void)
 	static const struct { uint16_t op; uint8_t sub; unsigned data; int first; } cases[] = {
 		{ 0xfd1b, 0, 64, 0x51 }, { 0xfce2, 0x15, 16, 0 }, { 0xfce2, 0x36, 16, 0 }, { 0xfce2, 0x0d, 8, 0 }, { 0xfce2, 0x2d, 4, 0 },
 		{ 0xfce2, 0x05, 1, 0 }, { 0xfce2, 0x0a, 1, 0 }, { 0xfce2, 0x01, 0, 0 }, { 0xfd48, 0, 1, 0 }, { 0xfce9, 0, 0, 0 },
-		{ 0xfc01, 0, 0, 0 }, { 0xfc6f, 0, 0, 0 },
+		{ 0xfc01, 0, 0, 0 }, { 0xfc6f, 0, 0, 0 }, { 0xfce9, 0x1c, 2, 0x1c }, { 0xfce9, 0x37, 4, 0x37 }, { 0xfce9, 0x38, 4, 0x38 },
+		{ 0xfd23, 0x22, 0, 0 },
 	};
 	uint8_t c[16];
 
@@ -138,6 +139,10 @@ vendor_commands(void)
 		}
 		CHECK(completes(n, cases[i].op, cases[i].data) && zeros, "0x%04x sub 0x%02x: %u bytes", cases[i].op, cases[i].sub, n);
 	}
+	CHECK(completes(bt_answer_here(c, command(c, 0xfd23, (const uint8_t[]){ 0x0a }, 1), BT_Q_DEFAULT, event, sizeof(event)), 0xfd23, 4) &&
+	    event[7] == 0x0a && event[8] == 1 && event[9] == 0 && event[10] == 0, "0xfd23 sub 0x0a: sub echo, version 1, no cached data");
+	CHECK(bt_answer_here(c, command(c, 0xfd23, (const uint8_t[]){ 0x0a }, 1), BT_Q_DEFAULT, event, 10) == 0, "0xfd23 sub 0x0a: tight room: none");
+	CHECK(bt_answer_here(c, command(c, 0xfd23, (const uint8_t[]){ 0x0a }, 1), BT_Q_DEFAULT, event, 11) == 11, "0xfd23 sub 0x0a: room to the byte");
 	CHECK(bt_answer_here(c, command(c, 0xfce2, NULL, 0), BT_Q_DEFAULT, event, sizeof(event)) == 7, "no sub-command: none");
 	CHECK(bt_answer_here(c, command(c, 0xfd1b, NULL, 0), BT_Q_DEFAULT & ~BT_Q_VENDOR, event, sizeof(event)) == 0, "without it: sent");
 	CHECK(bt_answer_here(c, command(c, 0xfd1b, NULL, 0), BT_Q_DEFAULT, event, 70) == 0, "no room for the answer: none");

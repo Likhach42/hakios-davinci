@@ -156,13 +156,14 @@ static const struct bt_vendor_answer bt_vendor_answers[] = {
 	{ 0xfce9, 0x11,   2 },	/* _BCM_LEMetaConfigMatchingAddressListBatched */
 	{ 0xfce9, 0x12,   2 },	/* _BCM_LEMetaScanPCFBatched */
 	{ 0xfce9, 0x1c,   1 },	/* _BCM_LEMetaGetZoneCapacity */
+	{ 0xfce9, 0x37,   3 },	/* sub 0x37: same parser as sub 0x38 (bluetoothd+0xcd308), 3 bytes after sub */
 	{ 0xfce9, 0x38,   3 },	/* _BCM_LEMetaAdvMatchingRuleEnhancedV2 */
 	{ 0xfce9, 0x39,   2 },	/* _BCM_LEMetaAdvMatchingRuleStatus */
 	{ 0xfce9, 0x4b,   5 },	/* _BCM_LEMetaAddToFilterAcceptListWithOptionsPollStats */
 	{ 0xfce9, 0x4e,   2 },	/* _BCM_LEMetaTrackSensorV2 */
 	{ 0xfce9, 0x58,   2 },	/* _BCM_LEMetaTrackSensorV3 */
 	{ 0xfd21,   -1,  16 },	/* _BCM_AntennaDiversity */
-	{ 0xfd23, 0x0a,   1 },	/* _BCM_ReadLocalControllerCachedInfo */
+	{ 0xfd23, 0x0a,   4 },	/* _BCM_ReadLocalControllerCachedInfo */
 	{ 0xfd48,   -1,   1 },	/* _BCM_CreateMultipleAdvInstance */
 	{ 0xfd97,   -1,   1 },	/* _BCM_Load_MSFFile */
 	{ 0xfdd0, 0x01,   6 },	/* _SRS_ReadProprietaryRemoteFeatures */
@@ -186,6 +187,7 @@ static const struct bt_vendor_answer bt_vendor_answers[] = {
 	{ 0xfe2c, 0x0d,   4 },	/* _BCM_AdvBufExtFilterConfig */
 	{ 0xfe2c, 0x0e,   1 },	/* _BCM_MatchTableExtFilterConfigV2 */
 	{ 0xfe3b,   -1, 212 },	/* _BCM_LEMetaGetLPCoreStatistics */
+	{ 0xfe5a,   -1, 170 },	/* _BCM_HRBReadAFHChannelMap: parser reads 170 bytes */
 	{ 0xfe5d,   -1,  12 },	/* _BCM_HRBReadEnhancedTransmitPowerLevel */
 	{ 0xfe61,   -1,   5 },	/* _BCM_GetEssentialPowerDatabaseEntries */
 	{ 0xfe64,   -1,  16 },	/* _BCM_EnhancedReadPowerCapState */
@@ -249,9 +251,43 @@ bt_answer_here(const uint8_t *c, unsigned n, uint32_t quirks, uint8_t *event, un
 		if (op == 0xfd1b) {
 			return bt_command_complete(event, room, op, 64, sub != 0 ? sub : 0x51);
 		}
+		/*
+		 * 0xfd23 and 0xfce9 are matched by sub-command in bluetoothd's own VSC layer (bluetoothd+0x60df0): when any byte
+		 * follows the status, that byte must be the request's sub-command and is consumed before the parser runs (with
+		 * none, the command matches without a byte consumed). So the sub-command goes first, then the parser's bytes.
+		 */
+		if ((op == 0xfd23 || op == 0xfce9) && n >= 5) {
+			unsigned len = bt_vendor_answer_length(op, (int)sub);
+
+			if (op == 0xfd23 && sub == 0x0a) {
+				/* _BCM_ReadLocalControllerCachedInfo (BD_VSC_LE_META2_READ_LOCAL_CONTROLLER_CACHED_INFO): its parser
+				 * reads version (1), a uint16 length and length data bytes (asserting length == remaining), and its
+				 * callback answers length 0 with status 0x69 ("nothing cached") at once, waking the caller that
+				 * otherwise restarts bluetoothd after 15 s ("BD_VSC_LE_META2_... timedout waiting for controller"). */
+				if (bt_command_complete(event, room, op, 4, -1) == 0) {
+					return 0;
+				}
+				event[7] = sub;
+				event[8] = 1;                   /* version 1 */
+				event[9] = 0;                   /* uint16 length 0 */
+				event[10] = 0;
+				return 11;
+			}
+			if (len == 0) {
+				return bt_command_complete(event, room, op, 0, -1);
+			}
+			if (bt_command_complete(event, room, op, 1 + len, -1) == 0) {
+				return 0;
+			}
+			event[7] = sub;
+			return 8 + len;
+		}
 		/* (the answers of 0xfe2c, the advertising buffers and match tables, begin with the sub-command, which bluetoothd's
-		 * parsers check: "SubOpcode Incorrect", and the match table it sets up for a scan taken for failed) */
-		return bt_command_complete(event, room, op, bt_vendor_answer_length(op, n >= 5 ? (int)sub : -1), op == 0xfe2c ? sub : -1);
+		 * parsers check: "SubOpcode Incorrect", and the match table it sets up for a scan taken for failed. Likewise
+		 * 0xfce2/0x49, _BCM_QueryClassicConnectionMode: its parser checks the first byte is 0x49, then reads 1+2+2 more,
+		 * and otherwise reports 0x69, "incorrect command type") */
+		return bt_command_complete(event, room, op, bt_vendor_answer_length(op, n >= 5 ? (int)sub : -1),
+		    (op == 0xfe2c || (op == 0xfce2 && sub == 0x49)) ? sub : -1);
 	}
 }
 
