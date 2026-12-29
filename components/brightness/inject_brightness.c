@@ -338,7 +338,7 @@ night_set(CFTypeRef key, CFTypeRef value)
 static void
 trace_key(const char *what, int which, CFTypeRef key, CFTypeRef value)
 {
-	char k[96] = "?", line[256];
+	char k[96] = "?", line[1024];
 	double number = 0;
 
 	if (!trace) {
