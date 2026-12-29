@@ -26,6 +26,7 @@
 #include <sys/systm.h>
 #include <sys/board/net.h>
 #include <sys/board/ipa.h>
+#include <sys/board/umi_baseband.h>
 
 #define CELL_UNIT               1
 #define CELL_MUX                1               /* the QMAP mux id the session is bound to (WDS Bind Mux Data Port) */
@@ -313,8 +314,16 @@ cell_receive(uint8_t mux, const uint8_t *packet, size_t length)
 	uint8_t frame[HAKIOS_NET_FRAME_MAX];
 	uint32_t version = length > 0 ? packet[0] >> 4 : 0;
 
+	if (length < 20 || length + 14 > sizeof(frame) || (version != 4 && version != 6)) {
+		cell_count.dropped_in++;
+		return;
+	}
+	/* CommCenter's pdp_ip0..3 own mux 1..4 while a context is active; en1 is only the kernel's fallback. */
+	if (umi_bb_data_input(mux, packet, (uint32_t)length)) {
+		return;
+	}
 	/* (another mux is another session's, one this interface does not stand for) */
-	if (mux != CELL_MUX || length < 20 || length + 14 > sizeof(frame) || (version != 4 && version != 6)) {
+	if (mux != CELL_MUX) {
 		cell_count.dropped_in++;
 		return;
 	}

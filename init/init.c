@@ -234,6 +234,12 @@ flash_root(const char *dev)
 				    "/System/Library/Audio/Plug-Ins/HAL/BTAudioHALPlugin.driver"),
 				    "the Bluetooth audio plug-in in the HAL directory");
 			}
+			if (stat("/hakios/airdrop/xpc/launchd.plist", &fw_st) == 0) {
+				/* Patched launchd job cache: sharingd owns nearby-idswake (not rapportd),
+				 * mDNSResponder stays alive (AirDrop/Bonjour discovery). */
+				check(bind_dir("/hakios/airdrop/xpc", "/System/Library/xpc"),
+				    "patched launchd job cache for AirDrop");
+			}
 		}
 		return;
 	}
@@ -312,6 +318,23 @@ flash_root(const char *dev)
 	mount_cryptex("OS", ",c=1", devpath);
 	mount_cryptex("App", ",c=2", devpath);
 	check(bind_dir("/private/preboot/hakios", "/hakios"), "this image back on /hakios");
+	{
+		/* BBUpdater checks /private/preboot/<boot-manifest-hash>/usr/local/standalone/firmware/Baseband/Mav20;
+		 * /private/preboot here is the RAM image's mount point, so make the preboot directory chain on it and
+		 * show the system image's Mav20 directory there (its fixed seed is identity= in mkimg). */
+		static const char *const parts[] = { "usr", "local", "standalone", "firmware", "Baseband", "Mav20" };
+		char path[256] = "/private/preboot/AA14D000C6314BC8F58AA018B29398B44191765619D3A0C393FAE99EDC9E1CF99972321346B4B450DC898E5CC6082554";
+		if (synthetic_dir(path)) {
+			for (unsigned i = 0; i < sizeof(parts) / sizeof(parts[0]); i++) {
+				char *q = path + strlen(path);
+
+				*q++ = '/';
+				strcpy(q, parts[i]);
+				synthetic_dir(path);
+			}
+			(void)bind_dir("/usr/local/standalone/firmware/Baseband/Mav20", path);
+		}
+	}
 	flash_root_mode = 1;
 }
 

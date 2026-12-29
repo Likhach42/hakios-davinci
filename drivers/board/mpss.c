@@ -85,6 +85,7 @@
 #include <sys/board/ipa.h>
 #include <sys/board/nas.h>
 #include <sys/board/loc.h>
+#include <sys/board/bb_bridge.h>
 #include <sys/board/qrtr.h>
 #include <sys/sysctl.h>
 #include <machine/machine_routines.h>
@@ -247,6 +248,14 @@ data_off(void)
 
 	return option("modem_data_off") ||
 	    (PE_parse_boot_argn("modem_data", &on, sizeof(on)) && on == 0);
+}
+
+/* Keep the embedded port open and its QMAP format set (DPM/WDA still run), but leave the WDS
+ * session to CommCenter: the kernel's own WDS client would otherwise take mux 1. */
+static bool
+data_wds_off(void)
+{
+	return data_off() || option("modem_wds_off");
 }
 
 /*
@@ -2368,7 +2377,7 @@ ipa_hardware_init(void)
 		wr(ipa_regs.base + 0x3c, value | 1u << 7 | 1u << 8 | 1u << 15);
 		wr(ipa_regs.base + 0x74, 8);                                   /* QSB_MAX_WRITES: GEN_QMB_0_MAX_WRITES = 8 */
 		wr(ipa_regs.base + 0x78, 12);                                  /* QSB_MAX_READS: GEN_QMB_0_MAX_READS = 12, beats 0 */
-		wr(ipa_regs.base + 0x1f0, 15);                                 /* COUNTER_CFG: 500 us -> 15 (32 kHz timer) */
+		wr(ipa_regs.base + 0x1f0, 15u << 4);                           /* COUNTER_CFG: 500 us -> 15 in AGGR_GRANULARITY (bits 8:4, 32 kHz timer) */
 		wr(ipa_regs.base + 0x148, 0);                                  /* FILT_ROUT_HASH_EN: v4.2 has no hashed tables */
 		wr(ipa_regs.base + 0x240, 256);                                /* IDLE_INDICATION_CFG: debounce 256, not const-non-idle */
 		for (unsigned n = 0; n < 5; n++) {
@@ -3689,6 +3698,7 @@ glink_send(struct glink_channel *channel, const void *data, uint32_t length)
 			asked = true;
 		}
 		if (waited >= 5000 || (!fits && asked && channel->request_answered && !channel->request_granted)) {
+			printf("mpss: glink: send failed: no free intent ch %u len %u\n", channel->ours, length);
 			lck_mtx_unlock(&glink_lock);
 			return found < 0 ? ENOBUFS : EAGAIN;
 		}
@@ -3756,7 +3766,7 @@ static thread_t link_thread_is;
 /* The name service's side: our servers, told of on hello and on lookup (the one there is: rmtfs, below). */
 static struct {
 	uint32_t service, instance, port;
-} our_servers[4];
+} our_servers[8];
 static uint32_t rmtfs_requests, rmtfs_reads, rmtfs_writes, rmtfs_sectors_read, rmtfs_sectors_written, rmtfs_refused;
 static uint32_t tftp_requests, tftp_served, tftp_refused, servreg_requests;
 
@@ -3873,6 +3883,9 @@ qrtr_control(const struct qrtr_header *header, const struct qrtr_control *contro
 		printf("mpss: qrtr: a service: %u (%#x), version %u, instance %u, at node %u port %u\n", control->words[0],
 		    control->words[0], control->words[1] & 0xff, control->words[1] >> 8, control->words[2], control->words[3]);
 		qrtr_tell(control->words[0], control->words[1], control->words[2], control->words[3], true);
+		if (control->words[3] != 0) {
+			hakios_bb_bridge_server(control->words[0], control->words[1], control->words[2], control->words[3], 1);
+		}
 		break;
 	case QRTR_DEL_SERVER:
 	case QRTR_BYE:
@@ -3888,6 +3901,8 @@ qrtr_control(const struct qrtr_header *header, const struct qrtr_control *contro
 				printf("mpss: qrtr: service %u at node %u port %u has gone\n", qrtr_servers[i].service, qrtr_servers[i].node,
 				    qrtr_servers[i].port);
 				qrtr_tell(qrtr_servers[i].service, qrtr_servers[i].instance, qrtr_servers[i].node, qrtr_servers[i].port, false);
+				hakios_bb_bridge_server(qrtr_servers[i].service, qrtr_servers[i].instance, qrtr_servers[i].node,
+				    qrtr_servers[i].port, 0);
 			}
 		}
 		break;
@@ -3919,15 +3934,14 @@ static void
 qrtr_input(const uint8_t *data, uint32_t length)
 {
 	struct qrtr_header header;
+	uint32_t at;
 	hakios_qrtr_receive_t receive = NULL;
 	void *context = NULL;
-	uint32_t at;
 
 	if (length >= sizeof(header) && data[0] == 1) {
 		memcpy(&header, data, sizeof(header));
 		at = sizeof(header);
 	} else if (length >= 16 && data[0] == 3) {
-		/* version 2: version, type, flags, a length of options; the size; then four numbers of 16 bits */
 		bzero(&header, sizeof(header));
 		header.type = data[1];
 		header.confirm = data[2] & 1;
@@ -3943,7 +3957,6 @@ qrtr_input(const uint8_t *data, uint32_t length)
 		printf("mpss: qrtr: %u bytes that are no datagram (they begin %#x)\n", length, length ? data[0] : 0);
 		return;
 	}
-	/* (in 64 bits: a size of the modem's that wraps a 32-bit sum is not a datagram inside the message) */
 	if (header.size == 0 || (uint64_t)at + header.size > length) {
 		printf("mpss: qrtr: a datagram of %u bytes in a message of %u: dropped\n", header.size, length);
 		return;
@@ -3953,13 +3966,16 @@ qrtr_input(const uint8_t *data, uint32_t length)
 		qrtr_peer = header.from_node;
 	}
 	if (header.type == QRTR_RESUME_TX) {
-		return;                                 /* (we never ask for one: GLINK's intents hold us back already) */
+		return;
 	}
 	if (header.confirm) {
-		/* the sender counts what it has sent to this port, and waits for this before it sends many more */
 		struct qrtr_control resume = { .command = QRTR_RESUME_TX, .words = { header.to_node, header.to_port } };
 
-		qrtr_out_packet(QRTR_RESUME_TX, header.to_port, header.from_node, header.from_port, &resume, sizeof(resume));
+		qrtr_out_packet(QRTR_RESUME_TX, QRTR_CONTROL, header.from_node, QRTR_CONTROL, &resume, sizeof(resume));
+	}
+	if (header.type == QRTR_DATA && hakios_bb_bridge_qrtr(header.to_port, header.from_node, header.from_port,
+	    data + at, header.size)) {
+		return;
 	}
 	if (header.to_port == QRTR_CONTROL || header.type == QRTR_HELLO || header.type == QRTR_BYE ||
 	    header.type == QRTR_NEW_SERVER || header.type == QRTR_DEL_SERVER || header.type == QRTR_NEW_LOOKUP) {
@@ -4088,6 +4104,78 @@ qrtr_close(struct hakios_qrtr_port *port)
 }
 
 static const struct hakios_qrtr_ops qrtr_ops = { .open = qrtr_open, .send = qrtr_send, .lookup = qrtr_lookup, .close = qrtr_close };
+
+/* CommCenter bridge's raw QRTR endpoint: bridge client ports (0x4300..) on this node (QRTR_US). */
+int
+hakios_mpss_bb_send_qrtr(uint32_t local_port, uint32_t node, uint32_t port, const void *body, uint32_t size)
+{
+	uint32_t from = local_port == 0xfffeu ? QRTR_CONTROL : local_port;
+	uint32_t to_p = port == 0xfffeu ? QRTR_CONTROL : port;
+	uint32_t to_n = node == 0xffffu ? ~0u : node;
+
+	if (!glink.channel[CHANNEL_QRTR].open) {
+		return ENXIO;
+	}
+	if (size == 0 || size > HAKIOS_QRTR_MAX || body == NULL) {
+		return EMSGSIZE;
+	}
+	return qrtr_out_packet(QRTR_DATA, from, to_n, to_p, body, size);
+}
+
+void
+hakios_mpss_bb_release_client(uint32_t local_port)
+{
+	struct qrtr_control gone = { .command = QRTR_DEL_CLIENT, .words = { QRTR_US, local_port } };
+
+	if (local_port < 0x4300u || local_port >= 0x4300u + 96u) {
+		return;
+	}
+	if (qrtr_peer != 0 && glink.channel[CHANNEL_QRTR].open) {
+		qrtr_out_packet(QRTR_DEL_CLIENT, local_port, qrtr_peer, QRTR_CONTROL, &gone, sizeof(gone));
+	}
+}
+
+int
+hakios_mpss_bb_announce(uint32_t service, uint32_t version, uint32_t instance, uint32_t port)
+{
+	uint32_t vi = (version & 0xffu) | (instance << 8);
+	int slot = -1;
+	uint32_t node;
+
+	lck_mtx_lock(&qrtr_lock);
+	for (unsigned i = 0; i < sizeof(our_servers) / sizeof(our_servers[0]); i++) {
+		if (our_servers[i].port != 0 && our_servers[i].service == service &&
+		    our_servers[i].instance == vi && our_servers[i].port == port) {
+			slot = (int)i;
+			break;
+		}
+		if (our_servers[i].port == 0 && slot < 0) {
+			slot = (int)i;
+		}
+	}
+	if (slot >= 0) {
+		our_servers[slot].service = service;
+		our_servers[slot].instance = vi;
+		our_servers[slot].port = port;
+	}
+	node = qrtr_peer;
+	lck_mtx_unlock(&qrtr_lock);
+	if (slot < 0) {
+		return ENOSPC;
+	}
+	if (glink.channel[CHANNEL_QRTR].open) {
+		qrtr_announce(node, (unsigned)slot, false);
+		printf("mpss: qrtr: host service %u (%#x), vi %#x, port %#x announced to node %u (slot %d)\n",
+		    service, service, vi, port, node, slot);
+	} else {
+		printf("mpss: qrtr: host service %u (%#x), vi %#x, port %#x queued for hello (slot %d)\n",
+		    service, service, vi, port, slot);
+	}
+	return 0;
+}
+
+static int bb_bridge_mode = 1;
+static bool bb_bridge_ready_called;
 
 /* The modem's QRTR for the rest of the kernel: NULL until the link is up (sys/board/qrtr.h). */
 const struct hakios_qrtr_ops *
@@ -6531,7 +6619,7 @@ wds_server(__unused void *context, bool arrived, uint32_t service, __unused uint
 static void
 wds_open(void)
 {
-	if (wds_port == NULL && !data_off()) {
+	if (wds_port == NULL && !data_wds_off()) {
 		wds_port = qrtr_open(wds_receive, wds_server, NULL);
 		if (wds_port != NULL) {
 			qrtr_lookup(wds_port, QMI_WDS, 0, 0);
@@ -7349,7 +7437,11 @@ step_nas(void)
 		return false;
 	}
 	nas_opened = true;
-	wms_open();
+	if (!option("modem_wms_off")) {
+		wms_open();
+	} else {
+		tell("mpss: wms: off by boot argument modem_wms_off\n");
+	}
 	if (hakios_loc_client_open(&loc, &qrtr_ops, loc_changed, NULL) == 0) {
 		loc_opened = true;
 	} else {
@@ -7359,6 +7451,29 @@ step_nas(void)
 		sim_probe_open();
 	}
 	wds_open();
+	PE_parse_boot_argn("modem_bb_bridge", &bb_bridge_mode, sizeof(bb_bridge_mode));
+	if (bb_bridge_mode != 0) {
+		uint32_t have[64][4];
+		unsigned nhave = 0;
+
+		hakios_bb_bridge_start();
+		lck_mtx_lock(&qrtr_lock);
+		for (unsigned i = 0; i < sizeof(qrtr_servers) / sizeof(qrtr_servers[0]) && nhave < 64; i++) {
+			if (!qrtr_servers[i].there || qrtr_servers[i].port == 0) {
+				continue;
+			}
+			have[nhave][0] = qrtr_servers[i].service;
+			have[nhave][1] = qrtr_servers[i].instance;
+			have[nhave][2] = qrtr_servers[i].node;
+			have[nhave][3] = qrtr_servers[i].port;
+			nhave++;
+		}
+		lck_mtx_unlock(&qrtr_lock);
+		for (unsigned i = 0; i < nhave; i++) {
+			hakios_bb_bridge_server(have[i][0], have[i][1], have[i][2], have[i][3], 1);
+		}
+		printf("mpss: CommCenter QRTR bridge started with %u known services\n", nhave);
+	}
 	began = now_us();
 	while (now_us() - began < wait_seconds * 1000000ull) {
 		if (online && !is_online && dms_port_number != 0 && now_us() - asked_online > 5000000ull) {
@@ -7405,7 +7520,7 @@ step_nas(void)
 				tell("mpss: nas: registered; the data session is given up to %u s to come up\n", data_wait);
 			}
 			/* stay in the loop until the data session is up or the data deadline passes */
-			if (wds_up || data_off() || now_us() > data_deadline) {
+			if (wds_up || data_wds_off() || now_us() > data_deadline) {
 				break;
 			}
 		}
@@ -7432,6 +7547,10 @@ step_nas(void)
 	    nas_changes, registered ? "REGISTERED WITH A NETWORK" : nas.state.registered ? "registered" : "not registered",
 	    nas.state.has_signal ? "" : "none read, ", nas.state.has_signal ? nas.state.dbm : 0, radio_name(nas.state.radio_interface),
 	    nas.state.bars);
+	if (bb_bridge_mode != 0 && nas.connected && !bb_bridge_ready_called) {
+		bb_bridge_ready_called = true;
+		hakios_bb_bridge_ready();
+	}
 	return nas.connected;
 }
 
@@ -7494,6 +7613,7 @@ loc_changed(__unused void *context, const struct hakios_loc_state *state)
 {
 	static uint32_t told_reports;
 	static int32_t told_engine = -1, told_error;
+	static uint32_t told_err_msg;
 
 	lck_mtx_lock(&gnss_lock);
 	gnss_fix = state->fix;
@@ -7503,9 +7623,33 @@ loc_changed(__unused void *context, const struct hakios_loc_state *state)
 		told_engine = state->engine;
 		printf("loc: the GNSS engine is %s\n", state->engine == 1 ? "ON" : state->engine == 2 ? "off" : "?");
 	}
-	if (state->last_error != told_error) {
+	if (state->last_error != told_error || state->last_error_msg != told_err_msg) {
 		told_error = state->last_error;
-		printf("loc: a request was refused: QMI error %d\n", state->last_error);
+		told_err_msg = state->last_error_msg;
+		if (state->last_error != 0) {
+			printf("loc: request 0x%04x refused with QMI error %d\n", state->last_error_msg, state->last_error);
+		}
+	}
+	{
+		static uint8_t told_sup[32];
+		static uint32_t told_sup_known, told_sup_len;
+		if (state->supported_known != told_sup_known || (state->supported_known &&
+		    (memcmp(state->supported, told_sup, sizeof(told_sup)) != 0 || state->supported_len != told_sup_len))) {
+			uint32_t len = state->supported_len;
+			if (len > 16u) len = 16u;
+			told_sup_known = state->supported_known;
+			told_sup_len = state->supported_len;
+			memcpy(told_sup, state->supported, sizeof(told_sup));
+			printf("loc: supported messages (%u bytes): 0x21=%u 0x22=%u 0x35=%u 0xa7=%u 0x38=%u 0x39=%u 0x4a=%u\n",
+			    state->supported_len,
+			    len > 0x21 / 8 ? (state->supported[0x21 / 8] >> (0x21 % 8)) & 1u : 0,
+			    len > 0x22 / 8 ? (state->supported[0x22 / 8] >> (0x22 % 8)) & 1u : 0,
+			    len > 0x35 / 8 ? (state->supported[0x35 / 8] >> (0x35 % 8)) & 1u : 0,
+			    len > 0xa7 / 8 ? (state->supported[0xa7 / 8] >> (0xa7 % 8)) & 1u : 0,
+			    len > 0x38 / 8 ? (state->supported[0x38 / 8] >> (0x38 % 8)) & 1u : 0,
+			    len > 0x39 / 8 ? (state->supported[0x39 / 8] >> (0x39 % 8)) & 1u : 0,
+			    len > 0x4a / 8 ? (state->supported[0x4a / 8] >> (0x4a % 8)) & 1u : 0);
+		}
 	}
 	{
 		static int32_t told_mode = -1, told_position = -1, told_time = -1;
@@ -7541,6 +7685,8 @@ loc_changed(__unused void *context, const struct hakios_loc_state *state)
 		const struct hakios_loc_xtra *x = &state->xtra;
 
 		if (x->parts_taken != told_taken || x->part_number != told_part || x->part_status != told_part_status) {
+			printf("loc: XTRA part %u status %d (parts taken %u, refused %u, last refused QMI error %d)\n",
+			    x->part_number, x->part_status, x->parts_taken, x->refused, x->refused_error);
 			told_taken = x->parts_taken;
 			told_part = x->part_number;
 			told_part_status = x->part_status;
@@ -7568,10 +7714,11 @@ loc_changed(__unused void *context, const struct hakios_loc_state *state)
 		    state->reports, state->fix.session_status, state->fix.valid ? "A POSITION" : "no position", state->fix.satellites,
 		    state->technology, state->fixes);
 	}
+	gnss_poke = true;   /* let the session step machine react to this packet right away */
 }
 
 /* XTRA's part of gnss_advance(): the question once the service is there, and the next part of a file being given. */
-static void
+static void __unused
 gnss_xtra_advance(void)
 {
 	struct hakios_loc_xtra x;
@@ -7585,6 +7732,7 @@ gnss_xtra_advance(void)
 	lck_mtx_unlock(&gnss_lock);
 	if (!gnss_xtra_asked) {
 		gnss_xtra_asked = true;
+		(void)hakios_loc_client_supported_query(&loc);
 		(void)hakios_loc_client_xtra_query(&loc);
 	}
 	if (!have) {
@@ -7637,55 +7785,485 @@ gnss_xtra_advance(void)
 	(void)hakios_loc_client_xtra_query(&loc);       /* what the receiver has now */
 }
 
+
+extern const uint8_t *hakios_image_file(const char *dir, const char *name, uint64_t *size, int *disk_out);
+
+#define GN_MSG_INFORM_REVISION   0x0020u
+#define GN_MSG_REGISTER_EVENTS   0x0021u
+#define GN_MSG_START             0x0022u
+#define GN_MSG_SUPP_MSGS         0x001eu
+#define GN_MSG_INJECT_UTC_TIME   0x0038u
+#define GN_MSG_INJECT_POSITION   0x0039u
+#define GN_MSG_SET_ENGINE_LOCK   0x003au
+#define GN_MSG_SET_OPMODE        0x004au
+#define GN_MSG_XTRA_DATA         0x00a7u
+#define GN_MSG_ORBITS            0x0035u
+
+enum {
+	GN_P_IDLE = 0,
+	GN_P_REV,
+	GN_P_SUPP,
+	GN_P_REG,
+	GN_P_OPMODE,
+	GN_P_WAIT_OPMODE_IND,
+	GN_P_LOCK,
+	GN_P_START,
+	GN_P_TIME,
+	GN_P_XTRA,
+	GN_P_RUNNING
+};
+static uint32_t gn_phase, gn_opmode = 4;
+static uint8_t gn_session_id = 1;
+static uint16_t gn_pend_msg, gn_pend_txn;
+static uint64_t gn_req_us, gn_phase_us;
+static uint32_t gn_ind_seen, gn_seen_reports, gn_xtra_timeouts;
+static uint32_t gn_xtra_part_cur, gn_xtra_parts_total, gn_xtra_fsize;
+static uint32_t gn_xtra_ind, gn_xtra_refused_before_part, gn_xtra_fail_streak;
+static bool gn_xtra_buf_loaded, gn_seed_given;
+static uint8_t *gn_xtra_fdata;
+static uint16_t gn_xtra_msg_id;
+
+static void
+gn_mark_pending(uint16_t msg)
+{
+	gn_pend_msg = msg;
+	gn_pend_txn = loc.transaction;
+	gn_req_us = now_us();
+}
+
+static void gn_send_start(void);
+static void gn_send_lock(void);
+static void gn_start_xtra_pass(void);
+
+static void
+gn_send_supp(void)
+{
+	if (hakios_loc_client_supported_query(&loc) == 0) {
+		printf("loc: GNSS GetSupportedMessages(0x1e) sent\n");
+		gn_mark_pending(GN_MSG_SUPP_MSGS);
+		gn_phase = GN_P_SUPP;
+	} else {
+		gn_phase = GN_P_IDLE;
+		gn_phase_us = now_us();
+	}
+}
+
+static void
+gn_send_reg(void)
+{
+	if (hakios_loc_client_register(&loc, 0x01a3u) == 0) {
+		printf("loc: GNSS RegisterEvents(mask 0x1a3, AFW MHAL) sent\n");
+		gn_mark_pending(GN_MSG_REGISTER_EVENTS);
+		gn_phase = GN_P_REG;
+	} else {
+		gn_phase = GN_P_IDLE;
+		gn_phase_us = now_us();
+	}
+}
+
+static void
+gn_send_opmode(void)
+{
+	if (hakios_loc_client_set_opmode(&loc, gn_opmode) == 0) {
+		printf("loc: GNSS SetOperationMode(%u) sent\n", gn_opmode);
+		gn_mark_pending(GN_MSG_SET_OPMODE);
+		gn_phase = GN_P_OPMODE;
+	} else {
+		gn_phase = GN_P_IDLE;
+		gn_phase_us = now_us();
+	}
+}
+
+static void
+gn_send_lock(void)
+{
+	if (hakios_loc_client_engine_lock(&loc, 1) == 0) {
+		printf("loc: GNSS SetEngineLock(unlock 1) sent\n");
+		gn_mark_pending(GN_MSG_SET_ENGINE_LOCK);
+		gn_phase = GN_P_LOCK;
+	} else {
+		gn_send_start();
+	}
+}
+
+static void
+gn_send_start(void)
+{
+	if (hakios_loc_client_start_step(&loc, gn_session_id) == 0) {
+		printf("loc: GNSS Start(session %u, opmode %u, high acc 3, intermediate 1) sent\n", gn_session_id, gn_opmode);
+		gn_mark_pending(GN_MSG_START);
+		gn_phase = GN_P_START;
+	} else {
+		gn_phase = GN_P_IDLE;
+		gn_phase_us = now_us();
+	}
+}
+
+static void
+gn_send_time_once(void)
+{
+	clock_sec_t secs = 0;
+	clock_usec_t usecs = 0;
+	struct hakios_gnss_hint hint;
+
+	clock_get_calendar_microtime(&secs, &usecs);
+	if (secs <= 1735689600) {
+		gn_phase = GN_P_XTRA;
+		return;
+	}
+	memset(&hint, 0, sizeof hint);
+	hint.version = 1;
+	hint.kind = HAKIOS_GNSS_HINT_TIME;
+	hint.utc_ms = (int64_t)((uint64_t)secs * 1000ull + (uint64_t)usecs / 1000ull);
+	hint.unc_ms = 3000;
+	if (hakios_loc_client_hint(&loc, &hint) == 0) {
+		printf("loc: GNSS INJECT_UTC_TIME sent (%llu ms)\n", (unsigned long long)hint.utc_ms);
+		gn_mark_pending(GN_MSG_INJECT_UTC_TIME);
+		gn_phase = GN_P_TIME;
+	} else {
+		gn_phase = GN_P_XTRA;
+	}
+}
+
+static void
+gn_start_xtra_pass(void)
+{
+	int forced_msg = 0;
+	uint32_t bits_a7 = 0, bits_35 = 0;
+
+	gn_xtra_part_cur = 0;
+	gn_xtra_fail_streak = 0;
+	gn_xtra_timeouts = 0;
+	if (gn_xtra_fdata != NULL && gn_xtra_fsize != 0) {
+		gn_xtra_parts_total = (gn_xtra_fsize + 1023) / 1024;
+	} else {
+		gn_xtra_parts_total = 0;
+		gn_phase = GN_P_RUNNING;
+		gn_phase_us = now_us();
+		return;
+	}
+	if (loc.state.supported_known && loc.state.supported_len > 0xa7 / 8) {
+		bits_a7 = (loc.state.supported[0xa7 / 8] >> (0xa7 % 8)) & 1u;
+		bits_35 = loc.state.supported_len > 0x35 / 8 ? ((loc.state.supported[0x35 / 8] >> (0x35 % 8)) & 1u) : 0u;
+	}
+	if (PE_parse_boot_argn("loc_xtra_msg", &forced_msg, sizeof(forced_msg)) && (forced_msg == 0x35 || forced_msg == 0xa7)) {
+		gn_xtra_msg_id = (uint16_t)forced_msg;
+	} else if (bits_a7) {
+		gn_xtra_msg_id = GN_MSG_XTRA_DATA;
+	} else {
+		gn_xtra_msg_id = GN_MSG_ORBITS;
+	}
+	printf("loc: GNSS local XTRA %u bytes in %u parts, message 0x%04x (bitmask len %u: 0x35=%u 0xa7=%u)\n",
+	    gn_xtra_fsize, gn_xtra_parts_total, gn_xtra_msg_id, loc.state.supported_len, bits_35, bits_a7);
+	gn_phase = GN_P_XTRA;
+}
+
+static uint32_t gn_xtra_req_seen;
+
+static void
+gn_finish_xtra_pass(const char *why)
+{
+	printf("loc: GNSS XTRA pass end (%s): sent %u of %u parts to 0x%04x, refused +%u (timeouts %u)\n",
+	    why, gn_xtra_part_cur, gn_xtra_parts_total, gn_xtra_msg_id,
+	    loc.state.xtra.refused >= gn_xtra_refused_before_part ? loc.state.xtra.refused - gn_xtra_refused_before_part : 0,
+	    gn_xtra_timeouts);
+	gn_xtra_part_cur = 0;   /* keep gn_xtra_fdata cached: never freed (hakios_image_file in-place/cached memory) */
+	gn_xtra_req_seen = loc.state.xtra.requests;
+	gn_phase = GN_P_RUNNING;
+	gn_phase_us = now_us();
+}
+
+static void
+gn_xtra_begin_or_step(void)
+{
+	if (gn_xtra_part_cur >= gn_xtra_parts_total) {
+		gn_finish_xtra_pass("all parts sent");
+		return;
+	}
+	{
+		uint32_t part = gn_xtra_part_cur + 1;
+		uint32_t off = gn_xtra_part_cur * 1024;
+		uint32_t n = gn_xtra_fsize - off < 1024 ? gn_xtra_fsize - off : 1024;
+
+		if (hakios_loc_client_xtra_part_to(&loc, gn_xtra_msg_id, gn_xtra_fsize, (uint16_t)gn_xtra_parts_total,
+		    (uint16_t)part, gn_xtra_fdata + off, (uint16_t)n) == 0) {
+			gn_xtra_part_cur++;
+			gn_xtra_ind = loc.ind_count;
+			gn_xtra_refused_before_part = loc.state.xtra.refused;
+			gn_mark_pending(gn_xtra_msg_id);
+			gn_phase = GN_P_XTRA;
+			return;
+		}
+		gn_xtra_part_cur++;
+	}
+}
+
 static void
 gnss_advance(void)
 {
+	bool wanted = gnss_wanted || now_us() < gnss_linger_until;
+
 	if (!loc_opened || !loc.connected) {
+		gn_phase = GN_P_IDLE;
+		gn_pend_msg = 0;
+		loc.running = false;
 		gnss_xtra_asked = false;
+		gn_xtra_part_cur = 0;
 		return;
 	}
-	gnss_xtra_advance();
-	{
-		struct hakios_gnss_hint position, time;
-		bool give_position, give_time;
 
-		lck_mtx_lock(&gnss_lock);
-		position = gnss_hint_position;
-		time = gnss_hint_time;
-		give_position = gnss_hint_position_pending;
-		give_time = gnss_hint_time_pending;
-		gnss_hint_position_pending = gnss_hint_time_pending = false;
-		lck_mtx_unlock(&gnss_lock);
-		/* (no coordinates in the log) */
-		if (give_time) {
-			int error = hakios_loc_client_hint(&loc, &time);
-			printf("loc: the time is given to the receiver (to %u ms): %s\n", time.unc_ms, error == 0 ? "sent" : "NOT SENT");
+	if (gn_pend_msg != 0) {
+		uint64_t timeout_us = gn_phase == GN_P_XTRA ? 600000ull : 3000000ull;
+
+		if (gn_phase == GN_P_XTRA && loc.ind_count != gn_xtra_ind && loc.last_ind_msg == gn_xtra_msg_id) {
+			gn_pend_msg = 0;
+			if (loc.state.xtra.refused > gn_xtra_refused_before_part) {
+				gn_xtra_fail_streak++;
+			} else {
+				gn_xtra_fail_streak = 0;
+			}
+			if (loc.state.xtra.part_status != 0 && loc.state.xtra.part_number != 0) {
+				gn_xtra_fail_streak++;
+			}
+			if (gn_xtra_fail_streak >= 3) {
+				gn_finish_xtra_pass("refused parts");
+				return;
+			}
+			gn_xtra_begin_or_step();
+			return;
 		}
-		if (give_position) {
-			int error = hakios_loc_client_hint(&loc, &position);
-			printf("loc: a rough position is given to the receiver (from %s, to %u m): %s\n",
-			    position.source == HAKIOS_GNSS_HINT_FROM_WIFI ? "Wi-Fi" : "elsewhere", float_bits_whole(position.hacc),
-			    error == 0 ? "sent" : "NOT SENT");
+
+		if (loc.last_resp_msg == gn_pend_msg && loc.last_resp_txn == gn_pend_txn) {
+			bool ok = loc.last_resp_ok != 0;
+
+			gn_pend_msg = 0;
+			switch (gn_phase) {
+			case GN_P_REV:
+				gn_send_supp();
+				break;
+			case GN_P_SUPP:
+				gn_send_reg();
+				break;
+			case GN_P_REG:
+				if (ok) {
+					gn_send_opmode();
+				} else {
+					printf("loc: GNSS RegisterEvents REFUSED (err %d); retry in 3 s\n", loc.state.last_error);
+					gn_phase = GN_P_IDLE;
+					gn_phase_us = now_us();
+				}
+				break;
+			case GN_P_OPMODE:
+				if (ok) {
+					gn_ind_seen = loc.ind_count;
+					gn_phase_us = now_us();
+					gn_phase = GN_P_WAIT_OPMODE_IND;
+				} else {
+					printf("loc: GNSS SetOperationMode refused (err %d); trying lock + Start anyway\n", loc.state.last_error);
+					gn_send_lock();
+				}
+				break;
+			case GN_P_LOCK:
+				printf("loc: GNSS SetEngineLock %s (err %d)\n", ok ? "taken" : "refused", ok ? 0 : loc.state.last_error);
+				gn_send_start();
+				break;
+			case GN_P_START:
+				if (ok) {
+					printf("loc: GNSS START CONFIRMED by modem: session running (session id %u, opmode %u)\n",
+					    gn_session_id, gn_opmode);
+					gn_send_time_once();
+				} else if (gn_opmode == 4) {
+					printf("loc: GNSS Start in standalone REFUSED (err %d); falling back to opmode 1 (default)\n",
+					    loc.state.last_error);
+					gn_opmode = 1;
+					gn_send_opmode();
+				} else {
+					printf("loc: GNSS Start REFUSED (err %d); retry in 3 s\n", loc.state.last_error);
+					gn_phase = GN_P_IDLE;
+					gn_phase_us = now_us();
+				}
+				break;
+			case GN_P_TIME:
+				if (gn_xtra_fdata != NULL) {
+				gn_start_xtra_pass();
+			} else {
+				gn_phase = GN_P_XTRA;
+			}
+				break;
+			case GN_P_XTRA:
+				if (loc.state.xtra.refused > gn_xtra_refused_before_part) {
+					gn_xtra_fail_streak++;
+				} else {
+					gn_xtra_fail_streak = 0;
+				}
+				if (gn_xtra_fail_streak >= 3) {
+					gn_finish_xtra_pass("refused responses");
+					return;
+				}
+				gn_xtra_begin_or_step();
+				return;
+			default:
+				break;
+			}
+			return;
 		}
+		if (now_us() - gn_req_us > timeout_us) {
+			if (gn_phase != GN_P_XTRA) {
+				printf("loc: GNSS no response to 0x%04x in %llu s (phase %u): advancing\n", gn_pend_msg,
+				    (unsigned long long)(timeout_us / 1000000ull), gn_phase);
+			} else {
+				gn_xtra_timeouts++;
+			}
+			gn_pend_msg = 0;
+			switch (gn_phase) {
+			case GN_P_REV:
+				gn_send_supp();
+				break;
+			case GN_P_SUPP:
+				gn_send_reg();
+				break;
+			case GN_P_REG:
+			case GN_P_START:
+				loc.running = false;
+				gn_phase = GN_P_IDLE;
+				gn_phase_us = now_us();
+				break;
+			case GN_P_OPMODE:
+				gn_send_lock();
+				break;
+			case GN_P_LOCK:
+				gn_send_start();
+				break;
+			case GN_P_TIME:
+				if (gn_xtra_fdata != NULL) {
+				gn_start_xtra_pass();
+			} else {
+				gn_phase = GN_P_XTRA;
+			}
+				break;
+			default:
+				break;
+			}
+		}
+		return;
 	}
-	bool wanted = gnss_wanted || now_us() < gnss_linger_until;
-	if (wanted && !loc.running) {
-		/* the system's time is what the receiver needs first to lock on: give it before the session starts */
-		clock_sec_t sec = 0;
-		clock_usec_t usec = 0;
-		struct hakios_gnss_hint time = { .version = 1, .kind = HAKIOS_GNSS_HINT_TIME };
 
-		clock_get_calendar_microtime(&sec, &usec);
-		time.utc_ms = (int64_t)sec * 1000 + usec / 1000;
-		time.unc_ms = 100;
-		int told = hakios_loc_client_hint(&loc, &time);
-		printf("loc: the system time is given to the receiver (%lld ms): %s\n", (long long)time.utc_ms,
-		    told == 0 ? "sent" : "NOT SENT");
-		int error = hakios_loc_client_start(&loc);
-		printf("loc: a session is asked for: %s\n", error == 0 ? "started" : "the request could not be sent");
-	} else if (!wanted && loc.running) {
-		(void)hakios_loc_client_stop(&loc);
-		printf("loc: the session is stopped\n");
+	switch (gn_phase) {
+	case GN_P_IDLE:
+		if (wanted && now_us() - gn_phase_us >= 3ull * 1000 * 1000) {
+			gn_session_id = 1;
+			gn_opmode = 4;
+			gn_seen_reports = loc.state.reports;
+			gn_xtra_timeouts = 0;
+			gn_xtra_part_cur = gn_xtra_parts_total = 0;
+			gn_seed_given = false;
+			if (hakios_loc_client_inform_revision(&loc) == 0) {
+				printf("loc: GNSS INFORM_CLIENT_REVISION(2) sent\n");
+				gn_mark_pending(GN_MSG_INFORM_REVISION);
+				gn_phase = GN_P_REV;
+			} else {
+				gn_phase_us = now_us();
+			}
+		}
+		break;
+	case GN_P_XTRA:
+		if (!gn_xtra_buf_loaded) {
+			uint64_t sz = 0;
+			const uint8_t *data = hakios_image_file("etc", "xtra3.bin", &sz, NULL);
+
+			gn_xtra_buf_loaded = true;
+			if (data != NULL && sz > 0 && sz <= GNSS_XTRA_MAX) {
+				gn_xtra_fdata = (uint8_t *)data;   /* owned by image.c / in-place APFS map: NEVER kfree_data */
+				gn_xtra_fsize = (uint32_t)sz;
+			} else {
+				printf("loc: GNSS local /etc/xtra3.bin unreadable (%p, %llu) — skipping XTRA\n", data, (unsigned long long)sz);
+				gn_xtra_fdata = NULL;
+				gn_xtra_fsize = 0;
+			}
+			gn_start_xtra_pass();
+			break;
+		}
+		gn_xtra_begin_or_step();
+		break;
+	case GN_P_WAIT_OPMODE_IND:
+		if ((loc.ind_count != gn_ind_seen && loc.last_ind_msg == GN_MSG_SET_OPMODE) ||
+		    now_us() - gn_phase_us >= 2ull * 1000 * 1000) {
+			gn_send_lock();
+		}
+		break;
+	case GN_P_RUNNING:
+		if (loc.running && gn_xtra_fdata != NULL && gn_xtra_fsize != 0 && loc.state.xtra.requests != gn_xtra_req_seen) {
+			printf("loc: GNSS modem asked for predicted orbits (0x29): re-injecting local XTRA\n");
+			gn_start_xtra_pass();
+			break;
+		}
+		if (loc.running && !gn_seed_given && loc.state.reports >= 2 && loc.state.fix.lat != 0 && loc.state.fix.lon != 0) {
+			struct hakios_gnss_hint sh;
+
+			gn_seed_given = true;
+			memset(&sh, 0, sizeof sh);
+			sh.version = 1;
+			sh.kind = HAKIOS_GNSS_HINT_POSITION;
+			sh.lat = loc.state.fix.lat;
+			sh.lon = loc.state.fix.lon;
+			uint32_t hb = loc.state.fix.hacc;
+			/* non-positive, NaN/Inf or absurd (>100 km) cell uncertainty is no seed: 10 km is coarse enough */
+			if (hb == 0 || (hb & 0x80000000u) || hb >= 0x47c35000u) hb = 0x461c4000u;
+			sh.hacc = hb;
+			sh.source = HAKIOS_GNSS_HINT_FROM_OTHER;
+			sh.utc_ms = loc.state.fix.utc_ms > 0 ? loc.state.fix.utc_ms : 0;
+			if (hakios_loc_client_hint(&loc, &sh) == 0) {
+				printf("loc: GNSS INJECT_POSITION seed sent (coarse cell position, hacc bits %#x)\n", sh.hacc);
+				gn_mark_pending(GN_MSG_INJECT_POSITION);
+				break;
+			}
+		}
+		if (!wanted && loc.running) {
+			(void)hakios_loc_client_stop(&loc);
+			gn_phase = GN_P_IDLE;
+			gn_phase_us = now_us();
+			printf("loc: GNSS session stopped (not wanted)\n");
+			break;
+		}
+		if (loc.running && loc.state.reports != gn_seen_reports) {
+			uint32_t st = loc.state.fix.session_status;
+
+			gn_seen_reports = loc.state.reports;
+			if (st == 3 && now_us() - gn_phase_us >= 2ull * 1000 * 1000) {
+				gn_phase_us = now_us();
+				printf("loc: GNSS session ended in a timeout (status 3): START again\n");
+				gn_send_start();
+				break;
+			} else if (st == 7 && now_us() - gn_phase_us >= 2ull * 1000 * 1000) {
+				gn_phase_us = now_us();
+				printf("loc: GNSS session reports engine locked (status 7): unlock engine again\n");
+				gn_send_lock();
+				break;
+			}
+		}
+		/* gpsd's hints (position or time) given while the session runs */
+		{
+			struct hakios_gnss_hint hint;
+			bool have = false;
+
+			lck_mtx_lock(&gnss_lock);
+			if (gnss_hint_time_pending) {
+				hint = gnss_hint_time;
+				gnss_hint_time_pending = false;
+				have = true;
+			} else if (gnss_hint_position_pending) {
+				hint = gnss_hint_position;
+				gnss_hint_position_pending = false;
+				have = true;
+			}
+			lck_mtx_unlock(&gnss_lock);
+			if (have && hakios_loc_client_hint(&loc, &hint) == 0) {
+				gn_mark_pending(hint.kind == HAKIOS_GNSS_HINT_TIME ? GN_MSG_INJECT_UTC_TIME : GN_MSG_INJECT_POSITION);
+			}
+		}
+		break;
+	default:
+		break;
 	}
 }
 
@@ -7762,7 +8340,7 @@ sysctl_gnss_inject SYSCTL_HANDLER_ARGS
 static int
 sysctl_gnss_state SYSCTL_HANDLER_ARGS
 {
-	char line[480];
+	char line[640];
 	struct hakios_loc_state s;
 	int n;
 
@@ -7772,11 +8350,11 @@ sysctl_gnss_state SYSCTL_HANDLER_ARGS
 	lck_mtx_unlock(&gnss_lock);
 	n = snprintf(line, sizeof(line), "service %s, session %s (wanted %d), engine %d, reports %u, with a position %u, "
 	    "last: status %u, %u satellites, technology %#x, valid %u; last error %d; sky %u: %u listed, %u heard, %u tracked, "
-	    "best %u dB-Hz; mode %d, position given %u (status %d), time given %u (status %d)",
+	    "best %u dB-Hz; mode %d, position given %u (status %d), time given %u (status %d); ans %u, ind %u (last %#x), ph %u",
 	    loc_opened && loc.connected ? "there" : "not there", loc.running ? "running" : "stopped", gnss_wanted, s.engine, s.reports,
 	    s.fixes, s.fix.session_status, s.fix.satellites, s.technology, s.fix.valid, s.last_error, s.sky_reports, s.sky.listed,
 	    s.sky.heard, s.sky.tracked, float_bits_whole(s.sky.best_snr), s.mode_status, s.positions_given, s.position_status,
-	    s.times_given, s.time_status);
+	    s.times_given, s.time_status, loc.answers, loc.ind_count, loc.last_ind_msg, gn_phase);
 	return SYSCTL_OUT(req, line, (size_t)n + 1);
 }
 
