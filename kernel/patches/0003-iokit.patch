@@ -75,6 +75,15 @@ diff --git a/iokit/Kernel/IOPlatformExpert.cpp b/iokit/Kernel/IOPlatformExpert.c
 diff --git a/iokit/Kernel/IOService.cpp b/iokit/Kernel/IOService.cpp
 --- a/iokit/Kernel/IOService.cpp
 +++ b/iokit/Kernel/IOService.cpp
+@@ -1230,7 +1230,7 @@ IOService::iokitDaemonLaunched(void)
+ {
+ #if !NO_KEXTD
+ 	if (!OSKext::iokitDaemonAvailable()) {
+-		panic(kIOKitDaemonName " is unavailable in this environment, but it was launched");
++		return;
+ 	}
+ 	IOServiceTrace(IOSERVICE_KEXTD_READY, 0, 0, 0, 0);
+ 	startDeferredMatches();
 @@ -5396,7 +5396,15 @@ IOService::publishHiddenMedia(IOService * parent)
  	bool                wasHiding;
  
