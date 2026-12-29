@@ -1,3 +1,4 @@
+#ifdef KERNEL
 /* SPDX-License-Identifier: BSD-2-Clause
  * q6voice passive modem path. No AP vocoder/network/timing or RTP commands.
  * All objects and route ownership belong to the serialized switch worker.
@@ -236,3 +237,5 @@ static int uva_session_start(struct uva_config config, enum umi_voice_route rout
  if (!error) UVA_LOG("START rc=0: the call's sound runs (mic=%u)\n", umi_voice_route_mic() ? 1u : 0u);
  return error;
 }
+
+#endif /* KERNEL */

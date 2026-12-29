@@ -1,3 +1,4 @@
+#ifdef KERNEL
 /* SPDX-License-Identifier: BSD-2-Clause
  * Included before apr_input(). Voice services have their own reply ownership.
  * apr_lock serializes senders; the link thread only publishes a completed reply.
@@ -138,3 +139,5 @@ umi_voice_mailbox_config(uint64_t adsp, uint64_t pcie, uint32_t *dsp_result)
  if (dsp_result != NULL) *dsp_result = 0;
  return 0;
 }
+
+#endif /* KERNEL */

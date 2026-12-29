@@ -1,3 +1,4 @@
+#ifdef KERNEL
 /* SPDX-License-Identifier: BSD-2-Clause
  * Request state: bb_lock. Firmware/route state: serialized switch worker only.
  *
@@ -324,3 +325,5 @@ done:
  UVA_LOG("%s rc=%d dsp=%u running=%u\n", error ? stage : request.active ? (uva_stage() >= 3 ? "running" : "ready") :
      "stopped", error, dsp_result, uva_session.started ? 1u : 0u);
 }
+
+#endif /* KERNEL */

@@ -366,7 +366,7 @@ diag_on_indication(const uint8_t *d, size_t length)
 		unsigned k = nonpos_said[m]++;
 		diag_tlvs_desc(tlvs, sizeof(tlvs), d, length);
 		diag_hex_bytes(hexbuf, sizeof(hexbuf), d + 7, length - 7 < 24 ? length - 7 : 24);
-		printf("loc: diag ind m=%#06x #%u len=%zu tlvs=[%s] head=%s\n", m, k + 1, length, tlvs, hexbuf);
+		printf("loc: diag ind m=0x%04x #%u len=%zu tlvs=[%s] head=%s\n", m, k + 1, length, tlvs, hexbuf);
 	}
 	if (m == LOC_SV_INFO) diag_on_sv_info(d, length);
 }
@@ -380,7 +380,7 @@ diag_on_wrong_peer(uint32_t node, uint32_t port, const void *data, size_t length
 	diag_wrong_peer++;
 	if (d[0] != 4 && d[0] != 2) return;
 	if (said < 12 || diag_wrong_peer % 200 == 0) {
-		printf("loc: diag wrong-peer node %u port %u kind %u msg %#06x len %zu (total %u)\n",
+		printf("loc: diag wrong-peer node %u port %u kind %u msg 0x%04x len %zu (total %u)\n",
 		    node, port, d[0], le16(d + 3), length, diag_wrong_peer);
 		said++;
 	}
@@ -453,7 +453,7 @@ loc_receive(void *context, uint32_t node, uint32_t port, const void *data, size_
 	if (changed < 0) {
 		static uint32_t bad_frames;
 		if (bad_frames++ < 16 && length >= 7)
-			printf("loc: diag bad frame #%u len=%zu kind=%u msg=%#06x\n", bad_frames, length,
+			printf("loc: diag bad frame #%u len=%zu kind=%u msg=0x%04x\n", bad_frames, length,
 			    ((const uint8_t *)data)[0], le16((const uint8_t *)data + 3));
 	}
 	if ((changed == 1 || (length >= 7 && ((const uint8_t *)data)[0] == 2)) && client->changed != NULL)

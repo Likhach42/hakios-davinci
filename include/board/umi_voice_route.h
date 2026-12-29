@@ -1,3 +1,4 @@
+#ifdef KERNEL
 /* SPDX-License-Identifier: BSD-2-Clause
  *
  * Davinci (Xiaomi Mi 9T, SM7150) side of the Q6Voice call audio path.
@@ -212,3 +213,5 @@ void
 umi_voice_codec_replay(void)
 {
 }
+
+#endif /* KERNEL */
