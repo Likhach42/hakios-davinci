@@ -8,7 +8,7 @@ beside the code, so the file named in each heading has the full explanation.
 - Pass them with `--boot-arg NAME=VALUE` to the boot tool, or in the loader's command line.
 - An argument that is not given leaves its feature off unless the text says otherwise: drivers of a phone's
   hardware do nothing until asked.
-- 43 arguments have no comment naming them yet and show "—".
+- 25 arguments have no comment naming them yet and show "—".
 - To document an argument, write a comment with `name=` in it next to where it is read, then run `make docs`.
 - Apple's own boot arguments (`debug=`, `serial=`, `-v` ...) work as in any XNU and are not listed.
 
@@ -327,20 +327,20 @@ beside the code, so the file named in each heading has the full explanation.
 | `cam_gain` | LINES, cam_gain=N (OV02B10: 0x22, 16 is 1x; |
 | `cam_keep_mb` | Memory in one piece for the host (cam_keep_mb, default 24: a 12-megapixel NV12 picture of cam=5, or two frames of cam=3 and cam=4 up to 12 MB each), taken now, while the system's memory still is in large pieces. |
 | `cam_mode` | table ("resN": boot-arg cam_mode=N, or the mode with the fewest pixels: the macro's 1600x1200 RAW10 on one lane at 665.6 Mbit/s, 30 frames a second; the wide one's 1920x1080 RAW10 on three C-PHY trios at 3.11 Gbit/s each, 120 frames a second); the sensor's CSIPHY, CSID-lite 0's RX from that PHY and… |
-| `cam_nobw` | — |
-| `cam_nocn` | — |
-| `cam_nokeep` | — |
+| `cam_nobw` | cam_nobw=1 skip the CAMNOC/RPMh ICC bandwidth vote (diagnostic bypass). |
+| `cam_nocn` | cam_nocn=1 skip CAMNOC/CPAS register writes (always skipped on SM7150). |
+| `cam_nokeep` | cam_nokeep=1 ignore the contiguous frame memory reserved at boot and allocate fresh. |
 | `cam_pattern` | The OV02B10's own colour bars (cam_pattern=1) are still taken for GBRG, as before: the module file says nothing of them. |
-| `cam_pwrdn` | cam_pwrdn: 1 = normal, 0 = skip power_down, 2 = 2 s pause before power_down |
+| `cam_pwrdn` | cam_pwrdn=N 1 normal power-down, 0 skip power-down, 2 wait 2 s before power-down. |
 | `cam_sensor` | cam_sensor=NAME picks one by its name in the board (the start of it, up to a dash, will do: "ultra"); without it, the board's test-sensor, and for cam=5 its darwin-sensor (the back camera; darwin-front, the front one). |
 | `cam_settle` | cam_settle=N sets it instead. |
 | `cam_shutter` | for a look in other light, written the sensor's way: cam_shutter= LINES, cam_gain=N (OV02B10: 0x22, 16 is 1x; |
-| `cam_smmu_bypass` | — |
-| `cam_smmu_catch` | — |
-| `cam_smmu_cb` | — |
-| `cam_smmu_id` | — |
+| `cam_smmu_bypass` | cam_smmu_bypass=1 program the camera SMRs as TYPE_BYPASS (no translation; diagnostic). |
+| `cam_smmu_catch` | cam_smmu_catch=1 add a catch-all SMR matching unmatched camera streams (diagnostic). |
+| `cam_smmu_cb` | cam_smmu_cb=N force SMMU context bank N for the camera domain (diagnostic). |
+| `cam_smmu_id` | cam_smmu_id=1 use identity-mapped SMMU context (U-Boot diagnostic recipe). |
 | `cam_stream` | cam_stream=1 with cam=2 on SM7150: also write the sensor's init and resN tables (cam_mode=N, default 0), stream on ("on" table), read 0x0100 back after 30 ms, then stream off and power down. |
-| `cam_tpg_stage` | cam_tpg_stage: 0 = full cam=3, 1 = after smmu_up only, 2 = trace tables around DMA |
+| `cam_tpg_stage` | cam_tpg_stage=N 0 full cam=3 test pattern, 1 stop after SMMU setup, 2 trace DMA tables. |
 | `cam_vblank` | LINES, cam_gain=N (OV02B10: 0x22, 16 is 1x; S5KHM2SD: 0x0204, 32 is 1x), cam_vblank=LINES (the frame that much longer: OV02B10 0x14/0x15; |
 
 ### `bsd/dev/board/haptic.c`
@@ -436,7 +436,7 @@ beside the code, so the file named in each heading has the full explanation.
 
 | Argument | What the source says |
 | --- | --- |
-| `loc_xtra_msg` | — |
+| `loc_xtra_msg` | loc_xtra_msg=0x35\|0xa7: force the LOC XTRA message ID (diagnostic; default follows the modem's supported bitmask) |
 | `modem` | modem_step=N performs steps 1 to N and stops; modem=1 is all of them, on a thread beside the system's start, and the modem stays on, its network state asked every two seconds. |
 | `modem_apn` | modem_apn=NAME: a session to that APN instead of the default profile. |
 | `modem_bb_bridge` | — |
@@ -628,10 +628,10 @@ beside the code, so the file named in each heading has the full explanation.
 | Argument | What the source says |
 | --- | --- |
 | `awdl` | All work is opt-in behind boot-arg awdl=1 (or wifi_awdl=1). |
-| `awdl_chan` | — |
-| `awdl_dwell_interval_ms` | — |
-| `awdl_dwell_ms` | — |
-| `awdl_tx` | — |
+| `awdl_chan` | awdl_chan=N override the social channel (6, 44 or 149; default follows the station channel, 149 at 5 GHz). |
+| `awdl_dwell_interval_ms` | awdl_dwell_interval_ms=N time between dwells in milliseconds, at least 50 (default 2000). |
+| `awdl_dwell_ms` | awdl_dwell_ms=N dwell time on the AWDL channel in milliseconds, 10..200 (default 40). |
+| `awdl_tx` | awdl_tx=0\|1 allow raw AWDL management/data TX (default 1 when AWDL is enabled). |
 | `wifi_awdl` | All work is opt-in behind boot-arg awdl=1 (or wifi_awdl=1). |
 
 ### `bsd/dev/board/cammotor.c`
@@ -700,17 +700,17 @@ beside the code, so the file named in each heading has the full explanation.
 
 | Argument | What the source says |
 | --- | --- |
-| `voice_below` | — |
-| `voice_mic` | — |
+| `voice_below` | voice_below=N amplifier attenuation floor in 1/8 dB, 96..816 (default 240). |
+| `voice_mic` | voice_mic=0 run the call downlink only, without taking the microphone. |
 
 ### `iokit/Kernel/BoardBaseband.cpp`
 
 | Argument | What the source says |
 | --- | --- |
-| `mdm_voice` | — |
-| `umi_ims` | — |
-| `umi_modem_ims` | — |
-| `umi_rtpok` | — |
+| `mdm_voice` | mdm_voice=1 force the Q6Voice call-audio switch on without /var/db/hakios-voice/on. |
+| `umi_ims` | umi_ims=1 force IMS enabled for bring-up instead of /var/db/hakios-voice/ims-on. |
+| `umi_modem_ims` | umi_modem_ims=1 force IMS route B (modem IMS) for bring-up instead of /var/db/hakios-voice/modem-ims. |
+| `umi_rtpok` | umi_rtpok=1 answer IMS RTP session-lifecycle requests (0x27..0x2f). |
 | `umi_vops` | With umi_vops=1 -- off unless the boot argument says so -- the bridge rewrites that one value byte to 1 in its own copy of the frame on the way to iOS (cbq_from_modem's copy, not the modem's SDU). |
 
 ### `iokit/Kernel/IOUserClient.cpp`

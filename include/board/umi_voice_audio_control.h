@@ -15,6 +15,12 @@
  * Log lines: "voice-audio: <stage> rc=<errno> dsp=<DSP status> running=<0|1>" (hakios_tl), the APR's
  * "voice-audio: apr send/result ..." (hakios.adsp.c) and the sound's "voice-audio: owner/route/mic ..." lines.
  */
+/* Call-sound boot args:
+ * voice_audio=N       0/absent off, 1 mailbox only, 2 mailbox + passive MVM/CVS sessions, 3 full call sound.
+ * voice_route=0|1     0 receiver, 1 speaker (fallback when voice_route_ios is not set).
+ * voice_route_ios=1   follow InCallService's route selection during a call.
+ * voice_volume=P      call downlink volume 0..100 (default 70).
+ */
 #include <sys/errno.h>
 #include <sys/uio.h>
 #include <sys/kauth.h>

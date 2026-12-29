@@ -7946,6 +7946,7 @@ gn_start_xtra_pass(void)
 		bits_a7 = (loc.state.supported[0xa7 / 8] >> (0xa7 % 8)) & 1u;
 		bits_35 = loc.state.supported_len > 0x35 / 8 ? ((loc.state.supported[0x35 / 8] >> (0x35 % 8)) & 1u) : 0u;
 	}
+	/* loc_xtra_msg=0x35|0xa7: force the LOC XTRA message ID (diagnostic; default follows the modem's supported bitmask) */
 	if (PE_parse_boot_argn("loc_xtra_msg", &forced_msg, sizeof(forced_msg)) && (forced_msg == 0x35 || forced_msg == 0xa7)) {
 		gn_xtra_msg_id = (uint16_t)forced_msg;
 	} else if (bits_a7) {

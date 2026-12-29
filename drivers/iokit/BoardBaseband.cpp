@@ -183,6 +183,14 @@ static uint32_t bb_now_ms(void)
 extern "C" void hakios_tl(const char * format, ...) __printflike(1, 2);
 static thread_call_t voice_switch_call;
 static bool voice_switch_wanted, voice_forced;
+/*
+ * Modem/IMS boot args:
+ * umi_vops=1          log NAS voice-over-packet status indications (diagnostic).
+ * mdm_voice=1         force the Q6Voice call-audio switch on without /var/db/hakios-voice/on.
+ * umi_rtpok=1         answer IMS RTP session-lifecycle requests (0x27..0x2f).
+ * umi_ims=1           force IMS enabled for bring-up instead of /var/db/hakios-voice/ims-on.
+ * umi_modem_ims=1     force IMS route B (modem IMS) for bring-up instead of /var/db/hakios-voice/modem-ims.
+ */
 #include <sys/board/umi_voice_audio_control.h>
 
 static void

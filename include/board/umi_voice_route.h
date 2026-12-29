@@ -9,6 +9,10 @@
  * on PRIMARY_MI2S_RX (AFE port 0x1000); the earpiece codec path is not wired
  * here yet, so both receiver and speaker routes use the TFA9874 speaker.
  */
+/* Call-route boot args:
+ * voice_mic=0         run the call downlink only, without taking the microphone.
+ * voice_below=N       amplifier attenuation floor in 1/8 dB, 96..816 (default 240).
+ */
 #include <sys/errno.h>
 #include <sys/board/umi_voice_audio.h>
 

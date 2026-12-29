@@ -5,6 +5,13 @@
  * this file owns the AWDL protocol state/interface (awdl0) and asks the lx layer for
  * raw 802.11 management/data transmit and off-channel dwells through lx_awdl_*().
  * All work is opt-in behind boot-arg awdl=1 (or wifi_awdl=1).
+ *
+ * Boot args (all off unless awdl=1 or wifi_awdl=1 is given):
+ *   awdl=1 or wifi_awdl=1  enable the software AWDL interface awdl0 and its Apple80211 P2P capabilities.
+ *   awdl_tx=0|1            allow raw AWDL management/data TX (default 1 when AWDL is enabled).
+ *   awdl_chan=N            override the social channel (6, 44 or 149; default follows the station channel, 149 at 5 GHz).
+ *   awdl_dwell_ms=N        dwell time on the AWDL channel in milliseconds, 10..200 (default 40).
+ *   awdl_dwell_interval_ms=N  time between dwells in milliseconds, at least 50 (default 2000).
  */
 #include <sys/param.h>
 #include <sys/systm.h>

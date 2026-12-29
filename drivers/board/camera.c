@@ -95,6 +95,18 @@
  * CSID-lite 0, IFE-lite 0, one match register and context of the SMMU) are written the same way, read back
  * where they keep what they are given, and taken back in the reverse order.
  */
+/* Camera bring-up and tuning boot args:
+ * cam_nobw=1          skip the CAMNOC/RPMh ICC bandwidth vote (diagnostic bypass).
+ * cam_nocn=1          skip CAMNOC/CPAS register writes (always skipped on SM7150).
+ * cam_nokeep=1        ignore the contiguous frame memory reserved at boot and allocate fresh.
+ * cam_pwrdn=N         1 normal power-down, 0 skip power-down, 2 wait 2 s before power-down.
+ * cam_smmu_bypass=1   program the camera SMRs as TYPE_BYPASS (no translation; diagnostic).
+ * cam_smmu_catch=1    add a catch-all SMR matching unmatched camera streams (diagnostic).
+ * cam_smmu_cb=N       force SMMU context bank N for the camera domain (diagnostic).
+ * cam_smmu_id=1       use identity-mapped SMMU context (U-Boot diagnostic recipe).
+ * cam_tpg_stage=N     0 full cam=3 test pattern, 1 stop after SMMU setup, 2 trace DMA tables.
+ */
+
 #include <kern/clock.h>
 #include <kern/locks.h>
 #include <kern/thread.h>
