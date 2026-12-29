@@ -33,6 +33,12 @@ F:	drivers/board/guard.c
 F:	drivers/board/adsp.c
 F:	components/audio/
 F:	include/board/audio.h
+F:	include/board/alioth_call_route.h
+F:	include/board/umi_voice_audio.h
+F:	include/board/umi_voice_audio_apr.h
+F:	include/board/umi_voice_audio_control.h
+F:	include/board/umi_voice_audio_session.h
+F:	include/board/umi_voice_route.h
 T:	workbench/audio_device_test.c
 T:	workbench/audio_plugin_test.c
 T:	workbench/record_analysis_test.c
@@ -80,12 +86,14 @@ T:	workbench/bt_queue_test.c
 T:	workbench/bt_host_test.c
 T:	workbench/bt_wcn6750_test.c
 D:	Documentation/bluetooth.md
+D:	Documentation/davinci-bt.md
 D:	Documentation/drivers.md
 K:	bluetooth-wcn-uart, bluetooth-wcn6750; bt=, bt_fw=, bt_quirks=, bt_baud=, bt_nvm=, bt_nvm_file=
 
 BOARDS AND DEVICE PACKAGES
 F:	arch/arm64/boot/dts/
 F:	tools/boards.py
+F:	Documentation/davinci*.md
 F:	tools/boardfile.py
 F:	tools/devicetree.py
 F:	tools/device.py
@@ -118,13 +126,17 @@ K:	buttons-pmic; buttons=
 
 CAMERA AND FLASHLIGHT
 F:	drivers/board/camera.c
+F:	drivers/board/cammotor.c
 F:	drivers/board/torch.c
 F:	components/camera/
 F:	include/board/camera.h
+F:	include/board/cammotor.h
 T:	workbench/camera_device_test.c
 T:	workbench/camera_driver_test.c
 T:	workbench/camera_isp_test.c
 T:	workbench/camera_wiring_test.c
+T:	workbench/camera_sm7150_test.c
+D:	Documentation/davinci-camera.md
 T:	workbench/torch_driver_test.c
 K:	camera-sm7325, torch-pm8350c; cam=, torch=
 
@@ -162,6 +174,7 @@ DEFCONFIGS AND BOOT ARGUMENTS
 F:	arch/arm64/configs/
 F:	tools/defconfig.py
 F:	tools/bootargs.py
+F:	Documentation/boot-args.md
 F:	samples/my_defconfig
 T:	make docs-check
 T:	workbench/bootargs_test.py
@@ -271,6 +284,24 @@ F:	drivers/board/nas.c
 F:	drivers/board/cell.c
 F:	drivers/board/ipa.c
 F:	drivers/board/loc.c
+F:	drivers/board/umi_ims.inc
+F:	drivers/board/umi_ims_protocol.h
+F:	drivers/board/hakios_imsrtp_abi.h
+F:	drivers/iokit/BoardBaseband.cpp
+F:	components/modem_fix/
+F:	include/board/bb_bridge.h
+F:	include/board/coachz_bb_channels.h
+F:	include/board/coachz_bb_control.h
+F:	include/board/coachz_bb_data.h
+F:	include/board/coachz_bb_pdp.h
+F:	include/board/coachz_bb_qmux.h
+F:	include/board/coachz_bb_sahara.h
+F:	include/board/hakios.uim_status.h
+F:	include/board/hakios.wds_binding.h
+F:	include/board/hakios_imsrtp_abi.h
+F:	include/board/umi_baseband.h
+F:	include/board/umi_bb_pending.h
+F:	include/board/umi_ims_protocol.h
 F:	include/board/ipa.h
 F:	include/board/loc.h
 F:	include/board/nas.h
@@ -278,6 +309,8 @@ T:	workbench/cell_driver_test.c
 T:	workbench/mpss_driver_test.c
 T:	workbench/nas_test.c
 T:	workbench/loc_xtra_test.c
+D:	Documentation/davinci-location.md
+D:	Documentation/davinci-modem.md
 T:	workbench/qmi/run.sh
 K:	mpss=; modem=; gnss
 
@@ -391,6 +424,8 @@ T:	workbench/ufs_driver_test.c
 T:	workbench/ufs_whitelist_test.c
 T:	workbench/ufs_native_read_test.c
 D:	Documentation/porting.md
+D:	Documentation/davinci-data-volume.md
+D:	Documentation/davinci-charging.md
 K:	ufs=, ufs_native=, ufs_write=, var_apfs=
 
 THE DRIVERS' COMMON PARTS
@@ -473,6 +508,9 @@ F:	drivers/board/wlfw.c
 F:	drivers/board/lx.c
 F:	drivers/board/sta.c
 F:	drivers/board/apple80211.c
+F:	drivers/board/awdl.c
+F:	drivers/board/awdl.h
+F:	drivers/board/awdl_proto.h
 F:	drivers/board/net.c
 F:	drivers/iokit/BoardWLAN.cpp
 F:	drivers/iokit/MiniIONetworkStack.cpp
@@ -488,5 +526,7 @@ T:	workbench/station_test.c
 T:	workbench/lx_test.c
 T:	workbench/lx_base_test.c
 T:	workbench/lx_wpa_test.c
+D:	Documentation/davinci-wifi.md
+D:	Documentation/davinci-awdl.md
 D:	Documentation/drivers.md
 K:	wifi-wcn6750; wifi=

@@ -19,6 +19,10 @@ Documentation in Simplified Chinese: [中文](Documentation/README.md#中文).
 
 "Seen on a phone", "runs in QEMU" and "passes the host tests" are three different things here.
 
+Ports: **Xiaomi Mi 9T (`davinci`, SM7150)** — [Documentation/davinci.md](Documentation/davinci.md)
+(audio, camera, charging, data volume, modem, Bluetooth, Wi-Fi, AWDL/AirDrop, location, USB and UI
+notes in `Documentation/davinci-*.md`).
+
 More: [booting Darwin](Documentation/darwin26-boot.md), [drivers](Documentation/drivers.md),
 [images](Documentation/images.md), [Metal and glass](Documentation/metal-glass.md).
 
