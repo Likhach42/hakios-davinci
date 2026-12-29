@@ -476,9 +476,9 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	/* what iBoot takes from the factory configuration of a real phone; fixed size fields */
 	dt_prop_padded(&w, "serial-number", unit.serial, 32);
 	dt_prop_padded(&w, "mlb-serial-number", unit.mlb, 32);
-	dt_prop_padded(&w, "model-number", "MQAC2", 32);
+	dt_prop_padded(&w, "model-number", "MGLN3", 32);
 	dt_prop_padded(&w, "region-info", "LL/A", 32);
-	dt_prop_padded(&w, "regulatory-model-number", "A1865", 32);
+	dt_prop_padded(&w, "regulatory-model-number", "A2341", 32);
 	dt_prop_u32(&w, "#address-cells", 2);
 	dt_prop_u32(&w, "#size-cells", 2);
 
@@ -525,7 +525,7 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	 */
 	static const uint8_t no_behavior[16];
 	dt_prop_u64(&w, "unique-chip-id", unit.ecid);
-	dt_prop_u32(&w, "chip-id", 0x8015);
+	dt_prop_u32(&w, "chip-id", 0x8101);
 	dt_prop_u32(&w, "board-id", 0x06);
 	dt_prop(&w, "mac-address-wifi0", unit.wifi_address, sizeof(unit.wifi_address));
 	dt_prop(&w, "mac-address-bluetooth0", unit.bluetooth_address, sizeof(unit.bluetooth_address));
@@ -642,14 +642,18 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	 * No driver of ours matches it; the modem is the kernel's (bsd/dev/board/mpss.c).
 	 */
 	dt_begin(&w, "baseband");
-	dt_prop_str(&w, "compatible", "baseband,i19");
+	dt_prop_str(&w, "compatible", "baseband,n41");
 	dt_prop_str(&w, "device_type", "baseband");
 	dt_prop_u32(&w, "class", 3);
 	dt_prop_u32(&w, "default-options", 4);
-	dt_prop_u32(&w, "imeisv", 0x3f);
+	dt_prop_u32(&w, "imeisv", 0x37);
 	dt_prop_u32(&w, "backpowering-pin-count", 0);
 	dt_prop_u32(&w, "backpowering-alias-count", 1);
 	dt_prop_str(&w, "backpowering-alias0", "function-coredump");
+	{
+		const uint32_t bb_config[10] = { 250, 500, 0, 1000, 100, 100, 0, 0, 0, 100 };
+		dt_prop(&w, "config", bb_config, sizeof(bb_config));
+	}
 	dt_end(&w);
 
 	/* IOKit publishes its NVRAM object on this node; without it IOKit asserts. */
@@ -740,6 +744,17 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	if (camera_requested) {
 		dt_begin(&w, "isp");
 		dt_prop_u32(&w, "camera-rear", 1);
+		dt_end(&w);
+	}
+	{
+		const uint32_t bb_cfg[10] = { 250, 500, 0, 1000, 100, 100, 0, 0, 0, 100 };
+		dt_begin(&w, "baseband");
+		dt_prop_str(&w, "compatible", "baseband,n41");
+		dt_prop_str(&w, "device_type", "baseband");
+		dt_prop_u32(&w, "class", 3);
+		dt_prop_u32(&w, "default-options", 4);
+		dt_prop_u32(&w, "imeisv", 0x37);
+		dt_prop(&w, "config", bb_cfg, sizeof(bb_cfg));
 		dt_end(&w);
 	}
 	dt_begin(&w, "gic");
