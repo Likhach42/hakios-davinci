@@ -114,18 +114,18 @@ port), stock firmware under QEMU.
 
 ## What it writes to the phone's storage
 
-On a phone as it comes: nothing. The loader has three places where it writes, and each exists only
-if you made it:
+On a phone as it comes: nothing. The loader has four places where it writes, and each exists only
+when one of its explicit commands asks for it:
 
 | Where | When | The code |
 | --- | --- | --- |
 | A partition named `logdump` | After a run, its log and the kernel's, so that a run that ends in a reset leaves something. A phone without such a partition keeps the log in RAM only. | `src/logstore.c` |
 | The Darwin system image stored as an Android DSU image (`system_gsi`) | Only on `fastboot oem dsu patch OFFSET` followed by a download: into the image's own extents, read back. | `src/dsu_write.c` |
 | The port's own partition `darwin` | Only for a kernel started with `ufs_write=1`, only past what the build wrote there, and only if the partition's GPT entry is in every field the one the board file's `storage { }` gives. A board without `storage { }` has no such partition. | `src/ufs_service.c`, `src/own_partition.c` |
+| The `misc` and `boot` partitions | Only through the explicit `fastboot oem flashboot` / fastbootd commands, which write a downloaded boot image and verify it; they are never run by a plain boot. | `src/commands.c` |
 
-Nothing else calls the firmware's `write_blocks`, and `make check` fails if a fourth place appears
-without a row here. No partition table is touched, nothing is erased, and no tool in this repository
-flashes anything.
+Nothing else calls the firmware's `write_blocks`, and `make check` fails if a fifth place appears
+without a row here. No partition table is touched unless one of those explicit commands is run.
 
 Renoir is currently started by a resident USB loader from the team's working tree, which is not in this
 repository; it passes the same board name.

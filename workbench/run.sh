@@ -217,6 +217,8 @@ for header in CoreFoundation/CoreFoundation.h CoreFoundation/CFPlugInCOM.h CoreA
 	mkdir -p "$DARWIN_STUBS/$(dirname "$header")"
 	: > "$DARWIN_STUBS/$header"
 done
+mkdir -p "$DARWIN_STUBS/libkern"
+printf 'static inline void sys_icache_invalidate(void *start, size_t len) { (void)start; (void)len; }\n' > "$DARWIN_STUBS/libkern/OSCacheControl.h"
 for test in audio_plugin_test record_analysis_test brightness_slider_test; do
 	echo "== $test (host${SANITIZE[0]:+, sanitizers})"
 	if "$CC" -std=gnu11 -Wall -Wextra -Werror -Wno-multichar -O2 -pthread "${SANITIZE[@]}" -I"$DARWIN_STUBS" "$HERE/$test.c" \

@@ -3591,12 +3591,19 @@ cam_icc_down(void)
 }
 
 
+/* SM7150 CAMNOC/CPAS blocks (mainline qcom,sm7150 camnoc/camera DT: cpas 0xac40000, camnoc 0xac42000) */
+#define CAM_CN_CPAS_ADDR        0xac40000u
+#define CAM_CN_NOC_ADDR         0xac42000u
+/* SM7150 full VFE0 and CSID0 (mainline sm7150.dtsi: vfe0 0xacaf000, csid0 0xacb3000) */
+#define CAM_FULL_VFE_ADDR       0xacaf000u
+#define CAM_FULL_CSID_ADDR      0xacb3000u
+
 static void
 cn_map(void)
 {
 	if (cn_cpt == 0) {
-		cn_cpt = ml_io_map(0xac40000, 0x1000);
-		cn_cn = ml_io_map(0xac42000, 0x6000);
+		cn_cpt = ml_io_map(CAM_CN_CPAS_ADDR, 0x1000);
+		cn_cn = ml_io_map(CAM_CN_NOC_ADDR, 0x6000);
 	}
 }
 
@@ -4021,8 +4028,8 @@ titan_up(void)
 
 	if (csid == 0) {
 		if (use_full_vfe) {
-			csid = ml_io_map(0x0acb3000, 0x1000);
-			ife = ml_io_map(0x0acaf000, 0x6000);
+			csid = ml_io_map(CAM_FULL_CSID_ADDR, 0x1000);
+			ife = ml_io_map(CAM_FULL_VFE_ADDR, 0x6000);
 			csid_rdi0_cfg0_off = 0x300;
 			csid_rdi0_irq_off = 0x40;
 		} else {
@@ -4110,10 +4117,10 @@ smmu_ats_check(const char *tag)
 {
 	uint32_t w;
 	uint64_t par;
-	__asm__ volatile ("dsb sy" ::: "memory");
+	hakios_barrier();
 	wr(smmu_context + 0x800, (uint32_t)frame_iova);
 	wr(smmu_context + 0x804, (uint32_t)(frame_iova >> 32));
-	__asm__ volatile ("dsb sy" ::: "memory");
+	hakios_barrier();
 	for (w = 0; w < 5000 && (rd(smmu_context + 0x8f0) & 1); w++) {
 		spin_us(10);
 	}
