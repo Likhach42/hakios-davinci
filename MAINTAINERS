@@ -459,6 +459,9 @@ F:	tools/check-publishable.sh
 F:	tools/components.py
 F:	tools/heredoc-python.py
 F:	tools/kernel-view.sh
+F:	tools/opencore.sh
+F:	tools/package.py
+F:	boot/opencore/
 F:	tools/logcheck.py
 F:	tools/analyze-userland.sh
 F:	tools/recording.py
