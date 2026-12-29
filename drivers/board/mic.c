@@ -82,6 +82,7 @@ static LCK_MTX_DECLARE(mic_lock, &mic_lock_group);      /* what is asked for, an
 
 static uint32_t level;
 static bool running;
+static bool voice_claimed;              /* umi_voice_mic_take/release: the call's microphone owns the path */
 
 static int say(const char *format, ...) __printflike(1, 2);
 
@@ -1454,8 +1455,12 @@ dec_on(unsigned sel)
 			return false;
 		}
 	}
-	/* the gain, written again after the decimator is on ("TX_DECn Volume" 84: 0 dB) */
-	if (!put(&tx_macro, "TX_VOL_CTL: 0 dB", p.vol, get(&tx_macro, "TX_VOL_CTL", p.vol), 0xff)) {
+	/*
+	 * the gain, written after the decimator is on: "TX_DECn Volume" 84 is 0 dB; the register's
+	 * reset value 0 is -84 dB (almost mute), as the first test here showed (the microphone's
+	 * signal died from a startup pop to -57 dBFS as soon as the decimator settled)
+	 */
+	if (!put(&tx_macro, "TX_VOL_CTL: 0 dB (84)", p.vol, 84, 0xff)) {
 		return false;
 	}
 	if (bolero_version != 20) {
@@ -1963,7 +1968,8 @@ listen(bool for_darwin)
 			tap = 2;
 		}
 		/* (and the run's end, at every level: hakios_mic_dsp_down() waits for this under mic_lock) */
-		if ((for_darwin ? !darwin_wants : elapsed_ms >= mic_secs * 1000ull) || stopping || broken) {
+		if ((for_darwin ? !darwin_wants : elapsed_ms >= mic_secs * 1000ull) || stopping || broken ||
+		    __atomic_load_n(&voice_claimed, __ATOMIC_ACQUIRE)) {
 			break;
 		}
 		/*
@@ -2116,7 +2122,8 @@ path_up(void)
 		return true;
 	}
 	/* the stream and path, the port's format and start, the codec's widgets */
-	if (!(bolero_look() && codec_init() && dsp_path_on() && dsp_port_on())) {
+	if (!(bolero_look() && codec_init() &&
+	    (__atomic_load_n(&voice_claimed, __ATOMIC_ACQUIRE) || dsp_path_on()) && dsp_port_on())) {
 		return false;
 	}
 	if (adc1_used() && !dec_on(1)) {
@@ -2156,7 +2163,7 @@ for_darwin(void)
 		uint64_t began, ns;
 		bool failed, closed;
 
-		if (!darwin_wants) {
+		if (!darwin_wants || __atomic_load_n(&voice_claimed, __ATOMIC_ACQUIRE)) {
 			sleep_ms(20);
 			continue;
 		}
@@ -2164,6 +2171,10 @@ for_darwin(void)
 		if (stopping) {
 			lck_mtx_unlock(&mic_lock);
 			break;
+		}
+		if (__atomic_load_n(&voice_claimed, __ATOMIC_ACQUIRE)) {
+			lck_mtx_unlock(&mic_lock);
+			continue;
 		}
 		recordings++;
 		quiet = true;            /* (the first recording's register-by-register log is too much for the console) */
@@ -2230,6 +2241,53 @@ mic_thread(__unused void *parameter, __unused wait_result_t result)
 	running = false;
 	say("mic: done\n");
 	thread_terminate(current_thread());
+}
+
+/* ---- the call's microphone (umi_voice_route.h) ---------------------------------------------------------- */
+int
+umi_voice_mic_take(void)
+{
+	int error = 0;
+
+	if (!running || level != 4) {
+		return ENXIO;
+	}
+	__atomic_store_n(&voice_claimed, true, __ATOMIC_RELEASE);
+	lck_mtx_lock(&mic_lock);
+	broken = false;
+	quiet = true;
+	if (!path_up()) {
+		error = EIO;
+	} else {
+		sleep_ms(200);
+		if (!dec1_unmute()) {
+			error = EIO;
+		} else {
+			sleep_ms(100);
+			if (!dec1_settled()) {
+				error = EIO;
+			}
+		}
+	}
+	say("mic: the call's microphone (port 0xb037, no stream of ours): %s; last: %s\n",
+	    error ? "FAILED" : "up", last_write);
+	lck_mtx_unlock(&mic_lock);
+	return error;
+}
+
+int
+umi_voice_mic_release(void)
+{
+	if (!__atomic_load_n(&voice_claimed, __ATOMIC_ACQUIRE)) {
+		return 0;
+	}
+	lck_mtx_lock(&mic_lock);
+	undo();
+	broken = false;
+	say("mic: the call's microphone, given back\n");
+	lck_mtx_unlock(&mic_lock);
+	__atomic_store_n(&voice_claimed, false, __ATOMIC_RELEASE);
+	return 0;
 }
 
 void

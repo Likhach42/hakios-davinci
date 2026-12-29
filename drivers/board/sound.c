@@ -1093,6 +1093,8 @@ static int16_t ring[RING_FRAMES * 2];
 static volatile uint32_t ring_head, ring_tail;  /* frames: written by the sink, taken by the feeder */
 static volatile uint64_t last_sound_us;         /* when the latest write that was not silence came */
 static volatile bool feeder_runs, watcher_runs;
+static volatile bool voice_claimed;             /* umi_voice_route.h: a call owns the AFE port and amplifier */
+static bool voice_feeder_parked, voice_watcher_parked;
 static uint64_t fed_frames, silent_frames, darwin_frames, dropped_frames;
 static volatile bool cut_off;                   /* the amplifiers given up on: none of Darwin's sound goes to the DSP */
 static volatile uint32_t darwin_peak;              /* the largest sample since the amplifiers last started */
@@ -1101,6 +1103,9 @@ static volatile uint32_t darwin_peak;              /* the largest sample since t
 static uint32_t
 darwin_sink(const int16_t *frames, uint32_t count)
 {
+	if (__atomic_load_n(&voice_claimed, __ATOMIC_ACQUIRE)) {
+		return count;            /* a call owns the port: Darwin's samples are taken and let go */
+	}
 	uint32_t head = ring_head, room = RING_FRAMES - (head - ring_tail), taken = count < room ? count : room;
 	bool sound = false;
 
@@ -1222,6 +1227,27 @@ feeder_thread(__unused void *parameter, __unused wait_result_t result)
 		uint32_t back = returned, due;
 		static bool was_on;
 
+		if (__atomic_load_n(&voice_claimed, __ATOMIC_ACQUIRE)) {
+			__atomic_store_n(&voice_feeder_parked, true, __ATOMIC_RELEASE);
+			while (__atomic_load_n(&voice_claimed, __ATOMIC_ACQUIRE) && !stopping) {
+				sleep_ms(2);
+			}
+			__atomic_store_n(&voice_feeder_parked, false, __ATOMIC_RELEASE);
+			if (stopping) {
+				break;
+			}
+			returned = 0;
+			for (unsigned p = 0; p < PERIODS; p++) {
+				period_fill_darwin(p);
+				if (period_write(p)) {
+					sent++;
+				} else {
+					failed++;
+					unsent |= 1u << p;
+				}
+			}
+		}
+
 		if (guard_on && !was_on) {
 			guard_say("", true);    /* (what it did to the silence meanwhile is of no interest) */
 			guard_periods = 0;
@@ -1313,6 +1339,23 @@ watch(void)
 	guard_level(below);                     /* (from the first sample on: see guard_off()) */
 
 	while (!stopping) {
+		if (__atomic_load_n(&voice_claimed, __ATOMIC_ACQUIRE)) {
+			guard_off(true);
+			if (on) {
+				hakios_speaker_stop();
+				on = false;
+			}
+			__atomic_store_n(&voice_watcher_parked, true, __ATOMIC_RELEASE);
+			while (__atomic_load_n(&voice_claimed, __ATOMIC_ACQUIRE) && !stopping) {
+				sleep_ms(2);
+			}
+			__atomic_store_n(&voice_watcher_parked, false, __ATOMIC_RELEASE);
+			generation = 0;
+			if (stopping) {
+				break;
+			}
+			continue;
+		}
 		/*
 		 * When the latest sound came, then the time: in that order. The other way round, a write that came between
 		 * the two looks (on the writer's thread, at any moment) would be one from after `now', and `now - sounded'
@@ -1650,3 +1693,5 @@ hakios_sound_quiesce(void)
 {
 	hakios_speaker_quiesce();
 }
+
+#include <sys/board/umi_voice_route.h>

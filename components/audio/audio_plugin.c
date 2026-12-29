@@ -275,6 +275,7 @@ static Float64 ticks_per_frame;
 static UInt64 written, refused;         /* frames since the speaker's I/O started */
 static Boolean inactive[OBJECT_LAST + 1];       /* streams the HAL has switched off */
 static Float32 volume = 1.0f;           /* the speaker's volume control, 0 to 1 (Darwin sets it once it routes there) */
+static volatile uint32_t sample_gain = 32768;  /* that volume as a linear amplitude, Q15 (the TFA9874 has no level control of ours: we scale the samples) */
 
 static void
 say(const char *format, ...)
@@ -309,6 +310,22 @@ db_to_scalar(Float32 db)
 	Float32 scalar = (Float32)(1.0 + db / VOLUME_RANGE_DB);
 
 	return !(scalar > 0) ? 0 : scalar > 1 ? 1 : scalar;
+}
+
+/* The volume as a linear amplitude in Q15: 10^(db/20), 1.0 at the top and silence at 0. */
+static uint32_t
+level_gain(Float32 level)
+{
+	Float32 db = scalar_to_db(level);
+	Float32 linear = powf(10.0f, db / 20.0f);
+
+	if (!(linear > 0)) {
+		return 0;
+	}
+	if (linear >= 1.0f) {
+		return 32768;
+	}
+	return (uint32_t)lroundf(linear * 32768.0f);
 }
 
 /* The volume, to the kernel. With volume_lock held. */
@@ -877,6 +894,7 @@ set_property_data(AudioServerPlugInDriverRef driver, AudioObjectID object, pid_t
 		pthread_mutex_lock(&volume_lock);
 		pthread_mutex_lock(&lock);
 		volume = wanted;
+		__atomic_store_n(&sample_gain, level_gain(wanted), __ATOMIC_RELEASE);
 		pthread_mutex_unlock(&lock);
 		volume_to_kernel(wanted);
 		pthread_mutex_unlock(&volume_lock);
@@ -929,10 +947,16 @@ set_property_data(AudioServerPlugInDriverRef driver, AudioObjectID object, pid_t
 		return kAudioHardwareBadPropertySizeError;
 	} else {
 		const AudioStreamBasicDescription *wanted = data, format = format_of(object);
-
-		return wanted->mSampleRate == format.mSampleRate && wanted->mFormatID == format.mFormatID &&
+		OSStatus r = wanted->mSampleRate == format.mSampleRate && wanted->mFormatID == format.mFormatID &&
 		       wanted->mChannelsPerFrame == format.mChannelsPerFrame && wanted->mBitsPerChannel == format.mBitsPerChannel &&
 		       (wanted->mFormatFlags & kAudioFormatFlagIsSignedInteger) ? 0 : kAudioDeviceUnsupportedFormatError;
+
+		say("hakios: audio: format %s on stream %u, sel '%c%c%c%c': %g Hz, '%.4s', flags %#x, %u ch, %u bits, bpf %u -> %d\n",
+		    r == 0 ? "set" : "REFUSED", (unsigned)object, (int)(address->mSelector >> 24 & 0xff),
+		    (int)(address->mSelector >> 16 & 0xff), (int)(address->mSelector >> 8 & 0xff), (int)(address->mSelector & 0xff),
+		    wanted->mSampleRate, (const char *)&wanted->mFormatID, (unsigned)wanted->mFormatFlags,
+		    (unsigned)wanted->mChannelsPerFrame, (unsigned)wanted->mBitsPerChannel, (unsigned)wanted->mBytesPerFrame, (int)r);
+		return r;
 	}
 }
 
@@ -944,23 +968,23 @@ set_property_data(AudioServerPlugInDriverRef driver, AudioObjectID object, pid_t
 static int mic = -1;
 static UInt64 mic_frames, mic_heard, mic_short;
 static UInt64 mic_first;                /* the frames asked for before the first samples came (said at the stop) */
-static int mic_peak;
+static int mic_peak, mic_out_peak;
 
 static void
 codec_open(void)
 {
 	mic = open("/dev/hakios-mic", O_RDONLY | O_NONBLOCK);
 	mic_frames = mic_heard = mic_short = mic_first = 0;
-	mic_peak = 0;
+	mic_peak = mic_out_peak = 0;
 	say("hakios: audio: the microphone is listened to (/dev/hakios-mic: %s)\n", mic < 0 ? strerror(errno) : "open");
 }
 
 static void
 codec_close(void)
 {
-	say("hakios: audio: the microphone stops: %llu.%02llu s asked for, %llu.%02llu s of it from the kernel (peak %d of 32768), "
+	say("hakios: audio: the microphone stops: %llu.%02llu s asked for, %llu.%02llu s of it from the kernel (peak %d, out peak %d of 32768), "
 	    "%llu reads short\n", mic_frames / HAKIOS_AUDIO_RATE, mic_frames % HAKIOS_AUDIO_RATE * 100 / HAKIOS_AUDIO_RATE,
-	    mic_heard / HAKIOS_AUDIO_RATE, mic_heard % HAKIOS_AUDIO_RATE * 100 / HAKIOS_AUDIO_RATE, mic_peak, mic_short);
+	    mic_heard / HAKIOS_AUDIO_RATE, mic_heard % HAKIOS_AUDIO_RATE * 100 / HAKIOS_AUDIO_RATE, mic_peak, mic_out_peak, mic_short);
 	if (mic_heard > 0) {
 		say("hakios: audio: the microphone's first samples were %llu.%02llu s after the input started\n",
 		    mic_first / HAKIOS_AUDIO_RATE, mic_first % HAKIOS_AUDIO_RATE * 100 / HAKIOS_AUDIO_RATE);
@@ -1018,6 +1042,13 @@ codec_read(int16_t *samples, UInt32 frames)
 		}
 		mic_frames += n;
 		mic_heard += have;
+		for (UInt32 i = 0; i < n * CODEC_CHANNELS; i++) {
+			int v = samples[(done) * CODEC_CHANNELS + i] < 0 ? -samples[(done) * CODEC_CHANNELS + i] : samples[(done) * CODEC_CHANNELS + i];
+
+			if (v > mic_out_peak) {
+				mic_out_peak = v;
+			}
+		}
 		done += n;
 	}
 }
@@ -1217,6 +1248,19 @@ do_io_operation(__unused AudioServerPlugInDriverRef driver, __unused AudioObject
 	} else if (operation == kAudioServerPlugInIOOperationWriteMix && stream == OBJECT_ACTUATOR_OUTPUT) {
 		actuator_write(buffer, frames);
 	} else if (operation == kAudioServerPlugInIOOperationWriteMix && stream == d->output) {
+		uint32_t gain = __atomic_load_n(&sample_gain, __ATOMIC_RELAXED);
+
+		/* the TFA9874's gain is left at Android's level: Darwin's volume is applied to the samples here */
+		if (gain != 32768 && frames > 0) {
+			int16_t *samples = (int16_t *)buffer;
+			UInt32 count = frames * d->output_channels;
+
+			for (UInt32 i = 0; i < count; i++) {
+				int32_t v = ((int32_t)samples[i] * (int32_t)gain) >> 15;
+
+				samples[i] = (int16_t)(v > 32767 ? 32767 : v < -32768 ? -32768 : v);
+			}
+		}
 		/* the kernel takes it all or leaves it: this thread must not wait */
 		if (sink < 0 || write(sink, buffer, (size_t)frames * HAKIOS_AUDIO_FRAME) < 0) {
 			refused += frames;

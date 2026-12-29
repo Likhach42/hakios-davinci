@@ -727,6 +727,7 @@ faulty(struct amplifier *a, uint16_t *status)
 #define TFA_REG_TDM_CFG3        0x23
 #define TFA_REG_TDM_CFG6        0x26
 #define TFA_REG_AUDIO_CTRL      0x51
+#define TFA_REG_AMP_CFG         0x52
 #define TFA_REG_MODE1_DET1      0x64
 
 #define TFA_SYS_CTRL0_PWDN      (1u << 0)
@@ -865,6 +866,13 @@ tfa_prepare(void)
 		return false;
 	}
 	wait_ms(2);
+	{
+		uint16_t amp_cfg = 0;
+
+		if (register_read(address, TFA_REG_AMP_CFG, &amp_cfg)) {
+			say("speaker: TFA9874: AMP_CFG 0x%04x (gain [12:5]=0x%02x)\n", amp_cfg, (amp_cfg >> 5) & 0xff);
+		}
+	}
 	if (register_read(address, TFA_REG_SYS_CTRL0, &back)) {
 		say("speaker: TFA9874 prepared (muted; SYS_CTRL0 0x%04x, REV 0x%04x)\n", back, rev);
 	}

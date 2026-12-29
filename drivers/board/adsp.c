@@ -2665,6 +2665,21 @@ static hakios_apr_events_t apr_events; /* the sound's (board/sound.c): what nobo
 static hakios_apr_events_t apr_events_second;  /* the microphones' (board/mic.c) */
 static LCK_MTX_DECLARE(apr_lock, &adsp_lock_group);     /* one question at a time */
 
+/* (Phase C: call sound) boot-arg voice_audio=N; 0/absent leaves every voice APR packet to the media handlers. */
+static bool
+voice_enabled(void)
+{
+	static int known = -1;
+	if (known < 0) {
+		uint32_t stage = 0;
+		known = PE_parse_boot_argn("voice_audio", &stage, sizeof(stage)) && stage != 0;
+	}
+	return known != 0;
+}
+
+#include <sys/board/umi_voice_audio.h>
+#include <sys/board/umi_voice_audio_apr.h>
+
 /* A packet from the DSP's audio services. From the link's thread. */
 static void
 apr_input(const uint8_t *data, uint32_t length)
@@ -2684,6 +2699,9 @@ apr_input(const uint8_t *data, uint32_t length)
 		return;
 	}
 	payload = (header.size < length ? header.size : length) - header_length;
+	if (uva_apr_input(&header, data + header_length, payload)) {
+		return;
+	}
 	apr_in++;
 	if (header.token != apr_waited_for || apr_waited_for == 0) {
 		hakios_apr_events_t events = apr_events;
