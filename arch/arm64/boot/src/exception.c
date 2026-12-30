@@ -20,6 +20,21 @@ exception_marker(void)
 static void reboot_with_reason(uint32_t reason);
 static volatile int exc_in_progress;
 
+static void
+exception_dump_words(const char *tag, uint64_t addr)
+{
+	uint64_t base = addr & ~0x3fULL;
+
+	print("%s @%x:", tag, base);
+	for (int i = 0; i < 16; i++) {
+		if (i != 0 && (i & 7) == 0) {
+			print("\n  ");
+		}
+		print(" %08x", ((const uint32_t *)(uintptr_t)base)[i]);
+	}
+	print("\n");
+}
+
 static void EFIAPI
 exception_handler(int64_t type, uint64_t *ctx)
 {
@@ -49,6 +64,8 @@ exception_handler(int64_t type, uint64_t *ctx)
 	    ctx[16], ctx[17], ctx[18], ctx[19], ctx[20], ctx[21], ctx[22], ctx[23]);
 	print("x24=%x x25=%x x26=%x x27=%x x28=%x x29=%x x30=%x\n",
 	    ctx[24], ctx[25], ctx[26], ctx[27], ctx[28], ctx[29], ctx[30]);
+	exception_dump_words("elr", ctx[EXC_CTX_ELR]);
+	exception_dump_words("lr", ctx[EXC_CTX_LR]);
 	flush_log();
 	if (running_live == NULL) {
 		/* Loader alone faulted (charger screen, fastboot loop, bring-up): land in live ABL fastboot. */
