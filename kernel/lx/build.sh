@@ -82,6 +82,7 @@ if [ "$(cat src/ath10k/.release 2>/dev/null)" != "$VERSION $SHA256 $A10PATCHES" 
 	tar xJf linux-$VERSION.tar.xz -C src/ath10k-extract --strip-components=5 \
 		linux-$VERSION/drivers/net/wireless/ath/ath10k \
 		linux-$VERSION/drivers/net/wireless/ath/ath.h \
+		linux-$VERSION/drivers/net/wireless/ath/reg.h \
 		linux-$VERSION/drivers/net/wireless/ath/regd.h linux-$VERSION/drivers/net/wireless/ath/regd_common.h \
 		linux-$VERSION/drivers/net/wireless/ath/dfs_pattern_detector.h linux-$VERSION/drivers/net/wireless/ath/dfs_pri_detector.h \
 		linux-$VERSION/drivers/net/wireless/ath/spectral_common.h \
