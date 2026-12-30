@@ -27,4 +27,5 @@
 - A monitor vdev crashes the WCN3998 firmware after about 77–116 seconds (`QMI WLAN_MODE_REQ`
   mode 4); `ath10k_core_start_recovery` is a stub in `lx_80211.c`. Treat the monitor vdev as
   a last-resort experiment only.
-- `wifid` cannot scan/associate yet, but AWDL/AirDrop does not require an associated AP.
+- AWDL and station mode coexist: `lx_awdl_release()` pauses AWDL for a station join or scan,
+  and `lx_awdl_resume()` restores it after the radio is free (patch 0002).

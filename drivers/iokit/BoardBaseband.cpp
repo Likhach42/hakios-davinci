@@ -3235,6 +3235,17 @@ extern "C" int umi_bb_qrtr(uint32_t dst_port, uint32_t src_node, uint32_t src_po
   }
   if (r.kind == CBQ_TO_HOST && r.channel < CBQ_CHANNELS) {
     ims_note("rx", r, sdu, size);
+    if (r.service == 0x05u && sdu[0] == 2u) {
+      static uint32_t wms_rsp_lines;
+      if (wms_rsp_lines++ < 48u) {
+        char hex[3u * 64u + 1u];
+        uint32_t hn = 0;
+        for (uint32_t i = 0; i < size && i < 64u; i++)
+          hn += (uint32_t)snprintf(hex + hn, sizeof hex - hn, "%02x ", sdu[i]);
+        if (hn < sizeof hex) hex[hn] = 0;
+        BB_LOG("WMS rsp cid %u len %u hex: %s\n", r.cid, size, hex);
+      }
+    }
     if (r.service == CBD_SVC_WDS) { bb_wds_raw_hex("modem", sdu, size, r.cid); bb_pdp_note(dst_port, r.cid, r.channel, sdu, size); }
     if (r.service == 9u) voice_note_sdu(bb_out + CBQ_HDR, r.len - CBQ_HDR);
     if (r.service == BB_SVC_WDA) bb_wda_answer(sdu, size);

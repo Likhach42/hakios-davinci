@@ -66,6 +66,8 @@ extern void hakios_tl(const char *format, ...) __printflike(1, 2);
 extern uint32_t hakios_adreno_core_mhz(void);
 extern int hakios_scmi_perf_domain(unsigned domain, uint32_t *found, uint32_t *top);
 extern int hakios_scmi_perf_set(unsigned domain, uint32_t level);
+extern bool hakios_cpufreq_governed(unsigned domain);
+extern void hakios_cpufreq_thermal_limit(unsigned domain, uint32_t row);
 
 #define say hakios_say
 
@@ -218,7 +220,12 @@ read_table(unsigned d)
 	 * whatever the register reads (Linux's qcom_cpufreq_get_freq() bounds it the same way); the rows written are between
 	 * the floor and this one
 	 */
-	top_row[d] = row_now[d] = MIN(rd(epss[d] + layout->perf_state), last);
+	{
+		uint32_t current = rd(epss[d] + layout->perf_state);
+
+		row_now[d] = MIN(current, last);
+		top_row[d] = hakios_cpufreq_governed(d) ? last : row_now[d];
+	}
 	if (floor_row[d] == UINT32_MAX || floor_row[d] > top_row[d]) {
 		floor_row[d] = top_row[d];
 	}
@@ -230,7 +237,10 @@ apply(uint32_t s)
 	for (unsigned d = 0; d < TH_DOMAINS; d++) {
 		uint32_t row = th_row(top_row[d], floor_row[d], s);
 
-		if (d < groups && scmi && row != row_now[d]) {
+		if (d < groups && hakios_cpufreq_governed(d)) {
+			/* the load governor owns perf_state; thermal only caps the row it may choose */
+			hakios_cpufreq_thermal_limit(d, row);
+		} else if (d < groups && scmi && row != row_now[d]) {
 			if (hakios_scmi_perf_set(d, row) == 0) {
 				row_now[d] = row;
 			}
@@ -454,7 +464,7 @@ hakios_thermal_quiesce(void)
 		return;
 	}
 	for (unsigned d = 0; d < TH_DOMAINS; d++) {
-		if (epss[d] != 0 && row_now[d] != top_row[d]) {
+		if (epss[d] != 0 && !hakios_cpufreq_governed(d) && row_now[d] != top_row[d]) {
 			wr(epss[d] + layout->perf_state, top_row[d]);
 			row_now[d] = top_row[d];
 		}

@@ -506,7 +506,28 @@ awdl_thread(__unused void *parameter, __unused wait_result_t result)
 			    awdl.proto.peers[0].used || awdl.proto.peers[1].used || awdl.proto.peers[2].used || awdl.proto.peers[3].used ?
 			    1 : 0, awdl.data_tx, awdl.data_rx, awdl.data_drop);
 		}
-		delay_for_interval(10U * 1000U, NSEC_PER_USEC);
+		/*
+		 * Sleep until the next thing is due instead of polling every 10 ms: on the AWDL channel the
+		 * PSF cadence is 110 ms; on the station's channel wait for the next dwell (checked at most
+		 * every 250 ms so a station channel change is noticed quickly). This cuts ~100 wakeups/s down
+		 * to a handful while idle.
+		 */
+		{
+			uint64_t wake = 0;
+
+			if (same && awdl.tx_enabled) {
+				uint64_t due = last_psf + AWDL_PSF_MS;
+				wake = due > now ? due - now : 5;
+			} else if (!same) {
+				uint64_t due = last_dwell + awdl.dwell_interval_ms;
+				wake = due > now ? due - now : 5;
+				if (wake > 250) wake = 250;
+			} else {
+				wake = 200;
+			}
+			if (wake < 5) wake = 5;
+			delay_for_interval((uint32_t)wake * 1000U, NSEC_PER_USEC);
+		}
 	}
 }
 

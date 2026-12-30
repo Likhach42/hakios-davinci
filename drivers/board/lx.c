@@ -154,7 +154,55 @@ int
 lx_os_assign_mem(unsigned long long address, unsigned long long size, unsigned int source_vmids,
     const unsigned int *vmids, const unsigned int *permissions, unsigned count)
 {
-	return hakios_mpss_assign_mem(address, size, source_vmids, vmids, permissions, count);
+	/*
+	 * TrustZone refuses to assign the WLAN MSA memory a second time: once it belongs to the
+	 * WLAN VMIDs, a retry from the host is rejected (answer 0xf), and the driver's firmware
+	 * restart cannot get past ath10k_qmi_setup_msa_permissions(). Remember what was assigned
+	 * and treat an identical assignment as already done; a successful unmap back to the host
+	 * forgets it again.
+	 */
+	static struct {
+		bool used;
+		unsigned long long address, size;
+		unsigned source, count;
+		unsigned vmid[4], perm[4];
+	} made[8];
+	unsigned i;
+
+	if (vmids != NULL && permissions != NULL && count <= 4) {
+		for (i = 0; i < sizeof(made) / sizeof(made[0]); i++) {
+			if (made[i].used && made[i].address == address && made[i].size == size &&
+			    made[i].source == source_vmids && made[i].count == count &&
+			    memcmp(made[i].vmid, vmids, count * sizeof(vmids[0])) == 0 &&
+			    memcmp(made[i].perm, permissions, count * sizeof(permissions[0])) == 0) {
+				return 0;
+			}
+		}
+	}
+	int error = hakios_mpss_assign_mem(address, size, source_vmids, vmids, permissions, count);
+	if (error == 0 && vmids != NULL && permissions != NULL && count <= 4) {
+		if (count == 1) {
+			for (i = 0; i < sizeof(made) / sizeof(made[0]); i++) {
+				if (made[i].used && made[i].address == address && made[i].size == size) {
+					made[i].used = false;
+				}
+			}
+		} else {
+			for (i = 0; i < sizeof(made) / sizeof(made[0]); i++) {
+				if (!made[i].used) {
+					made[i].used = true;
+					made[i].address = address;
+					made[i].size = size;
+					made[i].source = source_vmids;
+					made[i].count = count;
+					memcpy(made[i].vmid, vmids, count * sizeof(vmids[0]));
+					memcpy(made[i].perm, permissions, count * sizeof(permissions[0]));
+					break;
+				}
+			}
+		}
+	}
+	return error;
 }
 
 /* Physical DDR outside the Darwin RAM window that a device needs mapped (the WCN3990's MSA). */

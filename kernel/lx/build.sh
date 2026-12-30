@@ -144,6 +144,32 @@ if [ ! -d gen ]; then
 	)
 fi
 
+# --- SAE (WPA3) and PMF: hostap's SAE arithmetic on Mbed TLS, both fetched like Linux and FreeBSD above
+SAE=$W/sae
+HOSTAP=2.11
+HOSTAP_SHA256=912ea06f74e30a8e36fbb68064d6cdff218d8d591db0fc5d75dee6c81ac7fc0a
+MBEDTLS=3.6.7
+MBEDTLS_SHA256=a7e8bcbec0e6f761b4af24f25677626b35f762f68eef79c08677a363212d11f6
+if [ ! -f "$W/sae/sae.c" ]; then
+	echo "lx/build.sh: no SAE sources in $W/sae" >&2
+	exit 1
+fi
+for pair in "wpa_supplicant-$HOSTAP.tar.gz $HOSTAP $HOSTAP_SHA256" "mbedtls-$MBEDTLS.tar.bz2 $MBEDTLS $MBEDTLS_SHA256"; do
+	set -- $pair
+	arch=$1 ver=$2 sum=$3
+	[ -f "$B/$arch" ] || curl -sL --fail -o "$B/$arch" "$( [ "$ver" = "$HOSTAP" ] && echo https://w1.fi/releases/$arch || echo https://github.com/Mbed-TLS/mbedtls/releases/download/mbedtls-$ver/$arch )"
+	echo "$sum  $B/$arch" | sha256sum -c --quiet
+	dir=$B/$(echo "$arch" | sed -e "s/\.tar\.gz$//" -e "s/\.tar\.bz2$//")
+	if [ ! -f "$dir/.release" ] || [ "$(cat "$dir/.release")" != "$sum" ]; then
+		rm -rf "$dir"
+		mkdir "$dir"
+		tar xf "$B/$arch" -C "$dir" --strip-components=1
+		echo "$sum" > "$dir/.release"
+	fi
+done
+HOSTAP_DIR=$B/wpa_supplicant-$HOSTAP
+MBEDTLS_DIR=$B/mbedtls-$MBEDTLS
+
 # --- compile: the driver's files that are built so far, and ours
 DRIVER="core hal qmi ce hw fw htc wmi mac reg peer dp dp_rx dp_tx hal_rx hal_tx dbring p2p"
 ATH10K_DRIVER="mac debug core htc htt htt_rx htt_tx txrx wmi wmi-tlv bmi hw p2p swap ce snoc qmi qmi_wlfw_v01"
@@ -157,7 +183,7 @@ CFLAGS="-mkernel -mgeneral-regs-only -fno-builtin -fno-common -ffreestanding -fn
 	-I$W/include -Igen -I$S -I$S/contrib/ck/include
 	-I$S/compat/linuxkpi/common/include -I$S/compat/linuxkpi/dummy/include
 	-include $S/compat/linuxkpi/common/include/linux/kconfig.h -DLINUXKPI_VERSION=70000"
-DFLAGS="-Isrc/ath11k -Isrc -include $W/include/lx_prelude.h -DCONFIG_ATH11K_AHB -DCONFIG_ATH11K_DEBUG
+DFLAGS="-Isrc/ath11k -Isrc -include $W/include/lx_prelude.h -DCONFIG_ATH11K_AHB -DCONFIG_ATH11K_DEBUG -DLX_HAVE_SAE
 	-DKBUILD_MODNAME=\"ath11k\""
 # two headers are the kernel's: what it offers this object (kernel/lx/include/lx_os.h), and its QMI
 # helpers (kernel/lx/include/linux/soc/qcom/qmi.h)
@@ -179,14 +205,43 @@ compile() {		# compile SOURCE OBJECT [FLAGS]: only when the object is older than
 for f in $DRIVER; do compile src/ath11k/$f.c obj/ath11k_$f.o $DFLAGS & done
 for f in $ATH10K_DRIVER; do compile src/ath10k/$f.c obj/ath10k_${f//-/_}.o $W10FLAGS & done
 for f in $ATH_COMMON_DRIVER; do compile src/$f.c obj/ath_$f.o $W10FLAGS & done
-for f in "$W"/src/*.c; do [ -f "$f" ] && compile "$f" obj/lx_$(basename "$f" .c).o $DFLAGS -I$W/src & done
+for f in "$W"/src/*.c; do [ -f "$f" ] && compile "$f" obj/lx_$(basename "$f" .c).o $DFLAGS -I$W/src -I$SAE & done
 wait
+# SAE's own objects: mbedtls primitives, hostap's SAE/dragonfly/sha256/wpabuf, and kernel/lx/sae's glue
+SAE_SDK=${DARWIN_SDK:-$HAKIOS/../sdks/iPhoneOS16.5.sdk}
+[ -d "$SAE_SDK/usr/include" ] || SAE_SDK=${THEOS:-/nonexistent}/sdks/iPhoneOS16.5.sdk
+SCC="clang -target arm64-apple-ios16.5 -isysroot $SAE_SDK"
+SAECFLAGS="-O2 -g -std=gnu11 -fno-strict-aliasing -mkernel -mgeneral-regs-only -ffreestanding -fno-builtin -w -D_FORTIFY_SOURCE=0
+	-DCONFIG_SAE -DCONFIG_ECC -DCONFIG_NO_STDOUT_DEBUG -DCONFIG_NO_WPA_MSG -DCONFIG_NO_RANDOM_POOL
+	-DMBEDTLS_CONFIG_FILE=\"$SAE/mbedtls_config.h\" -include $SAE/platform.h -DLX_HAKIOS_LX_H=\"$XNU_SRC/bsd/sys/board/lx.h\"
+	-I$SAE -I$HOSTAP_DIR/src -I$HOSTAP_DIR/src/utils -I$MBEDTLS_DIR/include -I$MBEDTLS_DIR/library"
+SAE_OBJS=
+bad=
+compile_sae() {
+	local src=$1 obj=$2
+	shift 2
+	if [ -f "$obj" ] && [ -f "$obj.d" ] && [ -z "$(find $(sed -e 's/^[^:]*://' -e 's/\\$//' "$obj.d") "$0" -newer "$obj" 2>/dev/null | head -1)" ]; then return; fi
+	$SCC $SAECFLAGS "$@" -MMD -MF "$obj.d" -c "$src" -o "$obj" 2> "$obj.err" || rm -f "$obj"
+}
+for f in bignum bignum_core bignum_mod bignum_mod_raw constant_time ecp ecp_curves platform platform_util sha256 aes cipher cipher_wrap cmac; do
+	compile_sae "$MBEDTLS_DIR/library/$f.c" "obj/sae_mbedtls_$f.o" &
+done
+for f in common/sae common/dragonfly crypto/sha256 crypto/sha256-prf crypto/sha256-kdf utils/wpabuf; do
+	compile_sae "$HOSTAP_DIR/src/$f.c" "obj/sae_hostap_$(basename "$f").o" &
+done
+for f in platform crypto sae; do compile_sae "$SAE/$f.c" "obj/sae_lx_$f.o" & done
+wait
+for f in obj/sae_*.err; do
+	[ -e "$f" ] && [ -s "$f" ] && [ ! -f "${f%.err}" ] && { echo "--- $(basename "$f" .o.err)"; grep -m6 -A3 "error:" "$f"; bad=1; }
+done
+[ -z "$bad" ] || exit 1
+SAE_OBJS=$(for f in obj/sae_*.o; do echo "$f"; done)
 bad=
 for f in obj/*.err; do
 	[ -s "$f" ] && [ ! -f "${f%.err}" ] && { echo "--- $(basename "$f" .o.err)"; grep -m6 -A3 "error:" "$f"; bad=1; }
 done
 [ -z "$bad" ] || exit 1
-OBJECTS=$(for f in $DRIVER; do echo obj/ath11k_$f.o; done; for f in $ATH10K_DRIVER; do echo obj/ath10k_${f//-/_}.o; done; for f in $ATH_COMMON_DRIVER; do echo obj/ath_$f.o; done; for f in "$W"/src/*.c; do echo obj/lx_$(basename "$f" .c).o; done)
+OBJECTS=$(for f in $DRIVER; do echo obj/ath11k_$f.o; done; for f in $ATH10K_DRIVER; do echo obj/ath10k_${f//-/_}.o; done; for f in $ATH_COMMON_DRIVER; do echo obj/ath_$f.o; done; for f in "$W"/src/*.c; do echo obj/lx_$(basename "$f" .c).o; done; echo "$SAE_OBJS")
 
 # --- tie it all into one Mach-O archive.  (ld64.lld does not implement relocatable `-r` linking, so the
 # kernel links the archive with -force_load; the stubs for the driver's unbuilt files are made from the

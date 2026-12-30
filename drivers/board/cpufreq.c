@@ -462,8 +462,9 @@ static bool park_wanted;
  * at the speed it had, with GOV_HEADROOM_PCT to spare: up at once, to the top at once from GOV_UP_BUSY, and down
  * only after GOV_DOWN_LOOKS looks wanted it, to the most any of them wanted. A group with a core the kernel has
  * not got -- the small one, whose core 0 is the loader's, serving the flash while the kernel runs -- stays at
- * its top row. Not with thermal=2, which holds the rows back itself. At the run's end every group is put back
- * at its top row (hakios_ddr_quiesce, on every way back).
+ * its top row. With thermal=2 the thermal driver caps the row through hakios_cpufreq_thermal_limit(); it does
+ * not write perf_state behind the governor's back. At the run's end every group is put back at its top row
+ * (hakios_ddr_quiesce, on every way back).
  */
 #define GOV_HEADROOM_PCT        125
 #define GOV_UP_BUSY             90
@@ -497,6 +498,7 @@ static uint32_t gov_hinted;             /* looks under a hint since the last lin
 static struct gov_group {
 	vm_offset_t base;               /* 0: not governed */
 	uint32_t rows, khz[GOV_ROWS], top, row, down_looks, down_most;
+	uint32_t thermal_limit;         /* the highest row the thermal driver allows (updated at its looks) */
 	uint32_t cores;                 /* the kernel's cores in it, by cpu number */
 	uint32_t hint_row;              /* the lowest row while the interface moves (gov_hint_pct) */
 	uint32_t hint_pct;              /* ...for that floor */
@@ -524,18 +526,36 @@ gov_set(struct gov_group *g, uint32_t row)
 	}
 }
 
+/* For the thermal driver: whether this group is governed, and the highest row it may use. */
+bool
+hakios_cpufreq_governed(unsigned domain)
+{
+	return (gov_on && domain < CPUFREQ_GROUPS && gov[domain].base != 0);
+}
+
+void
+hakios_cpufreq_thermal_limit(unsigned domain, uint32_t row)
+{
+	if (domain >= CPUFREQ_GROUPS || gov[domain].base == 0) {
+		return;
+	}
+	if (row > gov[domain].top) {
+		row = gov[domain].top;
+	}
+	gov[domain].thermal_limit = row;
+}
+
 /* the groups the kernel has every core of: their tables, and the governor on (cpufreq=1 has raised them) */
 static void
 gov_start(void)
 {
 	const ml_topology_info_t *topology = ml_get_topology_info();
 	const struct hakios_board *board = hakios_board();
-	uint32_t on = 1, thermal = 1, had[CPUFREQ_GROUPS] = { 0 };
+	uint32_t on = 1, had[CPUFREQ_GROUPS] = { 0 };
 
 	PE_parse_boot_argn("cpu_gov", &on, sizeof(on));
-	PE_parse_boot_argn("thermal", &thermal, sizeof(thermal));
-	if (!on || thermal >= 2) {
-		printf("cpufreq: every group at its top row (%s)\n", !on ? "cpu_gov=0" : "thermal=2 holds them back itself");
+	if (!on) {
+		printf("cpufreq: every group at its top row (cpu_gov=0)\n");
 		return;
 	}
 	for (unsigned int i = 0; i < topology->num_cpus && i < 32; i++) {
@@ -567,6 +587,7 @@ gov_start(void)
 			g->rows = row + 1;
 		}
 		g->top = g->rows - 1;
+		g->thermal_limit = g->top;
 		PE_parse_boot_argn("gov_hint_pct", &gov_hint_pct, sizeof(gov_hint_pct));
 		gov_hint_row(g);
 		/* (an index into khz[] and looks_at[]: never past the table, whatever the register reads; Linux bounds it too) */
@@ -617,7 +638,14 @@ gov_look(const uint32_t *busy)
 		if (moving && want < g->hint_row) {
 			want = g->hint_row;
 		}
-		if (want >= g->row) {
+		if (want > g->thermal_limit) {
+			want = g->thermal_limit;
+		}
+		if (g->row > g->thermal_limit) {
+			gov_set(g, g->thermal_limit);
+			g->down_looks = 0;
+			g->down_most = 0;
+		} else if (want >= g->row) {
 			gov_set(g, want);
 			g->down_looks = 0;
 			g->down_most = 0;

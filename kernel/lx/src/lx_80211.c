@@ -34,14 +34,19 @@
 #include <lx_os.h>
 #include "lx.h"
 #include "lx_wpa.h"
+#ifdef LX_HAVE_SAE
+#include "sae.h"
+#endif
 
 extern int hakios_awdl_rx_action(const uint8_t *frame, uint32_t length, int rssi, unsigned frequency);
 extern int ath10k_hakios_rx_filter(struct ieee80211_hw *hw, struct ieee80211_vif *vif, const u8 mac[6], u16 freq, int enable);
 extern int ath10k_hakios_ndi_start(struct ieee80211_hw *hw, const u8 awdl_mac[6], u16 freq);
+extern int ath10k_hakios_ndi_stop(struct ieee80211_hw *hw);
 extern int ath10k_hakios_promisc(struct ieee80211_hw *hw, int enable);
 extern int ath10k_hakios_monitor_start(struct ieee80211_hw *hw, u16 freq);
 extern int ath10k_hakios_monitor_stop(struct ieee80211_hw *hw);
 extern int ath10k_hakios_station_start(struct ieee80211_hw *hw, struct ieee80211_vif *vif, u16 freq);
+extern int ath10k_hakios_station_stop(struct ieee80211_hw *hw, struct ieee80211_vif *vif);
 extern int hakios_awdl_rx_data(const uint8_t *frame, uint32_t length, unsigned header, unsigned frequency);
 extern void hakios_awdl_radio_ready(const uint8_t *address);
 
@@ -97,6 +102,7 @@ struct lx_radio {
 	struct ieee80211_vif *p2p_vif;		/* AWDL P2P-device vdev for vdevless broadcast RX */
 	void *p2p_memory;
 	bool awdl_dwell_active;
+	unsigned awdl_yield;                    /* depth of station join/scan requests that have asked AWDL to give up the radio */
 	uint16_t awdl_dwell_freq;
 
 	void *vif_memory;
@@ -124,7 +130,11 @@ struct lx_radio {
 	uint16_t answer_status, aid;
 	unsigned answer_length;
 	uint8_t answer_elements[ELEMENTS_MOST];	/* of the association response */
-	uint8_t rsn[24];			/* our RSN element, as the association request has it */
+	uint8_t rsn[64];			/* our RSN element (and RSNXE for SAE H2E), as the association request has it */
+	unsigned rsn_length;
+	bool sae, h2e;
+	uint8_t pmkid[16], auth_frame[1024];
+	unsigned auth_length;
 	struct lx_wpa wpa;
 	volatile int handshake;			/* the last thing lx_wpa_message() said */
 	const char *handshake_why;
@@ -782,6 +792,12 @@ frame_send(struct lx_radio *radio, struct sk_buff *skb)
 {
 	struct ieee80211_tx_control control = { .sta = radio->sta };
 
+	/*
+	 * (Management frames are sent in the clear: giving the firmware a management frame with the
+	 * pairwise key and the Protected bit set crashes the WCN3998 firmware (leaving a WPA3/PMF
+	 * network did exactly that).  PMF's robust management protection is checked on receive and
+	 * its SA Query answers can be made in software later.)
+	 */
 	radio->ops->tx(&radio->hw, &control, skb);
 }
 
@@ -810,7 +826,13 @@ ethernet_send(struct lx_radio *radio, const uint8_t *frame, unsigned length)
 	}
 	memcpy(bytes, frame, length);
 	IEEE80211_SKB_CB(skb)->flags |= IEEE80211_TX_CTL_HW_80211_ENCAP;
-	IEEE80211_SKB_CB(skb)->control.hw_key = radio->pairwise_key;
+	/*
+	 * Frames to everybody (ARP, DHCP's broadcast discover/request, mDNS) are ciphered with the
+	 * group key; only frames to one station use the pairwise key. Handing a broadcast frame with
+	 * the pairwise key made the firmware's 802.11 TX go out under the wrong key, so the access
+	 * point dropped it: a WPA3 join got IPv6 but DHCPv4 never reached dnsmasq.
+	 */
+	IEEE80211_SKB_CB(skb)->control.hw_key = length >= 1 && (frame[0] & 1) ? radio->group_key : radio->pairwise_key;
 	radio->sent++;
 	radio->sent_at = lx_os_nanoseconds();
 	frame_send(radio, skb);
@@ -1046,13 +1068,32 @@ seconds_since(unsigned long long at)
 
 /* A management frame from the access point of the network being joined. */
 static void
-management_received(struct lx_radio *radio, const uint8_t *f, unsigned length)
+management_received(struct lx_radio *radio, const uint8_t *f, unsigned length, const struct sk_buff *skb)
 {
 	int answer = ANSWER_NONE;
 	unsigned status = 0;
 
 	if (radio->sta == NULL || length < 26 || memcmp(f + 10, radio->target.address, ETH_ALEN) != 0 ||
-	    memcmp(f + 4, radio->vif->addr, ETH_ALEN) != 0) {
+	    (memcmp(f + 4, radio->vif->addr, ETH_ALEN) != 0 && !(radio->sae && (f[4] & 1)))) {
+		return;
+	}
+	/* (PMF: robust management frames are checked before anything acts on them) */
+	if (radio->sae && ieee80211_is_robust_mgmt_frame((struct sk_buff *)skb) &&
+	    lx_wpa_mgmt(&radio->wpa, f, length, !!(IEEE80211_SKB_RXCB(skb)->flag & RX_FLAG_DECRYPTED))) {
+		return;
+	}
+	/* SA Query (action category 8): answer the access point's liveness question */
+	if (radio->sae && f[0] == 0xd0 && length >= 28 && f[24] == 8 && f[25] == 0 && radio->pairwise_key != NULL) {
+		struct sk_buff *reply;
+		uint8_t *body;
+
+		if ((reply = frame_new(radio, 28, &body)) != NULL) {
+			body = management(radio, body, 0xd0);
+			body[0] = 8;
+			body[1] = 1;
+			memcpy(body + 2, f + 26, 2);
+			frame_send(radio, reply);
+		}
 		return;
 	}
 	if (f[0] == 0xd0 && length >= 26 && radio->told_action < 16) {
@@ -1068,6 +1109,18 @@ management_received(struct lx_radio *radio, const uint8_t *f, unsigned length)
 	 * station_join() is reading.)
 	 */
 	if (f[0] == 0xb0 && length >= 30 && radio->reached == IEEE80211_STA_NONE) {
+		if (radio->sae) {
+			/* SAE authentication (algorithm 3): hand the body to sae_authenticate() and return */
+			if (f[24] != 3 || f[25] != 0 || length - 26 > sizeof(radio->auth_frame)) {
+				return;
+			}
+			lx_os_lock();
+			memcpy(radio->auth_frame, f + 26, length - 26);
+			radio->auth_length = length - 26;
+			lx_os_wakeup(&radio->auth_length);
+			lx_os_unlock();
+			return;
+		}
 		/* authentication: algorithm, step (2: the answer), status */
 		status = f[28] | f[29] << 8;
 		answer = (f[26] | f[27] << 8) != 2 ? ANSWER_NONE : status == 0 ? ANSWER_AUTHENTICATED : ANSWER_REFUSED;
@@ -1155,7 +1208,7 @@ linuxkpi_ieee80211_rx(struct ieee80211_hw *hw, struct sk_buff *skb, struct ieee8
 		}
 		radio->others++;
 		if (station_use(radio)) {
-			management_received(radio, skb->data, skb->len);
+			management_received(radio, skb->data, skb->len, skb);
 			station_done(radio);
 		}
 	} else if (skb->len >= 24 && (skb->data[0] & 0x0c) == 0x08) {
@@ -1259,6 +1312,10 @@ awdl_p2p_start(struct lx_radio *radio, const uint8_t mac[6])
 	return 0;
 }
 
+/* AWDL vif state, reset by lx_awdl_release() so a station join can take the radio and AWDL can start again. */
+static bool lx_awdl_ndi_ready, lx_awdl_p2p_ready, lx_awdl_ibss_ready, lx_awdl_mon_ready;
+static unsigned lx_awdl_mon_age;
+
 int
 lx_awdl_dwell_start(unsigned int freq_mhz, unsigned int duration_ms, const uint8_t *awdl_mac)
 {
@@ -1267,12 +1324,16 @@ lx_awdl_dwell_start(unsigned int freq_mhz, unsigned int duration_ms, const uint8
 	static uint8_t programmed_mac[6];
 	static uint16_t programmed_freq;
 	static int programmed;
-	bool p2p_skip_mon = false;
+	bool p2p_skip_mon = false, station_active;
 	int ret;
 
 	if (radio == NULL || !radio->registered || radio->vif == NULL || radio->ops == NULL) {
 		return (ENXIO);
 	}
+	if (radio->awdl_yield != 0) {
+		return (EBUSY);
+	}
+	station_active = radio->sta != NULL;
 	if (radio->awdl_dwell_active) {
 		lx_awdl_dwell_stop();
 	}
@@ -1282,64 +1343,69 @@ lx_awdl_dwell_start(unsigned int freq_mhz, unsigned int duration_ms, const uint8
 	}
 	if (duration_ms < 10) duration_ms = 10;
 	if (duration_ms > 200) duration_ms = 200;
+	/*
+	 * A persistent NDI/monitor vdev on the AWDL channel while the station is joined on another channel
+	 * makes WCN3998's hw_scan never finish (the scan is cancelled after our 40 s timeout).  While a
+	 * station is associated use remain_on_channel() on the station vif for each short AWDL dwell; the
+	 * radio then returns to the AP's channel and scans work normally.  The persistent vdevs are only
+	 * for standalone AWDL (no station joined).
+	 */
+	if (!station_active) {
 	if (lx_os_option("awdl_ndi")) {
-		static int ndi_ready;
-		if (!ndi_ready && awdl_mac != NULL) {
+		if (!lx_awdl_ndi_ready && awdl_mac != NULL) {
 			ret = ath10k_hakios_station_start(&radio->hw, radio->vif, (uint16_t)freq_mhz);
 			printf("lx: awdl ndi station start: %d\n", ret);
+			if (ret != 0) return (ret < 0 ? -ret : ret);
 			ret = ath10k_hakios_ndi_start(&radio->hw, awdl_mac, (uint16_t)freq_mhz);
 			printf("lx: awdl ndi vdev: %d\n", ret);
-			ndi_ready = 1;
+			if (ret != 0) return (ret < 0 ? -ret : ret);
+			lx_awdl_ndi_ready = true;
 		}
 		return 0;
 	}
 	if (lx_os_option("awdl_p2p")) {
-		static int p2p_ready;
-		if (!p2p_ready && awdl_mac != NULL) {
+		if (!lx_awdl_p2p_ready && awdl_mac != NULL) {
 			static const uint8_t bcast[6] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
 			ret = awdl_p2p_start(radio, awdl_mac);
 			if (ret == 0) {
 				int sret = ath10k_hakios_station_start(&radio->hw, radio->p2p_vif, (uint16_t)freq_mhz);
 				int f2 = ath10k_hakios_rx_filter(&radio->hw, radio->p2p_vif, bcast, (uint16_t)freq_mhz, 1);
 				printf("lx: awdl p2p vif ready, start=%d bcast filter=%d\n", sret, f2);
-				p2p_ready = 1;
+				lx_awdl_p2p_ready = true;
 			}
 		}
 		p2p_skip_mon = true;
 	}
 	if (lx_os_option("awdl_ibss")) {
-		static int ibss_ready;
-		if (!ibss_ready) {
+		if (!lx_awdl_ibss_ready) {
 			ret = ath10k_hakios_station_start(&radio->hw, radio->vif, (uint16_t)freq_mhz);
 			printf("lx: awdl ibss vif start on %u MHz: %d\n", freq_mhz, ret);
 			if (ret != 0) return (ret < 0 ? -ret : ret);
-			ibss_ready = 1;
+			lx_awdl_ibss_ready = true;
 		}
 		return 0;
 	}
 	if (!p2p_skip_mon) {
-		static int mon_ready;
-
-		if (!mon_ready) {
+		if (!lx_awdl_mon_ready) {
 			ret = ath10k_hakios_monitor_start(&radio->hw, (uint16_t)freq_mhz);
 			printf("lx: awdl monitor vdev on %u MHz: %d\n", freq_mhz, ret);
-			if (ret == 0) mon_ready = 1;
+			if (ret == 0) lx_awdl_mon_ready = true;
 		}
-		if (mon_ready) {
-			static unsigned mon_age;
+		if (lx_awdl_mon_ready) {
 			/* Monitor vdev (plus the started station vdev) puts the radio on
 			 * the AWDL channel; no ROC needed.  Recycle the monitor vdev every
 			 * ~24 s: WCN3998 firmware crashes after ~80-100 s with a
 			 * long-lived monitor vdev. */
-			if (++mon_age >= 12) {
-				mon_age = 0;
+			if (++lx_awdl_mon_age >= 12) {
+				lx_awdl_mon_age = 0;
 				(void)ath10k_hakios_monitor_stop(&radio->hw);
 				ret = ath10k_hakios_monitor_start(&radio->hw, (uint16_t)freq_mhz);
 				printf("lx: awdl monitor vdev recycled on %u MHz: %d\n", freq_mhz, ret);
-				if (ret != 0) mon_ready = 0;
+				if (ret != 0) lx_awdl_mon_ready = false;
 			}
 			return 0;
 		}
+	}
 	}
 	{
 		/* The driver's ROC timeout work fires at the requested duration.  Our dwell is shorter
@@ -1383,6 +1449,46 @@ lx_awdl_dwell_stop(void)
 	}
 	radio->awdl_dwell_active = false;
 	radio->awdl_dwell_freq = 0;
+}
+
+/*
+ * A real station join needs the radio's channel context for the access point's channel.  AWDL's NDI,
+ * monitor or P2P vdevs (and the station vif they may have started on the AWDL channel) hold it; let them
+ * go now, and let the AWDL thread start them again after the join is done.
+ */
+static void
+lx_awdl_release(struct lx_radio *radio)
+{
+	if (radio == NULL) {
+		return;
+	}
+	radio->awdl_yield++;
+	lx_awdl_dwell_stop();
+	if (lx_awdl_ndi_ready) {
+		(void)ath10k_hakios_ndi_stop(&radio->hw);
+		lx_awdl_ndi_ready = false;
+	}
+	if (lx_awdl_mon_ready) {
+		(void)ath10k_hakios_monitor_stop(&radio->hw);
+		lx_awdl_mon_ready = false;
+		lx_awdl_mon_age = 0;
+	}
+	if (lx_awdl_p2p_ready && radio->p2p_vif != NULL) {
+		(void)ath10k_hakios_station_stop(&radio->hw, radio->p2p_vif);
+		lx_awdl_p2p_ready = false;
+	}
+	lx_awdl_ibss_ready = false;
+	if (radio->vif != NULL) {
+		(void)ath10k_hakios_station_stop(&radio->hw, radio->vif);
+	}
+}
+
+static void
+lx_awdl_resume(struct lx_radio *radio)
+{
+	if (radio != NULL && radio->awdl_yield != 0) {
+		radio->awdl_yield--;
+	}
 }
 
 unsigned
@@ -1530,9 +1636,12 @@ station_scan(struct lx_radio *radio, const uint8_t *name, unsigned name_length, 
 		request->req.ssids = &asked;
 		request->req.n_ssids = 1;
 	}
-	if (what != NULL && what->dwell_ms != 0) {
-		request->req.duration = what->dwell_ms;
+	if (what != NULL) {
+		/* (a passive scan with no dwell asked for otherwise sits ~200 ms on each of 27/41 channels) */
+		request->req.duration = what->dwell_ms != 0 ? what->dwell_ms : 110;
 	}
+	/* (AWDL's NDI/monitor on another channel makes a scan hear almost nothing and finish late; yield it for scans too) */
+	lx_awdl_release(radio);
 	radio->scan = 1;
 	radio->frames = radio->others = radio->heard_lost = 0;
 	/*
@@ -1630,9 +1739,11 @@ station_scan(struct lx_radio *radio, const uint8_t *name, unsigned name_length, 
 		    state == 2 ? "OVER" : state == 3 ? "GIVEN UP by the driver" : "NOT OVER: the driver has not said so");
 		say_heard(radio);
 		kfree(request);
+		lx_awdl_resume(radio);
 		return (ret != 0 ? -ret : found || state == 2 ? 0 : ETIMEDOUT);
 	}
 	kfree(request);
+	lx_awdl_resume(radio);
 	return (-ret);
 }
 
@@ -1747,6 +1858,133 @@ answer_wait(struct lx_radio *radio, unsigned ms)
 	return (answer);
 }
 
+#ifdef LX_HAVE_SAE
+static unsigned
+sae_wait(struct lx_radio *radio, uint8_t bytes[1024])
+{
+	uint64_t began = lx_os_nanoseconds();
+	unsigned n;
+
+	lx_os_lock();
+	while (!radio->auth_length && lx_os_nanoseconds() - began < 1000000000ull) {
+		lx_os_sleep(&radio->auth_length, 20 * 1000000ull);
+	}
+	n = radio->auth_length;
+	if (n) {
+		memcpy(bytes, radio->auth_frame, n);
+	}
+	radio->auth_length = 0;
+	lx_os_unlock();
+	return (n);
+}
+
+static bool
+sae_send(struct lx_radio *radio, unsigned sequence, unsigned status, const uint8_t *bytes, unsigned n)
+{
+	uint8_t *body;
+	struct sk_buff *skb = frame_new(radio, 30 + n, &body);
+
+	if (skb == NULL) {
+		return (false);
+	}
+	body = management(radio, body, 0xb0);
+	body[0] = 3;
+	body[1] = 0;
+	body[2] = (uint8_t)sequence;
+	body[3] = 0;
+	body[4] = (uint8_t)status;
+	body[5] = (uint8_t)(status >> 8);
+	memcpy(body + 6, bytes, n);
+	frame_send(radio, skb);
+	return (true);
+}
+
+static int
+sae_authenticate(struct lx_radio *radio, const struct hakios_sta_join *what)
+{
+	struct lx_sae *s = lx_sae_new(radio->vif->addr, radio->target.address, what->ssid, what->ssid_length,
+	    what->passphrase, what->passphrase_length, radio->h2e);
+	uint8_t bytes[1024], received[1024], token[255];
+	unsigned token_len = 0;
+	int error = ETIMEDOUT;
+	bool committed = false;
+
+	if (s == NULL) {
+		return (ENOMEM);
+	}
+	lx_os_lock();
+	radio->auth_length = 0;
+	lx_os_unlock();
+	for (unsigned attempt = 0; attempt < 5; attempt++) {
+		unsigned n = sizeof(bytes);
+
+		if (lx_sae_commit(s, token, token_len, bytes, &n) != 0 ||
+		    !sae_send(radio, 1, radio->h2e ? 126 : 0, bytes, n)) {
+			error = EIO;
+			break;
+		}
+		n = sae_wait(radio, received);
+		if (n < 4) {
+			continue;
+		}
+		{
+			unsigned sequence = received[0] | received[1] << 8, status = received[2] | received[3] << 8;
+
+			lx_tell("lx: SAE commit response sequence %u status %u, %u bytes\n", sequence, status, n - 4);
+			if (sequence != 1) {
+				continue;
+			}
+			if (status == 76 && n >= 6 && received[4] == 19 && received[5] == 0) {
+				const uint8_t *t = received + 6;
+				unsigned have = n - 6;
+
+				if (radio->h2e) {
+					if (have < 3 || t[0] != 255 || t[1] < 1 || t[1] > have - 2 || t[2] != 93) {
+						error = EAUTH;
+						break;
+					}
+					have = t[1] - 1;
+					t += 3;
+				}
+				if (have == 0 || have > sizeof(token)) {
+					error = EAUTH;
+					break;
+				}
+				memcpy(token, t, have);
+				token_len = have;
+				continue;
+			}
+			if (status != (radio->h2e ? 126u : 0u) || lx_sae_accept_commit(s, received + 4, n - 4) != 0) {
+				error = EAUTH;
+				break;
+			}
+			committed = true;
+			break;
+		}
+	}
+	for (unsigned attempt = 0; committed && attempt < 3; attempt++) {
+		unsigned n = sizeof(bytes);
+
+		if (lx_sae_confirm(s, bytes, &n) != 0 || !sae_send(radio, 2, 0, bytes, n)) {
+			error = EIO;
+			break;
+		}
+		n = sae_wait(radio, received);
+		if (n < 4 || received[0] != 2 || received[1] != 0) {
+			continue;
+		}
+		error = received[2] || received[3] || lx_sae_accept_confirm(s, received + 4, n - 4, radio->wpa.pmk, radio->pmkid) != 0 ?
+		    EAUTH : 0;
+		break;
+	}
+	lx_sae_delete(s);
+	explicit_bzero(bytes, sizeof(bytes));
+	explicit_bzero(token, sizeof(token));
+	lx_tell("lx: SAE group 19 %s authentication: %d\n", radio->h2e ? "H2E" : "H&P", error);
+	return (error);
+}
+#endif
+
 /* The rates among `count` bytes of a rates element that the band has, as bits in the band's own order; and the "basic" ones. */
 static uint32_t
 rates_of(const struct ieee80211_supported_band *band, const uint8_t *rates, unsigned count, uint32_t *basic)
@@ -1772,11 +2010,13 @@ rates_of(const struct ieee80211_supported_band *band, const uint8_t *rates, unsi
 static void
 station_abilities(struct lx_radio *radio, const uint8_t *elements, unsigned length)
 {
-	struct ieee80211_supported_band *band = radio->wiphy->bands[radio->channel->def.chan->band];
+	unsigned band_index = radio->channel->def.chan->band;
+	struct ieee80211_supported_band *band = radio->wiphy->bands[band_index];
 	struct ieee80211_sta *sta = radio->sta;
 	struct ieee80211_bss_conf *conf = &radio->vif->bss_conf;
 	const uint8_t *e;
-	uint32_t rates = 0, basic = 0;
+	/* (the driver's supported_band objects leave `band` at 0; the band index is the channel's) */
+	uint32_t rates = sta->deflink.supp_rates[band_index], basic = conf->basic_rates;
 
 	if ((e = element(elements, length, 1)) != NULL) {
 		rates |= rates_of(band, e + 2, e[1], &basic);
@@ -1784,7 +2024,7 @@ station_abilities(struct lx_radio *radio, const uint8_t *elements, unsigned leng
 	if ((e = element(elements, length, 50)) != NULL) {
 		rates |= rates_of(band, e + 2, e[1], &basic);
 	}
-	sta->deflink.supp_rates[band->band] = rates;
+	sta->deflink.supp_rates[band_index] = rates;
 	conf->basic_rates = basic;
 	sta->wme = conf->qos = vendor_element(elements, length, wmm) != NULL;
 	sta->deflink.bandwidth = radio->width == 80 ? IEEE80211_STA_RX_BW_80 : radio->width == 40 ? IEEE80211_STA_RX_BW_40 :
@@ -1860,8 +2100,26 @@ request_elements(struct lx_radio *radio, uint8_t *out, unsigned group_cipher)
 	radio->rsn[1] = 20;
 	memcpy(radio->rsn + 2, "\x01\x00\x00\x0f\xac\x04\x01\x00\x00\x0f\xac\x04\x01\x00\x00\x0f\xac\x02\x00\x00", 20);
 	radio->rsn[7] = (uint8_t)group_cipher;
-	memcpy(at, radio->rsn, 22);
-	at += 22;
+	radio->rsn_length = 22;
+	if (radio->sae) {
+		/* RSN with SAE (AKM 8), MFP required+capable, our PMKID, BIP-CMAC-128 group management cipher */
+		radio->rsn[1] = 42;
+		radio->rsn[19] = 8;
+		radio->rsn[20] = 0xc0;
+		radio->rsn[21] = 0;
+		radio->rsn[22] = 1;
+		radio->rsn[23] = 0;
+		memcpy(radio->rsn + 24, radio->pmkid, 16);
+		memcpy(radio->rsn + 40, "\x00\x0f\xac\x06", 4);
+		radio->rsn_length = 44;
+		if (radio->h2e) {
+			memcpy(radio->rsn + 44, "\xf4\x01\x20", 3);
+			radio->rsn_length += 3;
+		}
+	}
+	memcpy(at, radio->rsn, radio->rsn_length);
+	at += radio->rsn_length;
+	radio->wpa.rsn_length = radio->rsn_length;
 	if (element(target->elements, target->elements_length, 45) != NULL && band->ht_cap.ht_supported) {
 		uint16_t cap = (uint16_t)(band->ht_cap.cap & (radio->width > 20 ? 0xffff : ~(IEEE80211_HT_CAP_SUP_WIDTH_20_40 |
 		    IEEE80211_HT_CAP_SGI_40)));
@@ -1899,24 +2157,28 @@ request_elements(struct lx_radio *radio, uint8_t *out, unsigned group_cipher)
  * *group_cipher is then what it ciphers frames to everybody with; else what stands in the way.
  */
 static const char *
-protection(const struct lx_target *target, unsigned *group_cipher)
+protection(const struct lx_target *target, unsigned *group_cipher, bool *sae, bool *h2e, bool want_sae)
 {
 	const uint8_t *rsn = element(target->elements, target->elements_length, 48), *at, *end;
-	bool ccmp = false, passphrase = false;
+	bool ccmp = false, passphrase = false, offers_sae = false;
 	unsigned count;
 
+	*sae = *h2e = false;
 	if (rsn == NULL) {
 		return (target->capability & 0x10 ? "it is protected by something older than WPA2" : "it is not protected at all: an "
 		       "open network is not joined by this");
 	}
 	at = rsn + 2;
 	end = at + rsn[1];
-	if (end - at < 8 || at[2] != 0x00 || at[3] != 0x0f || at[4] != 0xac) {
+	if (end - at < 8 || at[0] != 1 || at[1] != 0 || at[2] != 0x00 || at[3] != 0x0f || at[4] != 0xac) {
 		return ("its RSN element is not one this reads");
 	}
 	*group_cipher = at[5];
 	count = at[6] | at[7] << 8;
 	at += 8;
+	if (!count || count > (unsigned)(end - at) / 4) {
+		return ("invalid pairwise cipher list");
+	}
 	for (; count != 0 && end - at >= 4; count--, at += 4) {
 		ccmp |= at[0] == 0x00 && at[1] == 0x0f && at[2] == 0xac && at[3] == 4;
 	}
@@ -1925,8 +2187,12 @@ protection(const struct lx_target *target, unsigned *group_cipher)
 	}
 	count = at[0] | at[1] << 8;
 	at += 2;
+	if (!count || count > (unsigned)(end - at) / 4) {
+		return ("invalid AKM list");
+	}
 	for (; count != 0 && end - at >= 4; count--, at += 4) {
 		passphrase |= at[0] == 0x00 && at[1] == 0x0f && at[2] == 0xac && at[3] == 2;
+		offers_sae |= at[0] == 0x00 && at[1] == 0x0f && at[2] == 0xac && at[3] == 8;
 	}
 	/* (TKIP for what goes to everybody, CCMP between the two: WPA/WPA2 mixed, many routers' default, for old stations) */
 	if (*group_cipher != 4 && *group_cipher != 2) {
@@ -1934,6 +2200,42 @@ protection(const struct lx_target *target, unsigned *group_cipher)
 	}
 	if (!ccmp) {
 		return ("it does not offer CCMP");
+	}
+	if (want_sae) {
+		if (!offers_sae) {
+			return ("the requested SAE AKM is not offered");
+		}
+#ifdef LX_HAVE_SAE
+		if (*group_cipher != 4) {
+			return ("SAE requires CCMP for the group");
+		}
+		if (end - at < 2 || !(at[0] & 0x80)) {
+			return ("SAE requires management frame protection");
+		}
+		at += 2;
+		if (end - at == 1) {
+			return ("truncated PMKID count");
+		}
+		if (end - at >= 2) {
+			count = at[0] | at[1] << 8;
+			at += 2;
+			if (count > (unsigned)(end - at) / 16) {
+				return ("invalid PMKID list");
+			}
+			at += 16 * count;
+			if (end - at && (end - at != 4 || memcmp(at, "\x00\x0f\xac\x06", 4) != 0)) {
+				return ("unsupported group management cipher");
+			}
+		}
+		{
+			const uint8_t *rsnx = element(target->elements, target->elements_length, 244);
+			*sae = true;
+			*h2e = rsnx != NULL && rsnx[1] >= 1 && (rsnx[2] & 0x20);
+		}
+		return (NULL);
+#else
+		return ("SAE support is not built");
+#endif
 	}
 	if (!passphrase) {
 		return ("it does not take a passphrase's key of the WPA2 kind (WPA3 only, or an enterprise network)");
@@ -2084,6 +2386,9 @@ station_leave(struct lx_radio *radio)
 	key_drop(radio, &radio->group_key, false);
 	key_drop(radio, &radio->pairwise_key, true);
 	explicit_bzero(&radio->wpa, sizeof(radio->wpa));
+	explicit_bzero(radio->pmkid, sizeof(radio->pmkid));
+	radio->sae = radio->h2e = false;
+	radio->auth_length = 0;
 	for (; radio->sta != NULL && state > IEEE80211_STA_NOTEXIST; state--) {
 		station_state(radio, state, state - 1);
 	}
@@ -2193,8 +2498,8 @@ station_join(struct lx_radio *radio, const struct hakios_sta_join *what)
 	if (name_length == 0 || name_length > sizeof(radio->want)) {
 		return (EINVAL);
 	}
-	if (what->security != HAKIOS_STA_WPA2_PSK) {
-		lx_tell("lx: a network without WPA2 and a passphrase is asked for: that is not built\n");
+	if (what->security != HAKIOS_STA_WPA2_PSK && what->security != HAKIOS_STA_WPA3_SAE) {
+		lx_tell("lx: a network without WPA2/WPA3 and a passphrase is asked for: that is not built\n");
 		return (ENOTSUP);
 	}
 	if (radio->sta != NULL) {
@@ -2207,6 +2512,7 @@ station_join(struct lx_radio *radio, const struct hakios_sta_join *what)
 		    (radio->left_until - began) / 1000000000ull + 1);
 		return (EAGAIN);
 	}
+	lx_awdl_release(radio);
 	INIT_WORK(&radio->group_work, group_rekey);
 	INIT_WORK(&radio->ba_work, ba_handle);
 	radio->ba_asked = 0;
@@ -2220,6 +2526,7 @@ station_join(struct lx_radio *radio, const struct hakios_sta_join *what)
 	radio->target_fixed = false;
 	lx_os_unlock();
 	if ((ret = station_up(radio)) != 0) {
+		lx_awdl_resume(radio);
 		return (ret);
 	}
 	vif = radio->vif;
@@ -2269,14 +2576,19 @@ station_join(struct lx_radio *radio, const struct hakios_sta_join *what)
 		/* (a beacon can be heard on the channel next to its own: where it says it is counts) */
 		channel = linuxkpi_ieee80211_get_channel(hw->wiphy, linuxkpi_ieee80211_channel_to_frequency(e[2], channel->band));
 	}
-	obstacle = protection(target, &group_cipher);
+	obstacle = protection(target, &group_cipher, &radio->sae, &radio->h2e,
+	    what->security == HAKIOS_STA_WPA3_SAE);
+	if (!obstacle && radio->sae && (what->passphrase_length == 0 || what->passphrase_length > 63)) {
+		obstacle = "SAE needs the original passphrase";
+	}
 	lx_tell("lx: the network that is wanted: an access point on channel %u (%u MHz) at %d dBm, capabilities %#x, beacons every "
 	    "%u units; HT %s, VHT %s, WMM %s; %s%s\n", channel != NULL ? channel_of(channel->center_freq) : 0, channel != NULL ?
 	    channel->center_freq : 0, target->signal, target->capability, target->interval, element(target->elements,
 	    target->elements_length, 45) ? "yes" : "no", element(target->elements, target->elements_length, 191) ? "yes" : "no",
-	    vendor_element(target->elements, target->elements_length, wmm) ? "yes" : "no", obstacle == NULL ? (group_cipher == 2 ?
-	    "WPA2 with a passphrase, CCMP, and TKIP to everybody: it can be joined" : "WPA2 with a passphrase and CCMP: it can be joined") :
-	    "IT CANNOT BE JOINED: ", obstacle == NULL ? "" : obstacle);
+	    vendor_element(target->elements, target->elements_length, wmm) ? "yes" : "no", obstacle == NULL ? (radio->sae ?
+	    "WPA3 SAE, CCMP and PMF: it can be joined" : group_cipher == 2 ? "WPA2 with a passphrase, CCMP, and TKIP to everybody: "
+	    "it can be joined" : "WPA2 with a passphrase and CCMP: it can be joined") : "IT CANNOT BE JOINED: ",
+	    obstacle == NULL ? "" : obstacle);
 	if (obstacle != NULL || channel == NULL || (channel->flags & IEEE80211_CHAN_DISABLED)) {
 		return (ENOTSUP);
 	}
@@ -2284,13 +2596,14 @@ station_join(struct lx_radio *radio, const struct hakios_sta_join *what)
 	/* the key of the name and the passphrase, and what the handshake needs besides */
 	began = lx_os_nanoseconds();
 	bzero(&radio->wpa, sizeof(radio->wpa));
+	radio->wpa.sae = radio->sae;
 	radio->wpa.group_cipher = group_cipher;
-	if (what->passphrase_length != 0) {
+	if (!radio->sae && what->passphrase_length != 0) {
 		lx_wpa_pmk(what->passphrase, what->passphrase_length, name, name_length, radio->wpa.pmk);
-	} else {
+	} else if (!radio->sae) {
 		memcpy(radio->wpa.pmk, what->pmk, sizeof(radio->wpa.pmk));
 	}
-	{
+	if (!radio->sae) {
 		static uint64_t last_pmk_hash;
 		static bool last_pmk_hash_known;
 		uint64_t hash = 14695981039346656037ull;
@@ -2308,7 +2621,7 @@ station_join(struct lx_radio *radio, const struct hakios_sta_join *what)
 	memcpy(radio->wpa.peer, target->address, ETH_ALEN);
 	get_random_bytes(radio->wpa.own_nonce, sizeof(radio->wpa.own_nonce));
 	radio->wpa.rsn = radio->rsn;
-	radio->wpa.rsn_length = 22;
+	radio->wpa.rsn_length = radio->rsn_length;	/* the whole RSN element (+ RSNXE), as the association request had it */
 	/* (the access point's own, which its message 3 must repeat: protection() has found it there) */
 	e = element(target->elements, target->elements_length, 48);
 	radio->wpa.target_rsn = e;
@@ -2366,6 +2679,7 @@ station_join(struct lx_radio *radio, const struct hakios_sta_join *what)
 	memcpy(radio->sta->deflink.addr, target->address, ETH_ALEN);
 	radio->sta->deflink.sta = radio->sta;
 	radio->sta->link[0] = &radio->sta->deflink;
+	radio->sta->mfp = radio->sae;
 	station_abilities(radio, target->elements, target->elements_length);
 	ret = station_state(radio, IEEE80211_STA_NOTEXIST, IEEE80211_STA_NONE);
 	printf("lx: the access point is made known to the driver: %d\n", ret);
@@ -2377,7 +2691,16 @@ station_join(struct lx_radio *radio, const struct hakios_sta_join *what)
 	}
 	radio->reached = IEEE80211_STA_NONE;
 
-	/* authentication, of the kind that asks nothing ("open system": the passphrase is proved in the handshake) */
+	/* authentication: open system for WPA2, or SAE's commit/confirm exchange for WPA3 */
+#ifdef LX_HAVE_SAE
+	if (radio->sae) {
+		error = sae_authenticate(radio, what);
+		if (error != 0) {
+			goto out;
+		}
+		answer = ANSWER_AUTHENTICATED;
+	} else
+#endif
 	for (unsigned attempt = 0; attempt < 3 && answer == ANSWER_NONE; attempt++) {
 		radio->answer = ANSWER_NONE;
 		if ((skb = frame_new(radio, 30, &frame)) == NULL) {
@@ -2388,8 +2711,9 @@ station_join(struct lx_radio *radio, const struct hakios_sta_join *what)
 		frame_send(radio, skb);
 		answer = answer_wait(radio, 500);
 	}
-	lx_tell("lx: AUTHENTICATION: %s (status %u)\n", answer == ANSWER_AUTHENTICATED ? "the access point accepts" : answer ==
-	    ANSWER_NONE ? "NO ANSWER from the access point to three requests" : "THE ACCESS POINT REFUSES", radio->answer_status);
+	lx_tell("lx: AUTHENTICATION: %s (status %u)\n", answer == ANSWER_AUTHENTICATED ? (radio->sae ? "SAE accepts" : "the access "
+	    "point accepts") : answer == ANSWER_NONE ? "NO ANSWER from the access point to three requests" : "THE ACCESS POINT REFUSES",
+	    radio->answer_status);
 	if (answer != ANSWER_AUTHENTICATED || (ret = station_state(radio, IEEE80211_STA_NONE, IEEE80211_STA_AUTH)) != 0) {
 		error = answer == ANSWER_NONE ? ETIMEDOUT : ECONNREFUSED;
 		goto out;
@@ -2494,10 +2818,12 @@ station_join(struct lx_radio *radio, const struct hakios_sta_join *what)
 	radio->signal = target->signal;
 	radio->joined = true;
 	lx_os_net_link(1);
+	lx_awdl_resume(radio);
 	lx_tell("lx: THE NETWORK IS JOINED: frames can pass\n");
 	return (0);
 out:
 	station_leave(radio);
+	lx_awdl_resume(radio);
 	return (error);
 }
 
@@ -2607,7 +2933,13 @@ boundary_power(bool on)
 		station_leave(radio);
 		lx_tell("lx: the network is left\n");
 	}
-	station_down(radio);
+	/*
+	 * WCN3998's firmware/WLFW cannot be stopped and started again cleanly: after ath10k_stop()
+	 * the next start gets QMI config error 90.  Keep the radio initialized while Darwin turns
+	 * Wi-Fi off; turning it on again then needs no firmware reload, and scans/joins are gated
+	 * by the station layer's power state.
+	 */
+	lx_tell("lx: the radio stays initialized while Wi-Fi is off\n");
 	return (0);
 }
 

@@ -14,6 +14,7 @@ void lx_wpa_pmk(const unsigned char *passphrase, unsigned passphrase_length, con
     unsigned char pmk[32]);
 
 struct lx_wpa {
+	int sae;				/* SAE PMK: SHA-256 PTK, AES-CMAC MIC, and PMF (the group IGTK is checked here) */
 	unsigned char pmk[32];			/* (wiped once message 3 has proven the keys: no handshake comes after it) */
 	unsigned char own[6], peer[6];		/* the station's address and the access point's */
 	unsigned char own_nonce[32];		/* 32 bytes nobody can guess, fresh for every handshake */
@@ -35,6 +36,9 @@ struct lx_wpa {
 						 * already the station's way round) ... */
 	unsigned group_length, group_index;	/* ... its length, and its number (1 to 3) */
 	unsigned char group_counter[8];		/* ... and the packet number its frames have got to ("RSC") */
+	unsigned char igtk[16];			/* the integrity key for broadcast management frames (BIP, PMF) ... */
+	unsigned char igtk_counter[6];		/* ... and the packet number (IPN) those frames have got to */
+	unsigned igtk_index, igtk_valid;	/* ... its key number (4 or 5), and whether the AP sent one */
 };
 
 /*
@@ -53,5 +57,7 @@ enum {
 };
 int lx_wpa_message(struct lx_wpa *wpa, const unsigned char *message, unsigned length, unsigned char *reply,
     unsigned *reply_length, const char **why);
+/* A robust management frame: 0 when it is genuine and not played again, -1 when it is dropped (PMF only) */
+int lx_wpa_mgmt(struct lx_wpa *wpa, const unsigned char *frame, unsigned length, int decrypted);
 
 #endif

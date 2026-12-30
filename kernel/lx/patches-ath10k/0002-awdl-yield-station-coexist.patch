@@ -1,0 +1,91 @@
+--- a/mac.c
++++ b/mac.c
+@@ -9471,6 +9471,10 @@
+ }
+ 
+ 
++/* HAKIOS: the AWDL NDI vdev, kept so a station join can release the radio and AWDL can be started again. */
++static int ath10k_hakios_ndi_vdev = -1;
++static u8 ath10k_hakios_ndi_mac[6];
++
+ /* HAKIOS: arm/clear a MAC address in the firmware RX filter (WMI_VDEV_ADD_MAC_ADDR_TO_RX_FILTER).
+  * Used by the AWDL engine so that frames for awdl0's MAC (and multicast AWDL Action frames)
+  * reach the host while the station vdev is up. */
+@@ -9575,6 +9579,8 @@
+ 		ath10k_info(ar, "hakios NDI vdev %d setup sync: %d\n", vdev_id, ret);
+ 	}
+ 	if (!ret) {
++		ath10k_hakios_ndi_vdev = vdev_id;
++		memcpy(ath10k_hakios_ndi_mac, ndi_mac, 6);
+ 		/* Install a minimal beacon template before VDEV_UP (qcacld start-BSS does this). */
+ 		u8 bcn[128];
+ 		static const u8 bcast_addr[6] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
+@@ -9786,6 +9792,68 @@
+ 	mutex_unlock(&ar->conf_mutex);
+ 	return ret;
+ }
++
++/* HAKIOS: stop a vif that the AWDL helper started without bringing it up, so that a real
++ * station join can assign its own channel context (assign_vif_chanctx refuses is_started). */
++int
++ath10k_hakios_station_stop(struct ieee80211_hw *hw, struct ieee80211_vif *vif)
++{
++	struct ath10k *ar = hw->priv;
++	struct ath10k_vif *arvif = (void *)vif->drv_priv;
++	int ret = 0;
++
++	if (!ar || !vif)
++		return -EINVAL;
++	mutex_lock(&ar->conf_mutex);
++	if (arvif->is_started && !arvif->is_up) {
++		ret = ath10k_vdev_stop(arvif);
++		if (!ret) {
++			arvif->is_started = false;
++			ath10k_info(ar, "hakios vif %u stopped (AWDL yield)\n", arvif->vdev_id);
++		}
++	} else if (arvif->is_started) {
++		ret = -EBUSY;
++	}
++	mutex_unlock(&ar->conf_mutex);
++	return ret;
++}
++
++/* HAKIOS: tear down the AWDL NDI vdev before a station join or scan needs the radio. */
++int
++ath10k_hakios_ndi_stop(struct ieee80211_hw *hw)
++{
++	struct ath10k *ar = hw->priv;
++	int vdev_id, ret = 0;
++	u8 mac[6];
++
++	if (!ar)
++		return -ENODEV;
++	mutex_lock(&ar->conf_mutex);
++	vdev_id = ath10k_hakios_ndi_vdev;
++	if (vdev_id < 0) {
++		mutex_unlock(&ar->conf_mutex);
++		return 0;
++	}
++	memcpy(mac, ath10k_hakios_ndi_mac, 6);
++	ath10k_hakios_ndi_vdev = -1;
++
++	/* The NDI self-peer never gets a peer-delete event on WCN3998; fire the WMI delete and drop the local peer without waiting (that wait alone is 3 s). */
++	(void)ath10k_wmi_peer_delete(ar, vdev_id, mac);
++	ath10k_peer_cleanup(ar, vdev_id);
++	reinit_completion(&ar->vdev_setup_done);
++	reinit_completion(&ar->vdev_delete_done);
++	ret = ath10k_wmi_vdev_stop(ar, vdev_id);
++	if (!ret)
++		ret = ath10k_vdev_setup_sync(ar);
++	if (!ret)
++		ret = ath10k_wmi_vdev_delete(ar, vdev_id);
++	if (!ret)
++		ret = ath10k_vdev_delete_sync(ar);
++	ar->free_vdev_map |= 1LL << (unsigned)vdev_id;
++	ath10k_info(ar, "hakios NDI vdev %d stop/delete: %d\n", vdev_id, ret);
++	mutex_unlock(&ar->conf_mutex);
++	return ret;
++}
+ 
+ static const struct ieee80211_ops ath10k_ops = {
+ 	.tx				= ath10k_mac_op_tx,

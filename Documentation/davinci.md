@@ -17,7 +17,7 @@ are marked as open rather than claimed as working.
 | --- | --- | --- |
 | 🔊 Audio | TFA9874 speaker on PRIMARY_MI2S_RX (AFE port `0x1000`), SM7150 ADSP audio services, speaker volume applied in `HakiosAudio.driver`, microphone capture and call audio through Q6Voice/IMS. Boot arguments: `adsp=1 sound=4 sound_pause=200 mic=4 haptic=5` | ✅ |
 | ♋ Cellular | Integrated SM7150 baseband via Sahara/QMI/QRTR and IPA: network registration, mobile data, SMS and bidirectional VoLTE calls work. `modem=1`; `libhakios-modem` / `BoardBaseband` provide the CommCenter/IMS bridge. VoWiFi is not implemented | ⚠️ VoWiFi open |
-| 🛜 Wi-Fi | WCN3998 over SNOC with Linux ath10k on the LinuxKPI layer: firmware/WLFW load, `en0`, DHCP and data traffic work (`wifi=1` **requires** `modem=1` and a cold boot for the WLAN power domain; TLMM GPIO73 is driven by `drivers/board/wifi.c`). `wifid` scanning/association is still incomplete (Settings shows “Searching”; `apple80211` returns `CURRENT_NETWORK` error 6), so AirDrop works through AWDL without an associated Wi-Fi AP | ⚠️ station scan/join open |
+| 🛜 Wi-Fi | WCN3998 over SNOC with Linux ath10k on the LinuxKPI layer: firmware/WLFW load, `en0`, station scan and auto-join on 2.4 and 5 GHz, WPA2-PSK (CCMP) and WPA3-SAE with PMF, DHCP/IPv4 and data traffic work (`wifi=1` **requires** `modem=1` and a cold boot for the WLAN power domain; TLMM GPIO73 is driven by `drivers/board/wifi.c`). WEP, WPA-PSK (TKIP), OWE and WPA-Enterprise are not implemented yet; see [davinci-wifi.md](davinci-wifi.md) | ✅ (WPA2/WPA3) |
 | 🔵 Bluetooth | WCN3998 on UART, controller identification and HCI flow to `bluetoothd` (`bt=2 bl_auto=1`). BLE Extended Advertising works with the stock iOS 27 HCI path (`0x2036/0x2037/0x2039`); no vendor F38/F47 bridge is needed | ✅ |
 | 📡 AWDL / AirDrop | Software AWDL interface `awdl0` published as an `IO80211P2PInterface` (role `AirLink`) with `HakiosAwdlClient`; `wifip2pd` creates its `AWDLInterface` and `sharingd` emits the genuine Apple Type 5 AirDrop BLE advertisement (`ff 4c 00 05 12 …`) with AirDrop set to **Everyone**. Boot arguments: `awdl=1 awdl_chan=149 awdl_dwell_ms=80 awdl_dwell_interval_ms=2000`; see [davinci-awdl.md](davinci-awdl.md) | ⚠️ broadcast Action RX open |
 | 🌏 Location | SM7150 GNSS through the modem's QRTR LOC service; XTRA/network time helpers and `locationd` plumbing are present, but fixes are still flaky and not reliable indoors. See [davinci-location.md](davinci-location.md) | ⚠️ flaky |
@@ -43,12 +43,15 @@ are marked as open rather than claimed as working.
   outdoors before treating location as reliable.
 - **GPU icon baking**: icons baked on the Adreno 618 come out wrong; use the CPU icon service
   (`iconservicesagent`) instead of GPU baking until the Adreno/Arcturus path is fixed.
-- **Wi-Fi station mode**: the radio and AWDL work, but `wifid` still cannot scan or associate
-  (`CURRENT_NETWORK` error 6).
+- **Wi-Fi security**: WPA2-PSK (CCMP) and WPA3-SAE (H2E, PMF) work on both bands; WEP,
+  WPA-PSK (TKIP), OWE and WPA/WPA2/WPA3-Enterprise are not implemented yet.
 - **AWDL**: unicast RX and AirDrop BLE advertising work; broadcast Action RX without the
   unstable monitor vdev and the `_airdrop._tcp` presence tables are still open. A monitor vdev on
   this WCN3998 firmware crashes after roughly 77–116 seconds, so do not rely on it.
 - **VoWiFi**: not implemented yet; VoLTE, SMS and mobile data work.
+- **Incoming calls (intermittent)**: an incoming call during an LTE→UMTS transition can be
+  reported twice and disconnect immediately after answering, with the UI showing “user busy”;
+  mobile data itself still works. See [davinci-modem.md](davinci-modem.md#known-open-issue-incoming-calls-failing-with-user-busy).
 - **USB flakiness**: after a loader `oem flashboot`, Linux occasionally logs `usb 1-3: USB
   disconnect` / `Cannot enable. Maybe the USB cable is bad?` and fastboot disappears. PCI/XHCI
   bind-unbind or resets do not restore it; reboot the phone to fastboot and continue.
