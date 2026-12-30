@@ -19,3 +19,5 @@ EXPORT_MI_LIST = ${KERNELFILES}
 EXPORT_MI_DIR = sys/board
 
 include $(MakeInc_rule)
+
+include $(MakeInc_dir)
