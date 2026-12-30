@@ -84,7 +84,7 @@ if [ "$(cat src/ath10k/.release 2>/dev/null)" != "$VERSION $SHA256 $A10PATCHES" 
 		linux-$VERSION/drivers/net/wireless/ath/ath.h \
 		linux-$VERSION/drivers/net/wireless/ath/regd.h linux-$VERSION/drivers/net/wireless/ath/regd_common.h \
 		linux-$VERSION/drivers/net/wireless/ath/dfs_pattern_detector.h linux-$VERSION/drivers/net/wireless/ath/dfs_pri_detector.h \
-		linux-$VERSION/drivers/net/wireless/ath/debug.h linux-$VERSION/drivers/net/wireless/ath/spectral_common.h \
+		linux-$VERSION/drivers/net/wireless/ath/spectral_common.h \
 		linux-$VERSION/drivers/net/wireless/ath/main.c linux-$VERSION/drivers/net/wireless/ath/regd.c \
 		linux-$VERSION/drivers/net/wireless/ath/hw.c linux-$VERSION/drivers/net/wireless/ath/key.c \
 		linux-$VERSION/drivers/net/wireless/ath/dfs_pattern_detector.c linux-$VERSION/drivers/net/wireless/ath/dfs_pri_detector.c \
