@@ -2584,6 +2584,7 @@ static struct block gpu = { "gpu", 0, 0x40000 };                        /* soc: 
 #define GPU_WORD(n)             (4u * (n))
 #define RBBM_INT_0_STATUS       GPU_WORD(0x0201)
 #define RBBM_STATUS             GPU_WORD(0x0210)
+#define RBBM_STATUS_BUSY        (1u << 23)      /* GPU_BUSY_IGN_AHB: linux a6xx_idle */
 #define RBBM_CLOCK_CNTL         GPU_WORD(0x00ae)
 #define CP_RB_BASE              GPU_WORD(0x0800)
 #define GMU_CORE_REQUEST        (1u << 30)      /* of host2gmu_intr_set: keep the 3D core up for us; bit 31: no more */
@@ -2602,6 +2603,11 @@ static uint32_t gpu_nap_count, gpu_nap_wakes, gpu_nap_fails;
 static LCK_GRP_DECLARE(gpu_nap_lck_grp, "hakios-adreno-nap");
 static LCK_MTX_DECLARE(gpu_nap_lock, &gpu_nap_lck_grp);
 static bool gpu_nap_started, gpu_nap_said;
+/* pm_gpu=1: the level by load and idle, as Android's msm-adreno-tz; 0 leaves the plain nap (gpu_nap_ms) in charge */
+static uint32_t gpu_pm_on, gpu_pm_idle_ms = 80, gpu_pm_floor = 4, gpu_pm_level;
+static uint32_t gpu_pm_changes, gpu_pm_looks, gpu_pm_busy, gpu_pm_wakes;
+#define GPU_PM_LEVELS 16
+static uint64_t gpu_pm_ticks[GPU_PM_LEVELS];
 
 /*
  * What the vendor's driver sends at this point (a6xx_hfi_start; Linux the same with fewer
@@ -4731,10 +4737,10 @@ gpu_dcvs_level(uint32_t level, const char *why)
 static void
 gpu_nap_wake(void)
 {
-	uint64_t t0 = mach_absolute_time();
-
-	if (gpu_nap_low) {
+	gpu_last_submit = mach_absolute_time();
+	if (gpu_nap_low || gpu_pm_on) {
 		lck_mtx_lock(&gpu_nap_lock);
+		gpu_last_submit = mach_absolute_time();
 		uint32_t want = gpu_top_level;
 
 		if (gpu_thermal_cap != 0 && gpu_thermal_cap < want) {
@@ -4743,14 +4749,18 @@ gpu_nap_wake(void)
 		if (gpu_screen_dark) {
 			want = 1;
 		}
-		if (gpu_nap_low && gpu_dcvs_level(want, NULL)) {
-			gpu_nap_low = false;
-			gpu_nap_wakes++;
+		if (gpu_dcvs_level(want, NULL)) {
+			if (gpu_nap_low) {
+				gpu_nap_low = false;
+				gpu_nap_wakes++;
+			}
+			if (gpu_pm_on) {
+				gpu_pm_level = want;
+				gpu_pm_wakes++;
+			}
 		}
 		lck_mtx_unlock(&gpu_nap_lock);
 	}
-	gpu_last_submit = mach_absolute_time();
-	(void)t0;
 	thread_wakeup((event_t)&gpu_nap_event);
 }
 
@@ -4782,6 +4792,108 @@ gpu_nap_thread(void *arg, wait_result_t result)
 	thread_terminate(current_thread());
 }
 
+/*
+ * pm_gpu=1: the 3D core's level by its load, a 10 ms look as Android's msm-adreno-tz does: 80 ms without a
+ * submission asks for the lowest level; while work is recent the top stays available and a quiet core drops
+ * one level per six quiet 50 ms windows, never below pm_gpu_floor (default 4). The thermal cap and the dark
+ * display compose on top; the first submission restores the top synchronously (gpu_nap_wake).
+ */
+static void
+gpu_pm_thread(void *arg, wait_result_t result)
+{
+	uint32_t level = gpu_top_level, quiet_windows = 0, window_busy = 0, window_looks = 0;
+	uint64_t said, period, ticks_at;
+
+	(void)arg;
+	(void)result;
+	nanoseconds_to_absolutetime(5 * NSEC_PER_SEC, &period);
+	said = ticks_at = mach_absolute_time();
+	while (gpu_kept) {
+		uint64_t now, ns;
+		uint32_t idle_ms, want, top = gpu_top_level, cap;
+
+		assert_wait_timeout((event_t)&gpu_nap_event, THREAD_UNINT, 10, NSEC_PER_MSEC);
+		thread_block(THREAD_CONTINUE_NULL);
+		if (!gpu_kept) {
+			break;
+		}
+		lck_mtx_lock(&gpu_nap_lock);
+		now = mach_absolute_time();
+		absolutetime_to_nanoseconds(now - gpu_last_submit, &ns);
+		idle_ms = (uint32_t)MIN(ns / NSEC_PER_MSEC, 0xfffffff0ull);
+		if (gpu_pm_level != 0) {
+			level = gpu_pm_level;
+		}
+		if (gx_on("a load look")) {
+			gpu_pm_looks++;
+			window_looks++;
+			if (rd(gpu.base + RBBM_STATUS) & RBBM_STATUS_BUSY) {
+				gpu_pm_busy++;
+				window_busy++;
+			}
+		}
+		want = level;
+		if (gpu_screen_dark || idle_ms >= gpu_pm_idle_ms) {
+			want = 1;
+			quiet_windows = 0;
+		} else if (level < top && (idle_ms < 20 || window_busy * 2 > window_looks + 1)) {
+			want = top;
+		}
+		if (window_looks >= 5) {
+			if (!gpu_screen_dark && idle_ms < gpu_pm_idle_ms) {
+				if (window_busy * 4 > window_looks) {
+					want = window_busy * 2 > window_looks ? top : want;
+					quiet_windows = 0;
+				} else if (++quiet_windows >= 6 && level > gpu_pm_floor && level > 1) {
+					want = level - 1;
+					quiet_windows = 0;
+				}
+			}
+			window_busy = window_looks = 0;
+		}
+		cap = gpu_thermal_cap != 0 && gpu_thermal_cap < top ? gpu_thermal_cap : top;
+		if (want > cap) {
+			want = cap;
+		}
+		if (want < 1) {
+			want = 1;
+		}
+		if (want != gpu_applied_level) {
+			if (gpu_dcvs_level(want, NULL)) {
+				gpu_pm_changes++;
+			}
+		}
+		gpu_pm_level = want;
+		gpu_pm_ticks[gpu_applied_level < GPU_PM_LEVELS ? gpu_applied_level : 0] += now - ticks_at;
+		ticks_at = now;
+		lck_mtx_unlock(&gpu_nap_lock);
+		if (now - said >= period) {
+			char line[220];
+			size_t at = 0;
+			uint64_t span = now - said;
+
+			lck_mtx_lock(&gpu_nap_lock);
+			for (uint32_t i = 1; i < GPU_PM_LEVELS && i <= gpu_top_level && gpu_profile != NULL; i++) {
+				uint64_t share = span ? gpu_pm_ticks[i] * 100 / span : 0;
+
+				if (share != 0) {
+					at += (size_t)snprintf(line + at, sizeof(line) - at, " %u=%llu%%",
+					    gpu_profile->speeds[i].khz / 1000, (unsigned long long)share);
+				}
+			}
+			memset(gpu_pm_ticks, 0, sizeof(gpu_pm_ticks));
+			lck_mtx_unlock(&gpu_nap_lock);
+			line[at] = 0;
+			printf("pm: gpu (MHz=share of time):%s; %u changes, core busy %u%% of %u looks, idle for %u ms, now level %u%s\n",
+			    line, gpu_pm_changes, gpu_pm_looks ? 100 * gpu_pm_busy / gpu_pm_looks : 0, gpu_pm_looks,
+			    idle_ms == ~0u ? 0 : idle_ms, gpu_applied_level, gpu_screen_dark ? " (screen dark)" : "");
+			gpu_pm_changes = gpu_pm_looks = gpu_pm_busy = 0;
+			said = now;
+		}
+	}
+	thread_terminate(current_thread());
+}
+
 static void
 gpu_nap_start(void)
 {
@@ -4791,19 +4903,39 @@ gpu_nap_start(void)
 		return;
 	}
 	PE_parse_boot_argn("gpu_nap_ms", &gpu_nap_ms, sizeof(gpu_nap_ms));
-	if (gpu_nap_ms == 0) {
+	PE_parse_boot_argn("pm_gpu", &gpu_pm_on, sizeof(gpu_pm_on));
+	PE_parse_boot_argn("pm_gpu_idle_ms", &gpu_pm_idle_ms, sizeof(gpu_pm_idle_ms));
+	PE_parse_boot_argn("pm_gpu_floor", &gpu_pm_floor, sizeof(gpu_pm_floor));
+	if (gpu_pm_on) {
+		if (gpu_pm_idle_ms < 10) {
+			gpu_pm_idle_ms = 10;
+		}
+		if (gpu_pm_floor < 1) {
+			gpu_pm_floor = 1;
+		}
+		if (gpu_pm_floor > gpu_top_level) {
+			gpu_pm_floor = gpu_top_level;
+		}
+		gpu_nap_ms = 0;
+	}
+	if (gpu_nap_ms == 0 && !gpu_pm_on) {
 		return;
 	}
 	if (gpu_nap_ms < 2) {
 		gpu_nap_ms = 2;
 	}
 	gpu_last_submit = mach_absolute_time();
-	if (kernel_thread_start(gpu_nap_thread, NULL, &thread) == KERN_SUCCESS) {
-		thread_set_thread_name(thread, "adreno-nap");
+	if (kernel_thread_start(gpu_pm_on ? gpu_pm_thread : gpu_nap_thread, NULL, &thread) == KERN_SUCCESS) {
+		thread_set_thread_name(thread, gpu_pm_on ? "adreno-pm" : "adreno-nap");
 		thread_deallocate(thread);
 		gpu_nap_started = true;
-		printf("adreno: gpu nap: after %u ms idle the 3D core is asked for its lowest speed; a submission wakes it (gpu_nap_ms=0 off)\n",
-		    gpu_nap_ms);
+		if (gpu_pm_on) {
+			printf("adreno: pm_gpu=1: the 3D core's level by its load (idle %u ms: lowest; busy: %u MHz; floor level %u)\n",
+			    gpu_pm_idle_ms, gpu_profile->speeds[gpu_top_level].khz / 1000, gpu_pm_floor);
+		} else {
+			printf("adreno: gpu nap: after %u ms idle the 3D core is asked for its lowest speed; a submission wakes it (gpu_nap_ms=0 off)\n",
+			    gpu_nap_ms);
+		}
 	}
 }
 
@@ -4846,6 +4978,9 @@ hakios_adreno_set_cap(uint32_t max_level)
 	gpu_thermal_cap = max_level;
 	uint32_t want = max_level;
 
+	if (gpu_pm_on && gpu_pm_level != 0 && gpu_pm_level < want) {
+		want = gpu_pm_level;
+	}
 	if (gpu_nap_low || gpu_screen_dark) {
 		want = 1;
 	}
@@ -4871,8 +5006,11 @@ hakios_adreno_screen_dark(bool dark)
 	if (gpu_nap_low || dark) {
 		want = 1;
 	}
-	(void)gpu_dcvs_level(want, dark ? "screen dark" : "screen lit");
+	if (gpu_dcvs_level(want, dark ? "screen dark" : "screen lit") && gpu_pm_on) {
+		gpu_pm_level = want;
+	}
 	lck_mtx_unlock(&gpu_nap_lock);
+	thread_wakeup((event_t)&gpu_nap_event);
 }
 
 /*
