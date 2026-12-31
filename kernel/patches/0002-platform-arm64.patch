@@ -469,6 +469,22 @@ diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
  		platform_cache_idle_enter();
  #endif
  
+@@ -698,12 +703,15 @@ cpu_idle_exit(boolean_t from_reset)
+ 	Idle_load_context();
+ }
+ 
++extern void mc_sha256_ce_check_cpu(void); /* hakios: crypto/mc_provider.c */
++
+ void
+ cpu_init(void)
+ {
+ 	cpu_data_t     *cdp = getCpuDatap();
+ 	arm_cpu_info_t *cpu_info_p;
+ 
+ 	assert(exception_stack_pointer() != 0);
++	mc_sha256_ce_check_cpu();
+ 
+ 	if (cdp->cpu_type != CPU_TYPE_ARM64) {
 diff --git a/osfmk/arm64/kpc.c b/osfmk/arm64/kpc.c
 --- a/osfmk/arm64/kpc.c
 +++ b/osfmk/arm64/kpc.c

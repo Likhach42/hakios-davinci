@@ -261,6 +261,7 @@ struct hakios_board {
 	struct {
 		uint16_t peripheral;            /* its QG block: the average voltage and current (registers 0x4800) */
 		uint16_t min_mv, max_mv;        /* the design voltages the charge is estimated between */
+		uint16_t adc;                   /* the PMIC's ADC the battery's thermistor is on (qcom,spmi-adc5, vadc@3100: 0x031; board/pmic_adc.c); 0: none named */
 		const char *name;               /* for the log: "the PM6150's QG" */
 	} battery_qg;
 

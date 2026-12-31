@@ -40,4 +40,4 @@ export XNU_ARCH
 # built without -- to save UAO across a switch, and to tell user space the FPU has half precision. The Snapdragons'
 # cores have all of it (Cortex-A55 and A78: ARMv8.2-A, LSE, UAO, FP16); the A78s are what it is tuned for. A machine of
 # older cores (an ARMv8.0 QEMU CPU) sets XNU_CPU_FLAGS= empty.
-export XNU_CPU_FLAGS="${XNU_CPU_FLAGS--march=armv8.2-a -mtune=cortex-a78 -D__ARM_ARCH_8_2__=1}"
+export XNU_CPU_FLAGS="${XNU_CPU_FLAGS--march=armv8.2-a+crypto -mtune=cortex-a78 -D__ARM_ARCH_8_2__=1}"

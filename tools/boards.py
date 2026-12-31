@@ -167,7 +167,7 @@ BOARD_SCHEMA = {
                 'reset': (int, False), 'sound_pins': ([int], False), 'sound_function': (int, False), 'tdm': (int, False)},
     'buttons': {'pon': (int, True), 'volume_up': (int, True), 'pon_name': (str, False), 'volume_up_name': (str, False)},
     'rtc': {'peripheral': (int, True), 'name': (str, False)},
-    'battery_qg': {'peripheral': (int, True), 'name': (str, False), 'min_mv': (int, False), 'max_mv': (int, False)},
+    'battery_qg': {'peripheral': (int, True), 'name': (str, False), 'min_mv': (int, False), 'max_mv': (int, False), 'adc': (int, False)},
     'adsp': {'firmware': (str, True), 'memory': (int, True), 'memory_size': (int, True),
              'charge_counter_divisor': (int, False)},
     'gpu': {'model': (str, True), 'chip_id': (int, True), 'firmware': (str, True), 'gmem_kb': (int, True),
@@ -903,6 +903,9 @@ def load(problems=None):
                                                     "fuel gauge's registers (0x048: slave 0, registers 0x4800)")
             if qg.get('min_mv', 3400) >= qg.get('max_mv', 4400) or qg.get('min_mv', 3400) < 1000:
                 problems.add(f'{rel} [battery-qg]', 'min-mv and max-mv are the design voltages, min below max (about 3400 and 4400)')
+            if 'adc' in qg and (not 0 < qg['adc'] <= 0xfff or qg['adc'] & 0xff == 0):
+                problems.add(f'{rel} [battery-qg]', f'adc = {qg["adc"]:#x}: SPMI slave << 8 | the high byte of the '
+                                                    "ADC's registers (0x031: slave 0, registers 0x3100)")
         adsp = data.get('adsp')
         if adsp is not None:
             if adsp['memory_size'] == 0 or adsp['memory_size'] & 0xfff:
@@ -1203,8 +1206,9 @@ def table_text(socs, boards):
         qg = board.get('battery_qg')
         if qg:
             name = f', .name = {c_string(qg["name"])}' if 'name' in qg else ''
+            adc = f', .adc = {qg["adc"]:#05x}' if 'adc' in qg else ''
             out.append(f'\t\t.battery_qg = {{ .peripheral = {qg["peripheral"]:#05x}, '
-                       f'.min_mv = {qg.get("min_mv", 3400)}, .max_mv = {qg.get("max_mv", 4400)}{name} }},')
+                       f'.min_mv = {qg.get("min_mv", 3400)}, .max_mv = {qg.get("max_mv", 4400)}{adc}{name} }},')
         motor = board.get('haptic')
         if motor:
             fields = []

@@ -331,6 +331,9 @@ battery_tell_ios(const struct loader_battery *sample)
 	}
 }
 
+/* board/pmic_adc.c: the battery's temperature measured by the PMIC's ADC, tenths of a degree; false: not known */
+extern bool hakios_pmic_adc_battery(int *dc);
+
 /* ---- the PMIC's own fuel gauge: PM6150's QG over SPMI (feature battery-qg) ----------------------------- */
 
 /*
@@ -875,6 +878,15 @@ battery_poll(void)
 		}
 		from_qg = true;
 	}
+	bool adc_ok = false;
+	{
+		int adc_dc;
+
+		if (hakios_pmic_adc_battery(&adc_dc)) {
+			sample.temperature_c = (adc_dc + (adc_dc < 0 ? -5 : 5)) / 10;
+			adc_ok = true;
+		}
+	}
 	lck_mtx_lock(&battery_report_lock);
 	if (from_qg) {
 		fresh = true;
@@ -893,7 +905,7 @@ battery_poll(void)
 		lck_mtx_unlock(&battery_report_lock);
 		return;
 	}
-	if (fresh) {
+	if (fresh || adc_ok) {
 		__atomic_store_n(&battery_fresh_at, mach_absolute_time(), __ATOMIC_RELAXED);
 		__atomic_store_n(&battery_heard, true, __ATOMIC_RELAXED);
 	}

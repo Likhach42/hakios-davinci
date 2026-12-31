@@ -95,6 +95,7 @@
 	// (sm7150-xiaomi-common.dtsi: 3.4 V to 4.4 V; charge full design 4000 mAh).
 	battery-qg {
 		peripheral = <0x048>;
+		adc = <0x031>;          // PM6150 ADC (vadc@3100), bat_therm channel 0x4a: the battery's temperature
 		name = "the PM6150's QG";
 		min-mv = <3400>;
 		max-mv = <4400>;
