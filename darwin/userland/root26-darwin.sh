@@ -381,6 +381,18 @@ fi
 mkdir -p "$T/lib/HakiosAudio.driver"
 cp "$OBJ/HakiosAudio" "$T/lib/HakiosAudio.driver/HakiosAudio"
 cp "$RN/../components/audio/audio_plugin.plist" "$T/lib/HakiosAudio.driver/Info.plist"
+# corepref (components/corepref): CoreMedia's wirelessdisplay_max_count=1, which ReplayKit needs for the recording's
+# virtual display; it is built by inj26.sh into obj/ and was missing from the slim root.
+[ ! -x "$OBJ/corepref" ] || { mkdir -p "$T/bin"; cp "$OBJ/corepref" "$T/bin/corepref"; }
+# working D53p tunings overlay (the headset_general speaker graph, native AU/VPV9, Haptics) and its two bind mount
+# helpers: Apple's tunings are not in the repository, so the IOS tree keeps them in audio-overlay (see darwin/README.md).
+if [ -d "$IOS/audio-overlay" ]; then
+	mkdir -p "$T/lib" "$T/bin" "$T/mnt"
+	cp -a "$IOS/audio-overlay/lib/." "$T/lib/"
+	cp -a "$IOS/audio-overlay/bin/vadoverlay" "$IOS/audio-overlay/bin/uioverlay" "$T/bin/"
+	cp -a "$IOS/audio-overlay/mnt/." "$T/mnt/"
+	echo "  D53p audio overlay and bind helpers: lib/D53pVAD, lib/D53pAU, lib/D53pVPV9, lib/D53pTunings, bin/vadoverlay, bin/uioverlay"
+fi
 # VideoToolbox's decoder for the phone's video hardware (inj26.sh): the image's videodecoders directory is bound on
 # /System/Library/VideoDecoders by init with hakios_vdec=1 (init/init.c), and mkimage26 may link the same file.
 if [ -f "$OBJ/HakiosVideo" ]; then

@@ -366,7 +366,7 @@ static void uva_work_serial(void)
  if (uva_session.mvm || uva_session.route) error = uva_session_stop();
  if (!error) {
   config.vsid = uva_option("vsid", uva_arg("voice_vsid", 0x11c05000), 16);
-  config.tx_topology = uva_option("tx-topology", 0x10f70, 16);
+  config.tx_topology = uva_option("tx-topology", uva_arg("voice_topo", 0) ? 0x10f89 : 0x10f70, 16);
   config.rx_topology = uva_option("rx-topology", 0x10f77, 16);
   config.cvp_version = uva_option("cvp-api", uva_arg("voice_cvp", 2), 10);
   config.volume_steps = uva_option("volume-steps", 5, 10);

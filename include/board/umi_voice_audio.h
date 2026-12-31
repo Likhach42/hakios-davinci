@@ -21,6 +21,8 @@
  *   voice_mic=0     no microphone (downlink only)
  *   voice_vsid=X    the voice system ID as a number (default 0x11c05000, VoiceMMode1); see PLAN.md
  *   voice_cvp=N     CVP media-format API (2, default, or 1)
+ *   voice_topo=1    the stock EC/NS uplink topology (0x10f89) instead of pass-through (0x10f70): echo cancellation
+ *                   and noise suppression on the call's microphone; needs the ACDB calibration data, so off by default
  *   voice_qrtr_fwd=1  (3d) forward QRTR between the SDX55 (MHI IPCR) and the audio DSP (GLINK IPCRTR), as Android's
  *                   kernel does on kona (mhi_qrtr net-id 3, adsp_qrtr net-id 2, net: qrtr: forwarding by net id):
  *                   each side learns the other's services and their datagrams cross the AP. Default 0 (off).
