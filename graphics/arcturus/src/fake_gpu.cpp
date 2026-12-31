@@ -2906,6 +2906,9 @@ int FakeGpu::call(uint32_t request, void* data, size_t size) {
         r->height = s.height;
         r->pixelFormat = s.pixelFormat;
         r->planes = s.planes;
+        r->compressed = 0;
+        r->flagOffset = 0;
+        r->flagPitch = 0;
         if (r->handle == kHakiosDescribe) {
             r->handle = 0;
             return 0;

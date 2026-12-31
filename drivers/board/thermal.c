@@ -64,6 +64,9 @@
 extern void hakios_backlight_set_cap(uint32_t level);
 extern void hakios_tl(const char *format, ...) __printflike(1, 2);
 extern uint32_t hakios_adreno_core_mhz(void);
+extern bool hakios_adreno_cap_range(uint32_t *lowest, uint32_t *top);
+extern bool hakios_adreno_set_cap(uint32_t max_level);
+extern uint32_t hakios_adreno_cap_mhz(void);
 extern int hakios_scmi_perf_domain(unsigned domain, uint32_t *found, uint32_t *top);
 extern int hakios_scmi_perf_set(unsigned domain, uint32_t level);
 extern bool hakios_cpufreq_governed(unsigned domain);
@@ -98,6 +101,11 @@ static unsigned groups;                         /* how many groups of cores the 
 static bool scmi;                               /* the groups are SCMI performance domains (no EPSS) */
 static volatile int32_t hottest = TH_NONE;
 static volatile uint32_t step, most;
+/* the GPU's own cap (A618 via the GMU): its hottest sensor and level, from 1 to top */
+static struct th_policy gpu_policy = { 700, 620, 950 };
+static uint32_t gpu_step, gpu_most, gpu_low = 1, gpu_top, gpu_applied;
+static bool gpu_known;
+static volatile int32_t gpu_hot = TH_NONE;
 
 #define HAKIOS_MMIO_SYNC
 #include "mmio.h"
@@ -231,6 +239,61 @@ read_table(unsigned d)
 	}
 }
 
+/* the GPU's sensors: tsens1 (the second controller, 0xc265000) sensors 0 and 1 (gpuss-0, gpuss-1) */
+static int32_t
+read_gpu_hottest(void)
+{
+	int32_t readings[2] = { TH_NONE, TH_NONE };
+
+	if (tsens[1] == 0) {
+		return TH_NONE;
+	}
+	for (unsigned s = 0; s < 2; s++) {
+		for (unsigned again = 0; again < 4 && readings[s] == TH_NONE; again++) {
+			readings[s] = th_tsens_tenths(rd(tsens[1] + TSENS_STATUS(s)));
+		}
+	}
+	return th_hottest(readings, 2);
+}
+
+/* the GPU's cap, once a second; true when the level changed */
+static void
+gpu_cap_look(void)
+{
+	int32_t hot;
+	uint32_t next, cap, mhz;
+
+	if (!gpu_known) {
+		if (!hakios_adreno_cap_range(&gpu_low, &gpu_top) || gpu_top <= gpu_low) {
+			return;
+		}
+		gpu_known = true;
+		gpu_most = gpu_top - gpu_low;
+		gpu_step = 0;
+		gpu_applied = gpu_top;
+		say("thermal: GPU: levels %u..%u (lowest level %u)\n", gpu_top, gpu_low, gpu_low);
+	}
+	hot = read_gpu_hottest();
+	gpu_hot = hot;
+	if (mode < 2) {
+		return;
+	}
+	next = th_next_step(gpu_step, gpu_most, hot, &gpu_policy);
+	gpu_step = next;
+	cap = gpu_top - gpu_step;
+	if (cap < gpu_low) {
+		cap = gpu_low;
+	}
+	if (cap != gpu_applied) {
+		if (hakios_adreno_set_cap(cap)) {
+			gpu_applied = cap;
+			mhz = hakios_adreno_cap_mhz();
+			say("thermal: GPU %d.%d C: capped to level %u of %u (%u MHz)\n", hot / 10, hot % 10 < 0 ? -(hot % 10) : hot % 10,
+			    cap, gpu_top, mhz);
+		}
+	}
+}
+
 static void
 apply(uint32_t s)
 {
@@ -269,6 +332,7 @@ th_thread(__unused void *argument, __unused wait_result_t result)
 
 		hottest = t;
 		tell_look(t, which);
+		gpu_cap_look();
 		if (mode >= 2) {
 			/*
 			 * applied at every look, not only when the step changes: apply() writes only the groups that are not
@@ -406,6 +470,21 @@ hakios_thermal_init(void)
 	if (PE_parse_boot_argn("th_critical", &value, sizeof(value))) {
 		policy.critical = value;
 	}
+	if (PE_parse_boot_argn("th_gpu_trip", &value, sizeof(value))) {
+		gpu_policy.trip = value;
+	}
+	if (PE_parse_boot_argn("th_gpu_clear", &value, sizeof(value))) {
+		gpu_policy.clear = value;
+	}
+	if (PE_parse_boot_argn("th_gpu_critical", &value, sizeof(value))) {
+		gpu_policy.critical = value;
+	}
+	if (gpu_policy.clear < 0 || gpu_policy.clear >= gpu_policy.trip || gpu_policy.trip >= gpu_policy.critical ||
+	    gpu_policy.critical > TH_THRESHOLD_MOST) {
+		say("thermal: GPU thresholds invalid (%d, %d, %d): the defaults\n", gpu_policy.clear, gpu_policy.trip,
+		    gpu_policy.critical);
+		gpu_policy = (struct th_policy){ 700, 620, 950 };
+	}
 	if (PE_parse_boot_argn("th_period_ms", &value, sizeof(value)) && value >= 100 && value <= 10000) {
 		period_ms = (uint32_t)value;
 	}
@@ -473,5 +552,8 @@ hakios_thermal_quiesce(void)
 		char rows[48];
 
 		say("thermal: at the run's end: the groups back at rows %s\n", rows_text(top_row, rows, sizeof(rows)));
+	if (gpu_known && mode >= 2) {
+		(void)hakios_adreno_set_cap(gpu_top);
+	}
 	}
 }

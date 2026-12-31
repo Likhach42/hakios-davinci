@@ -123,6 +123,7 @@ note(const char *format, ...)
 #include "mmio.h"
 #include "time.h"
 
+#define ON_SETTLE_MS            50              /* from dark: the last level asked for within this is the one lit */
 #define wait_ms(ms)             hakios_wait_ms((ms), leaving)   /* (spun on the way out) */
 
 /* ---- the PMIC arbiter (versions 5 to 8: board/spmi.h) -------------------------------------------- */
@@ -712,8 +713,15 @@ serve(void)
 	say("torch: THE LIGHT IS DARWIN'S (/dev/hakios-torch) from here on, until the run ends: at most Android's %u mA, %u s at a "
 	    "time (0: no limit)\n", ANDROID_TORCH_MA, max_secs);
 	while (!broken) {
-		uint32_t want = wanted;
-		uint64_t now = now_ms();
+		uint32_t want;
+		uint64_t now;
+
+		/* (iOS switches it on at its full level and says the one it means 20 ms later: lit at once, that is a flash) */
+		if (applied == 0 && wanted != 0 && !waiting_for_off) {
+			wait_ms(ON_SETTLE_MS);
+		}
+		want = wanted;
+		now = now_ms();
 
 		__atomic_store_n(&writing, true, __ATOMIC_SEQ_CST);
 		if (__atomic_load_n(&leaving, __ATOMIC_SEQ_CST)) {

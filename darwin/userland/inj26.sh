@@ -70,10 +70,19 @@ $DYN -fblocks -dynamiclib -install_name /hakios/lib/libhakios-fairplay.dylib -fr
 # the layer tree of any application on the notification com.hakios.layers (rwtouch notify): inject_sb.c alone, which in a
 # program that is not SpringBoard does only that (root26-darwin.sh LAYERS="NAME ...")
 $DYN -dynamiclib -install_name /hakios/lib/libhakios-layers.dylib -framework CoreFoundation -framework IOKit -lobjc -o "$O/libhakios-layers.dylib" "$O/src/inject_sb.c"
-$DYN -dynamiclib -install_name /hakios/lib/libhakios-statusbar.dylib -framework CoreFoundation -framework IOKit -lobjc -F"$SDK/System/Library/PrivateFrameworks" -weak_framework CMPhoto -o "$O/libhakios-statusbar.dylib" -I"$O/boards" "$RN/../components/statusbar/inject_statusbar.c" "$RN/userland/uncaught.c" "$RN/userland/heic_vt.c" "$RN/userland/cb_barrier.c"
+# UI caches (from Pistachio): SwiftUI/UIKit list row height, separator config, navigation-bar layout during scroll
+$DYN -fobjc-arc -fblocks -c -o "$O/ui_sep_cache.o" "$RN/userland/ui_sep_cache.m"
+$DYN -fblocks -dynamiclib -install_name /hakios/lib/libhakios-statusbar.dylib -framework CoreFoundation -framework IOKit -lobjc -F"$SDK/System/Library/PrivateFrameworks" -weak_framework CMPhoto -o "$O/libhakios-statusbar.dylib" -I"$O/boards" "$RN/../components/statusbar/inject_statusbar.c" "$RN/userland/uncaught.c" "$RN/userland/heic_vt.c" "$RN/userland/cb_barrier.c" "$RN/userland/ui_nav_cache.c" "$RN/userland/ui_cell_cache.c" "$O/ui_sep_cache.o"
 # the audio server's output device (AudioServerPlugIn, arm64e: the audio server is): the speaker route and its
 # volume, Control Center's slider included; the samples go to /dev/hakios-audio when the kernel has it
 $DYN -DHAKIOS_IOS27 -bundle -framework CoreFoundation -o "$O/HakiosAudio" "$RN/../components/audio/audio_plugin.c"
+# VideoToolbox's decoder for the phone's video hardware (components/video/video_decoder.c)
+$DYN -bundle -framework CoreFoundation -framework CoreMedia -framework CoreVideo -framework IOKit -framework IOSurface -framework VideoToolbox -o "$O/HakiosVideo" "$RN/../components/video/video_decoder.c"
+# ... and its encoder (components/video/video_encoder.c)
+$DYN -bundle -framework CoreFoundation -framework CoreMedia -framework CoreVideo -framework IOKit -framework IOSurface -framework VideoToolbox -o "$O/HakiosVideoEncoder" "$RN/../components/video/video_encoder.c"
+# InCallService's Speaker button and route selection (components/audio/inject_call_route.m)
+$DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-callroute.dylib -framework Foundation -framework UIKit -lobjc \
+	-o "$O/libhakios-callroute.dylib" "$RN/../components/audio/inject_call_route.m"
 $DYN -dynamiclib -install_name /hakios/lib/libhakios-app.dylib -lobjc -o "$O/libhakios-app.dylib" "$O/src/inject_app.c"
 # the tweak loader of the package manager's prefix (components/tweaks/inject_tweaks.c, as on 16.5): SpringBoard's library
 # opens it when there is a /var/jb (inject_sb.c, load_tweaks), and etc/inject.conf names it for Settings
@@ -122,7 +131,8 @@ ${DYN/xnu-clang/xnu-clang++} -std=c++17 -fvisibility=hidden -dynamiclib -install
 # (components/location/inject_locationd_gnss.c; linked two-level to CoreGPS for the one Swift function it replaces)
 $DYN -dynamiclib -install_name /hakios/lib/libhakios-locationd.dylib -framework CoreFoundation -o "$O/libhakios-locationd.dylib" \
 	"$RN/../components/location/inject_locationd_gnss.c" "$RN/../components/location/tbd/CoreGPS.tbd"
-for f in "$O"/*.dylib "$O/HakiosAudio"; do
+$DYN -dynamiclib -install_name /hakios/lib/libhakios-heic.dylib -framework CoreFoundation -lobjc -o "$O/libhakios-heic.dylib" "$RN/../components/media/inject_heic.c"
+for f in "$O"/*.dylib "$O/HakiosAudio" "$O/HakiosVideo" "$O/HakiosVideoEncoder"; do
 	pac_strip "$f"
 	"$LDID" -S "$f"
 	echo "  $(basename "$f"): $(file -b "$f" | cut -c1-60)"

@@ -1075,8 +1075,21 @@ apfs_rw_rename(struct vnop_rename_args *ap)
 static int
 apfs_rw_renamex(struct vnop_renamex_args *ap)
 {
-	if (ap->a_flags & ~(VFS_RENAME_SWAP | VFS_RENAME_EXCL)) {
+	if (ap->a_flags & ~(VFS_RENAME_SWAP | VFS_RENAME_EXCL | VFS_RENAME_SECLUDE)) {
 		return ENOTSUP;
+	}
+	/*
+	 * RENAME_SECLUDE: PhotoKit's PLFileUtilities secureMoveItemAtURL uses it for the final move of
+	 * an ingested recording/photo into the library. XNU's legacy fallback passes the same operation
+	 * to the filesystem as VNOP_RENAME, which our rw_rename already implements; do the same here
+	 * instead of ENOTSUP (which made assetsd fail with PHPhotosErrorDomain 3302 and the Photos save
+	 * alert). The file has just been written by replayd and is not linked/opened/mapped elsewhere.
+	 */
+	if (ap->a_flags & VFS_RENAME_SECLUDE) {
+		if (ap->a_flags != VFS_RENAME_SECLUDE) {
+			return EINVAL;
+		}
+		return rw_rename(ap->a_fdvp, ap->a_fvp, ap->a_fcnp, ap->a_tdvp, ap->a_tvp, ap->a_tcnp, 0);
 	}
 	if (ap->a_flags == VFS_RENAME_EXCL) {
 		if (ap->a_tvp != NULLVP) {

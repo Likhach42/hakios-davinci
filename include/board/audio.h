@@ -39,6 +39,29 @@ struct hakios_audio_volume {
 _Static_assert(sizeof(struct hakios_audio_volume) == 8, "the volume is 8 bytes (the ioctl's number carries the size)");
 #define HAKIOS_AUDIO_SET_VOLUME _IOW('r', 1, struct hakios_audio_volume)
 
+/*
+ * ioctl(HAKIOS_AUDIO_SET_ROUTE), boot-arg audio_routes=1 only (ENOTTY otherwise): where Darwin's audio server has routed the
+ * Codec device's output (the receiver and the headphones: the plug-in's output data source control, and the Codec output's I/O
+ * starting and stopping). Only the kernel's record of it so far: it is logged on every change, and while it is not
+ * HAKIOS_AUDIO_ROUTE_SPEAKER nothing of the Codec output goes to the speakers' sink (the plug-in writes none of it; the
+ * Speaker device's own writes are not touched). The argument is a uint32_t, EINVAL past HAKIOS_AUDIO_ROUTE_HEADPHONES.
+ */
+#define HAKIOS_AUDIO_ROUTE_SPEAKER      0
+#define HAKIOS_AUDIO_ROUTE_RECEIVER     1
+#define HAKIOS_AUDIO_ROUTE_HEADPHONES   2
+#define HAKIOS_AUDIO_SET_ROUTE _IOW('r', 2, uint32_t)
+
+/*
+ * ioctl(HAKIOS_AUDIO_SET_CALL_VOLUME): the call downlink volume Darwin sets on the receiver's volume control.
+ * percent 0..100, muted (0 means silence). Kept in the kernel for the voice route worker to apply to whichever
+ * call route is active (WCD937x EAR digital volume, or the TFA9874 call attenuation).
+ */
+struct hakios_audio_call_volume {
+	uint32_t percent;
+	uint32_t muted;
+};
+#define HAKIOS_AUDIO_SET_CALL_VOLUME _IOW('r', 3, struct hakios_audio_call_volume)
+
 #ifdef KERNEL
 #include <stdbool.h>
 
@@ -51,6 +74,17 @@ typedef uint32_t (*hakios_audio_sink_t)(const int16_t *frames, uint32_t count);
 void hakios_audio_set_sink(const char *name, hakios_audio_sink_t sink);
 /* The volume Darwin has set last (HAKIOS_AUDIO_SET_VOLUME): false if it has set none; *generation counts the settings. */
 bool hakios_audio_volume(uint32_t *below, bool *muted, uint32_t *generation);
+/* The call volume Darwin has set last (HAKIOS_AUDIO_SET_CALL_VOLUME): false if none; *percent is 0..100. */
+#ifdef __cplusplus
+extern "C"
+#endif
+bool hakios_audio_call_volume(uint32_t *percent, bool *muted, uint32_t *generation);
+#ifdef __cplusplus
+extern "C"
+#endif
+void hakios_audio_set_call_volume(uint32_t percent, bool muted);
+/* The route Darwin has set last (HAKIOS_AUDIO_SET_ROUTE): HAKIOS_AUDIO_ROUTE_SPEAKER until it sets one (audio_routes=1 only). */
+uint32_t hakios_audio_route(void);
 void hakios_audio_init(void);
 void hakios_virtio_sound_init(void);   /* boot-arg virtio_sound=1: QEMU's virtio sound device */
 void hakios_speaker_init(void);        /* boot-arg speaker_probe=N: a look at the phone's speaker amplifiers */
@@ -68,7 +102,8 @@ void hakios_camera_quiesce(void);      /* whatever of them was switched on, off:
  */
 bool hakios_speaker_prepare(const uint8_t *acf, uint64_t size);       /* found, reset, configured: powered down, muted */
 bool hakios_speaker_start(void);       /* powered up and unmuted at the lowest volume: only while the I2S clock runs */
-bool hakios_speaker_volume(uint32_t below, uint32_t step_ms); /* below Android's level, in eighths of a dB; 6 dB a step */
+bool hakios_speaker_volume(uint32_t below, uint32_t step_ms);
+bool hakios_speaker_call_volume(uint32_t percent); /* call downlink speaker volume, TFA9874 AMPGAIN */ /* below Android's level, in eighths of a dB; 6 dB a step */
 bool hakios_speaker_healthy(void);     /* no fault reported; on one, both are powered down at once */
 void hakios_speaker_stop(void);        /* faded out, muted, powered down, in Android's order; after a power-down at once
                                          * that did not read back, that tried again */
@@ -91,6 +126,10 @@ struct hakios_guard_report {
 	uint64_t rms, fast, slow;       /* the averages now, the louder speaker's: Q30 of a full-scale square wave at Android's level */
 };
 #define HAKIOS_GUARD_MAX_GAIN  (12 * 8)        /* the most gain before the guard: 12 dB */
+#define HAKIOS_TFA_LEAST_BELOW  144             /* eighths of a dB: 18 dB under full scale */
+#define HAKIOS_TFA_GUARD_LOWER  72
+#define HAKIOS_TFA_PROTECTED_BELOW 96
+#define HAKIOS_TFA_GAIN         48
 void hakios_guard_configure(bool hpf, uint32_t gain);         /* the high-pass filter; `gain' before everything */
 void hakios_guard_attenuation(uint32_t below);                 /* the amplifiers' level under Android's (or HAKIOS_GUARD_SILENT):
                                                                  * what the limits are reckoned from */
@@ -118,6 +157,8 @@ typedef bool (*hakios_apr_events_t)(uint8_t service, uint16_t port, uint32_t opc
 
 bool hakios_adsp_apr(uint8_t service, uint16_t port, uint32_t token, uint32_t opcode, const void *payload, uint32_t length,
     uint32_t wait_ms, struct hakios_apr_answer *answer);
+bool hakios_adsp_apr_expect(uint8_t service, uint16_t port, uint32_t token, uint32_t opcode, const void *payload, uint32_t length,
+    uint32_t wait_ms, uint32_t wanted_opcode, struct hakios_apr_answer *answer);
 
 /* what the status of the DSP's basic answer (APR_BASIC_RSP_RESULT's second word) means: Qualcomm's ADSP_E*, 0 done */
 static inline const char *

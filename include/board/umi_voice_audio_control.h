@@ -29,13 +29,14 @@
 #include <sys/vnode.h>
 #include <sys/board/alioth_call_route.h>
 #include <sys/board/umi_voice_audio.h>
+#include <sys/board/audio.h>
 #define UVA_LOG(...) hakios_tl("voice-audio: " __VA_ARGS__)
 static struct {
  bool active, known;
  uint32_t call, generation, completed;
  unsigned rat, direction;
  int32_t requested_route, applied_route;
- uint32_t route_request;
+ uint32_t route_request, volume_request;
  unsigned muted, volume;
  int result;
 } uva_control;
@@ -105,9 +106,28 @@ static int uva_route_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req 
  IOLockUnlock(bb_lock);
  return error;
 }
+static int uva_volume_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+ if (!uva_route_client(req->p)) return EPERM;
+ uint32_t percent = 0;
+ if (!req->newptr) {
+  bool muted = false;
+  uint32_t generation = 0;
+  (void)hakios_audio_call_volume(&percent, &muted, &generation);
+  return SYSCTL_OUT(req, &percent, sizeof(percent));
+ }
+ if (req->newlen != sizeof(percent)) return EINVAL;
+ int error = SYSCTL_IN(req, &percent, sizeof(percent));
+ if (error) return error;
+ if (percent > 100) return EINVAL;
+ hakios_audio_set_call_volume(percent, percent == 0);
+ return 0;
+}
 SYSCTL_DECL(_kern_hakios);
 SYSCTL_PROC(_kern_hakios, OID_AUTO, call_audio_route, CTLTYPE_OPAQUE | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
     nullptr, 0, uva_route_sysctl, "S,alioth_call_route", "InCallService route selection for the active voice session");
+SYSCTL_PROC(_kern_hakios, OID_AUTO, call_volume, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+    nullptr, 0, uva_volume_sysctl, "I", "call downlink volume 0..100 from InCallService");
 
 static int uva_configure_mailbox(const char **stage, uint32_t *dsp_result)
 {
@@ -156,6 +176,7 @@ static int uva_start_locked(uint32_t call, unsigned rat, unsigned direction)
  uva_control.rat = rat; uva_control.direction = direction;
  uva_control.requested_route = uva_control.applied_route = -1;
  uva_control.route_request = 0;
+ uva_control.volume_request = 0;
  uva_control.muted = 0;
  uva_control.volume = 70;
  uva_queue(); return EINPROGRESS;
@@ -172,6 +193,7 @@ static void uva_stop_locked(uint32_t call)
  */
 static void uva_call_state(const uint8_t *call)
 {
+ UVA_LOG("call %u state %u type %u dir %u rat %u\n", call[0], call[1], call[2], call[3], call[4]);
  if (call[1] == 8 || call[1] == 9) uva_stop_locked(call[0]);
  if (call[1] != 3 || (call[2] != 0 && call[2] != 2)) return;
  (void)uva_start_locked(call[0], call[4], call[3]);
@@ -184,19 +206,48 @@ static void uva_call_state(const uint8_t *call)
  */
 static unsigned uva_diag_ticks;
 static uint32_t uva_diag_at;
-static uint32_t uva_route_attempted;
+static uint32_t uva_route_attempted, uva_volume_attempted;
+
+static void uva_live_volume(uint32_t generation, uint32_t request, unsigned volume)
+{
+ if (request == uva_volume_attempted) return;
+ uva_volume_attempted = request;
+ if (!uva_session.started) return;
+ int error = uva_set_volume(volume);
+ UVA_LOG("iOS volume %u rc=%d\n", volume, error);
+}
 
 static void uva_live_route(uint32_t generation, uint32_t request, int32_t route)
 {
  if (request == uva_route_attempted) return;
  uva_route_attempted = request;
- if (route < 0 || route == uva_session.output) return;
- int error = umi_voice_route_switch((enum umi_voice_route)route);
+ if (route < 0 || route == (int32_t)uva_session.output || !uva_session.started) return;
+ /* On davinci the receiver (RX_CDC_DMA_RX_0, WCD937x EAR) and the speaker (PRIMARY_MI2S_RX,
+  * TFA9874) are different AFE ports, so the vocproc must be recreated with the new rx_port.
+  * While both routes use the same port (the TFA9874 path, voice_rx off) only the route
+  * bookkeeping changes: a stop/start here would drop the call's sound for seconds. */
+ uint16_t new_port = (route == UMI_VOICE_RECEIVER && umi_voice_rx_available()) ? 0xb030u : UVA_RX_PORT;
+ if (new_port == uva_session.rx_port) {
+  (void)umi_voice_route_switch((enum umi_voice_route)route);
+  uva_session.output = (enum umi_voice_route)route;
+  IOLockLock(bb_lock);
+  if (generation == uva_control.generation) uva_control.applied_route = route;
+  IOLockUnlock(bb_lock);
+  UVA_LOG("iOS route %s rc=0 (same AFE port)\n", route == UMI_VOICE_RECEIVER ? "receiver" : "speaker");
+  return;
+ }
+ struct uva_config config = uva_session.config;
+ unsigned volume = uva_control.volume, muted = uva_control.muted;
+ int error = uva_session_stop();
+ if (!error) error = uva_session_start(config, (enum umi_voice_route)route, muted, volume);
  if (!error) {
   uva_session.output = (enum umi_voice_route)route;
   IOLockLock(bb_lock);
   if (generation == uva_control.generation) uva_control.applied_route = route;
   IOLockUnlock(bb_lock);
+ } else {
+  int cleanup = uva_session_stop();
+  UVA_LOG("route switch cleanup rc=%d\n", cleanup);
  }
  UVA_LOG("iOS route %s rc=%d\n", route == UMI_VOICE_RECEIVER ? "receiver" : "speaker", error);
 }
@@ -245,6 +296,7 @@ static void uva_work_serial(void)
    }
    if (!uva_session.started) return;
    uva_live_route(request.generation, request.route_request, request.requested_route);
+   uva_live_volume(request.generation, request.volume_request, request.volume);
    uint32_t now = bb_now_ms();
    if (now - uva_diag_at >= 1000) {
     uva_diag_at = now;
@@ -293,9 +345,24 @@ static void uva_work_serial(void)
  stage = "session";
  route = (enum umi_voice_route)(uva_option("route", uva_arg("voice_route", 0), 10) ? 1 : 0);
  uva_route_attempted = request.route_request;
+ uva_volume_attempted = request.volume_request;
  if (request.requested_route >= 0) route = (enum umi_voice_route)request.requested_route;
  volume = uva_option("volume", uva_arg("voice_volume", 70), 10);
+ {
+  uint32_t call_percent = 70, call_generation = 0;
+  bool call_muted = false;
+  if (hakios_audio_call_volume(&call_percent, &call_muted, &call_generation) && call_generation != 0) {
+   volume = call_percent;
+   request.muted = call_muted ? 1u : 0u;
+  }
+ }
  if (volume > 100) volume = 100;
+ IOLockLock(bb_lock);
+ if (request.generation == uva_control.generation) {
+  uva_control.volume = volume;
+  uva_control.muted = request.muted;
+ }
+ IOLockUnlock(bb_lock);
  if (uva_session.mvm || uva_session.route) error = uva_session_stop();
  if (!error) {
   config.vsid = uva_option("vsid", uva_arg("voice_vsid", 0x11c05000), 16);

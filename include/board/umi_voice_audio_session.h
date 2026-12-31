@@ -23,6 +23,7 @@ struct uva_config {
 };
 static struct {
  uint16_t mvm, cvs, cvp, apr_port;
+ uint16_t rx_port;
  unsigned cvd;
  bool route, attached, started, unknown;
  enum umi_voice_route output;
@@ -95,7 +96,7 @@ static int uva_formats(void)
   for (unsigned tx = 0; tx < 2; tx++) {
    struct {
     uint32_t port; uint16_t channels, bits; uint32_t rate; uint8_t map[32];
-   } __attribute__((packed)) p = { tx ? UVA_TX_PORT : UVA_RX_PORT, (uint16_t)(tx ? 1 : rx_channels), 16, 48000, {1,0} };
+   } __attribute__((packed)) p = { tx ? UVA_TX_PORT : uva_session.rx_port, (uint16_t)(tx ? 1 : rx_channels), 16, 48000, {1,0} };
    if (!tx) p.map[1] = 2;
    error = uva_param(tx ? 0x13253 : 0x13254, &p, sizeof(p));
    if (error) return error;
@@ -119,12 +120,6 @@ static int uva_set_mute(unsigned muted)
 }
 static int uva_set_volume(unsigned percent)
 {
- struct { uint16_t direction; uint32_t value; uint16_t ramp; } __attribute__((packed)) p = {
-  1, (100 - percent) * uva_session.config.volume_steps / 100, 20 };
- int error = uva_cmd(11, uva_session.cvp, 0x112c2, &p, sizeof(p));
- /* (K40, tested 2026-12-04) Without the vendor's volume calibration table the DSP answers SET_STEP with
-  * ADSP_EFAILED (rc=5 dsp=1). Not fatal: the call's loudness is the amplifiers' attenuation instead. */
- if (error) UVA_LOG("volume step rc=%d: not fatal, the amplifiers' attenuation sets the loudness\n", error);
  return umi_voice_route_set(uva_session.output, percent);
 }
 /* Stop on the first teardown failure: never give AFE back while firmware may
@@ -184,6 +179,8 @@ static int uva_session_start(struct uva_config config, enum umi_voice_route rout
   uint16_t ec_port; char name[20];
  } __attribute__((packed)) cvp = { 2, UVA_TX_PORT, config.tx_topology, UVA_RX_PORT, config.rx_topology,
      0x1135e, 0x10f7c, 0xffff, {0} };
+ uva_session.rx_port = (route == UMI_VOICE_RECEIVER && umi_voice_rx_available()) ? 0xb030u : UVA_RX_PORT;
+ cvp.rx_port = uva_session.rx_port;
  uva_session.config = config;
  uva_session.output = route;
  uva_session.apr_port = uva_session_port(config.vsid);
@@ -219,7 +216,7 @@ static int uva_session_start(struct uva_config config, enum umi_voice_route rout
  if (error) return error;
  error = uva_create(11, uva_session.cvd >= 22 ? 0x13169 : 0x112bf, &cvp, sizeof(cvp), &uva_session.cvp);
  if (error) return error;
- UVA_LOG("cvp rc=0 handle=%u rx=0x%x tx=0x%x\n", uva_session.cvp, UVA_RX_PORT, UVA_TX_PORT);
+ UVA_LOG("cvp rc=0 handle=%u rx=0x%x tx=0x%x\n", uva_session.cvp, uva_session.rx_port, UVA_TX_PORT);
  error = uva_formats();
  if (error) return error;
  error = uva_cmd(11, uva_session.cvp, 0x100c6, NULL, 0);

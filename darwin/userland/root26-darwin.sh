@@ -74,10 +74,10 @@ pac_strip "$OBJ/xtra_fetch"
 # location helpers: GNSS fixes into CoreLocation's simulation manager, Location Services' master switch
 $DYN -fobjc-arc -framework Foundation -framework CoreLocation -I"$RN/../include" -o "$OBJ/gnss_feed" "$RN/../components/location/gnss_feed.m"
 pac_strip "$OBJ/gnss_feed"
-"$LDID" -S "$RN/../components/location/gnss_feed.entitlements" "$OBJ/gnss_feed"
+"$LDID" -S"$RN/../components/location/gnss_feed.entitlements" "$OBJ/gnss_feed"
 $DYN -fobjc-arc -framework Foundation -framework CoreLocation -o "$OBJ/loc_enable" "$RN/../components/location/loc_enable.m"
 pac_strip "$OBJ/loc_enable"
-"$LDID" -S "$RN/../components/location/loc_enable.entitlements" "$OBJ/loc_enable"
+"$LDID" -S"$RN/../components/location/loc_enable.entitlements" "$OBJ/loc_enable"
 # the system's sleep from a shell (darwin/userland/pm_test.c: what keeps it awake, sleep now, a wake asked for)
 $DYN -Wall -Wextra -framework CoreFoundation -framework IOKit -o "$OBJ/pm_test" "$RN/userland/pm_test.c"
 pac_strip "$OBJ/pm_test"
@@ -187,6 +187,7 @@ cp "$OBJ/appcheck" "$T/bin/appcheck"
 # Framework resources the pruned system image lost: MPSMatrix's default.metallib (MPSMatrixMultiplication aborts in
 # MPSDevice::GetLibrary without it) and SpriteKit's (its default library is nil without it). They are bindfs'd over the
 # two framework directories by appmount, from /hakios/share/framework-overlay.
+if [ -n "${KEEP_ROOT_OVERLAYS:-}" ]; then
 mkdir -p "$T/share/framework-overlay/MPSMatrix.framework" "$T/share/framework-overlay/SpriteKit.framework"
 cp "$IOS/rootfs/System/Library/Frameworks/MetalPerformanceShaders.framework/Frameworks/MPSMatrix.framework/Info.plist" \
    "$T/share/framework-overlay/MPSMatrix.framework/"
@@ -207,6 +208,7 @@ for m in "$IOS/rootfs/System/Library/Frameworks/CoreImage.framework/"*.metallib;
 	case "$m" in *_archive_bin.metallib|*_bin.metallib) continue ;; esac
 	cp "$m" "$T/share/framework-overlay/CoreImage.framework/"
 done
+fi
 cp "$OBJ/jobload" "$T/bin/jobload"
 cp "$OBJ/lsdlog" "$T/bin/lsdlog"
 # the SSH server and its shell, when darwin/userland/ssh.sh has built them (rc.jobs.ssh starts the server); the keys of
@@ -235,6 +237,11 @@ if [ -d "$SEED" ] && { [ -n "$(ls "$SEED"/*.stage 2> /dev/null)" ] || [ -n "$(ls
 	echo "  Arcturus: $(ls "$SEED"/*.stage "$SEED"/*.kernel 2>/dev/null | wc -l) compiled cache entries from an earlier boot ($(du -sh "$SEED" | cut -f1))"
 fi
 cp "$OBJ"/*.dylib "$T/lib/"
+if [ -z "${KEEP_ROOT_OVERLAYS:-}" ]; then
+	# the framework resources and OSMesa live in the flashed system APFS now, not the boot payload
+	rm -f "$T/lib/libOSMesa.8.dylib"
+	ln -s /usr/lib/libOSMesa.8.dylib "$T/lib/libOSMesa.8.dylib"
+fi
 # (the Mesa/freedreno test program, when built: gl_test [SECONDS])
 if [ -f "$OBJ/gl_test" ]; then cp "$OBJ/gl_test" "$T/bin/gl_test"; fi
 # (the test tweak's filter beside it: a scenario copies both into /var/jb/usr/lib/TweakInject, components/tweaks/tweak_test.c)
@@ -332,6 +339,7 @@ cat > "$T/etc/inject.conf" <<'CONF'
 /hakios/lib/libhakios-mad.dylib mobileactivationd
 /hakios/lib/libhakios-setup.dylib Setup
 /hakios/lib/libhakios-modem.dylib CommCenter
+/hakios/lib/libhakios-callroute.dylib InCallService
 CONF
 # (libhakios-tweaks: the package manager's tweaks, in Settings, where a tweak's own pane belongs; SpringBoard's
 # library opens it by itself. libhakios-app: what killed Sileo, the prefix's application. As on 16.5.)
@@ -340,6 +348,7 @@ CONF
 # OpenGL ES for applications that call gl* directly (SystemCheck's GPU tests; the hook interposes
 # OpenGLES.framework onto the Mesa context behind EAGLContext, src/eagl.c)
 [ -f "$T/lib/libhakios-gl-hook.dylib" ] && echo "/hakios/lib/libhakios-gl-hook.dylib SystemCheck" >> "$T/etc/inject.conf"
+[ -f "$T/lib/libhakios-heic.dylib" ] && echo "/hakios/lib/libhakios-heic.dylib chronod videocodecd replayd" >> "$T/etc/inject.conf"
 # LAYERS="NAME ...": these applications write down their layer tree on the notification com.hakios.layers
 [ -z "${LAYERS:-}" ] || echo "/hakios/lib/libhakios-layers.dylib $LAYERS" >> $T/etc/inject.conf
 # WAITSTACK_SB=1: libhakios.dylib in SpringBoard as well, for its thread sampler (boot-arg waitstack=sb, inject.c)
@@ -349,6 +358,9 @@ CONF
 PLAIN=()
 if [ -n "$BOARD" ] && [ -d "$IOS_REPO/firmware/$BOARD/fw" ]; then
 	cp -r "$IOS_REPO/firmware/$BOARD/fw" "$T/fw"
+	if [ -d "$IOS_REPO/firmware/$BOARD/venus" ]; then
+		cp -r "$IOS_REPO/firmware/$BOARD/venus" "$T/venus"
+	fi
 	# the network the radio is to join (its name, then its passphrase) is a secret, as userland/userland/build.sh
 	# treats it: left out with SHARE=1, and otherwise readable by its owner alone
 	rm -f "$T/fw/network"
@@ -369,6 +381,23 @@ fi
 mkdir -p "$T/lib/HakiosAudio.driver"
 cp "$OBJ/HakiosAudio" "$T/lib/HakiosAudio.driver/HakiosAudio"
 cp "$RN/../components/audio/audio_plugin.plist" "$T/lib/HakiosAudio.driver/Info.plist"
+# VideoToolbox's decoder for the phone's video hardware (inj26.sh): the image's videodecoders directory is bound on
+# /System/Library/VideoDecoders by init with hakios_vdec=1 (init/init.c), and mkimage26 may link the same file.
+if [ -f "$OBJ/HakiosVideo" ]; then
+	mkdir -p "$T/lib" "$T/videodecoders"
+	cp "$OBJ/HakiosVideo" "$T/lib/ExampleIPB.videodecoder"
+	VD=$IOS/rootfs/System/Library/VideoDecoders
+	if [ -d "$VD" ]; then
+		cp -R "$VD"/. "$T/videodecoders/"
+	fi
+	cp "$OBJ/HakiosVideo" "$T/videodecoders/ExampleIPB.videodecoder"
+fi
+[ ! -f "$OBJ/HakiosVideoEncoder" ] || { mkdir -p "$T/lib"; cp "$OBJ/HakiosVideoEncoder" "$T/lib/HakiosVideoEncoder"; }
+# speaker_chain=1..3: full copies of VAD with the speaker effects bypassed (init/init.c binds one over VAD by name)
+VAD=$IOS/image-tree-12pro/Library/Audio/Tunings/D53p/VAD
+if [ -d "$VAD" ]; then
+	python3 "$RN/tools/speaker_chain.py" make "$VAD" "$T/speaker-chain"
+fi
 # Apple's Bluetooth audio HAL plug-in: the system image leaves it out (select-system.py AUDIO), and init puts this
 # copy into /System/Library/Audio/Plug-Ins/HAL/BTAudioHALPlugin.driver when it boots the flash root. Copied as Apple
 # signed it; the ad-hoc pass below does not touch it.

@@ -144,6 +144,15 @@ static uint32_t         gSurfaceTraced;                         /* (a tunable is
  */
 static char             gSurfaceTraceOf[32];
 
+/* boot-arg fb_ubwc=1: the window server's display-size surfaces are compressed (see surfaceCreate; fb_ubwc.h) */
+static bool             gUbwcOn;
+
+void
+MiniIOSurfaceSetCompressed(bool on)
+{
+	gUbwcOn = on;
+}
+
 extern "C" void loader_log_line(const char *line);
 
 /* A line about a traced surface: to the loader's log too, where it outlives the kernel's own, short log. */
@@ -293,7 +302,7 @@ static struct {
  */
 static IOLock * gLowLock;
 static bool     gLowReady;
-static uint64_t gLowBase, gLowNext;
+static uint64_t gLowBase, gLowNext, gLowDmaNext;
 
 static void
 lowPoolInit(void)
@@ -322,6 +331,11 @@ lowPoolInit(void)
 		gLowBase = gLowNext = 0;
 		return;
 	}
+	/* (the first 10 MiB: the board's and the RMTFS buffer; the lowdma takes grow up from here, the display takes down from gLowNext) */
+	gLowDmaNext = (gLowBase + 0xa00000ULL + PAGE_MASK) & ~(uint64_t) PAGE_MASK;
+	if (gLowDmaNext > gLowNext) {
+		gLowDmaNext = 0;
+	}
 	IOLog("MiniIOSurface: low pool: %llu KB at %#llx..%#llx for the display\n", (unsigned long long) ((gLowNext - gLowBase) >> 10),
 	    (unsigned long long) gLowBase, (unsigned long long) gLowNext);
 }
@@ -348,9 +362,9 @@ MiniIOSurfaceLowAllocate(vm_size_t bytes, MiniIOSurfaceLowBuffer * out)
 	}
 	bytes = round_page(bytes);
 	IOLockLock(gLowLock);
-	if (gLowNext < gLowBase + (uint64_t) bytes) {
+	if (gLowNext < gLowDmaNext + (uint64_t) bytes) {
 		IOLog("MiniIOSurface: low pool: no %lu KB below 4 GB (%llu KB left at %#llx..%#llx)\n", (unsigned long) (bytes >> 10),
-		    (unsigned long) ((gLowNext > gLowBase ? gLowNext - gLowBase : 0) >> 10), (unsigned long long) gLowBase,
+		    (unsigned long) ((gLowNext > gLowDmaNext ? gLowNext - gLowDmaNext : 0) >> 10), (unsigned long long) gLowDmaNext,
 		    (unsigned long long) gLowNext);
 		IOLockUnlock(gLowLock);
 		return false;
@@ -386,6 +400,49 @@ MiniIOSurfaceLowAllocate(vm_size_t bytes, MiniIOSurfaceLowBuffer * out)
 	out->phys = phys;
 	out->bytes = bytes;
 	return true;
+}
+
+/*
+ * The same pool, for the kernel's own clients (the video engine's SMMU page tables, queues and buffers): taken from
+ * the bottom up (above the first 10 MiB kept for the board and RMTFS), mapped write-combined, never given back. 0 when
+ * there is not that much left before the display's pieces.
+ */
+extern "C" vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
+
+extern "C" uint64_t
+hakios_lowdma_take(size_t bytes, uint8_t ** virt)
+{
+	uint64_t at;
+
+	if (virt != NULL) {
+		*virt = NULL;
+	}
+	if (bytes == 0) {
+		return 0;
+	}
+	lowPoolInit();
+	if (gLowLock == NULL || gLowBase == 0 || gLowDmaNext == 0) {
+		IOLog("lowdma: %zu bytes asked for: no low pool\n", bytes);
+		return 0;
+	}
+	bytes = round_page(bytes);
+	IOLockLock(gLowLock);
+	if (gLowDmaNext + bytes > gLowNext) {
+		IOLog("lowdma: %zu KB asked for, %llu KB left between %#llx and %#llx: none\n", bytes >> 10,
+		    (unsigned long long) ((gLowNext > gLowDmaNext ? gLowNext - gLowDmaNext : 0) >> 10),
+		    (unsigned long long) gLowDmaNext, (unsigned long long) gLowNext);
+		IOLockUnlock(gLowLock);
+		return 0;
+	}
+	at = gLowDmaNext;
+	gLowDmaNext += bytes;
+	IOLockUnlock(gLowLock);
+	if (virt != NULL) {
+		*virt = (uint8_t *) ml_io_map_wcomb((vm_offset_t) at, (vm_size_t) bytes);
+	}
+	IOLog("lowdma: %zu KB at %#llx (%llu KB left)\n", bytes >> 10, (unsigned long long) at,
+	    (unsigned long long) ((gLowNext > gLowDmaNext ? gLowNext - gLowDmaNext : 0) >> 10));
+	return virt != NULL && *virt != NULL ? at : 0;
 }
 
 void
@@ -450,12 +507,67 @@ MiniIOSurfaceLowFlushRange(const void * virt, vm_size_t bytes)
 	cpu_broadcast_xcall_simple(TRUE, lowFlushXcall, &range);
 }
 
+/*
+ * The clean of a scanout piece before the display fetches it. A surface whose write-lock seed has not moved since
+ * its last clean is not cleaned again: the GPU writes to memory directly, and a CPU write goes through a lock that
+ * moves the seed. Every SCANOUT_CLEAN_EVERY frames a surface is cleaned anyway, in case a write skipped the lock.
+ * fb_scanout_clean=0 cleans every time. (The broadcast clean over all cores of 6 MB a frame was the presenter's.)
+ */
+#define SCANOUT_CLEAN_SLOTS     8
+#define SCANOUT_CLEAN_EVERY     30
+static struct {
+	MiniIOSurface *surface;
+	uint32_t sid, seed, since;
+	bool valid;
+} gScanoutCleanCache[SCANOUT_CLEAN_SLOTS];
+static unsigned gScanoutCleanNext, gScanoutCleanSkipped, gScanoutCleanDone;
+static int gScanoutCleanOn = -1;
+
 void
 MiniIOSurfaceScanoutClean(MiniIOSurface * surface)
 {
-	if (surface != NULL && surface->scanoutVirt != NULL && surface->scanoutSize != 0) {
-		MiniIOSurfaceLowCleanRange(surface->scanoutVirt, surface->scanoutSize);
+	if (surface == NULL || surface->compressed || surface->scanoutVirt == NULL || surface->scanoutSize == 0) {
+		return;
 	}
+	if (gScanoutCleanOn < 0) {
+		uint32_t on = 1;
+
+		PE_parse_boot_argn("fb_scanout_clean", &on, sizeof(on));
+		gScanoutCleanOn = on != 0;
+	}
+	if (!gScanoutCleanOn) {
+		MiniIOSurfaceLowCleanRange(surface->scanoutVirt, surface->scanoutSize);
+		return;
+	}
+	uint32_t seed = surface->shared()->seed;
+	unsigned slot = SCANOUT_CLEAN_SLOTS;
+
+	for (unsigned i = 0; i < SCANOUT_CLEAN_SLOTS; i++) {
+		if (gScanoutCleanCache[i].valid && gScanoutCleanCache[i].surface == surface && gScanoutCleanCache[i].sid == surface->sid) {
+			slot = i;
+			break;
+		}
+	}
+	if (slot == SCANOUT_CLEAN_SLOTS) {
+		slot = gScanoutCleanNext++ % SCANOUT_CLEAN_SLOTS;
+		gScanoutCleanCache[slot].surface = surface;
+		gScanoutCleanCache[slot].sid = surface->sid;
+		gScanoutCleanCache[slot].valid = false;
+	} else if (gScanoutCleanCache[slot].valid && gScanoutCleanCache[slot].seed == seed &&
+	    gScanoutCleanCache[slot].since < SCANOUT_CLEAN_EVERY) {
+		gScanoutCleanCache[slot].since++;
+		gScanoutCleanSkipped++;
+		if (gScanoutCleanSkipped == 1 || gScanoutCleanSkipped % 4096 == 0) {
+			IOLog("MiniIOSurface: scanout clean skipped %u of %u frames (seed unchanged)\n", gScanoutCleanSkipped,
+			    gScanoutCleanSkipped + gScanoutCleanDone);
+		}
+		return;
+	}
+	MiniIOSurfaceLowCleanRange(surface->scanoutVirt, surface->scanoutSize);
+	gScanoutCleanCache[slot].seed = seed;
+	gScanoutCleanCache[slot].since = 0;
+	gScanoutCleanCache[slot].valid = true;
+	gScanoutCleanDone++;
 }
 
 static IOBufferMemoryDescriptor *
@@ -553,7 +665,7 @@ MiniIOSurface::free(void)
 {
 	uint64_t began = mach_absolute_time();
 
-	if (traced && kpixels != NULL) {
+	if (traced && kpixels != NULL && !compressed) {
 		uint32_t nonzero = 0, middle = 0;
 
 		for (uint32_t at = 0; at + 4 <= info.allocSize; at += 64) {
@@ -611,8 +723,10 @@ MiniIOSurface::free(void)
 unsigned
 MiniIOSurfaceSetScanout(uint32_t width, uint32_t height)
 {
-	/* a frame's rows as the window server lays them out (64-byte aligned, as a rule; 256 here) and room to spare */
-	const vm_size_t bytes = PAGE_SIZE + round_page(((width * 4 + 255) & ~255u) * (vm_size_t) height + 65536);
+	/* a frame's rows as the window server lays them out (64-byte aligned, as a rule; 256 here) and room to spare:
+	 * iOS 27 passes an IOSurfaceAllocSize larger than rows*height (a little over 512 KB for a 1170x2532 frame) that
+	 * the old 64 KB spare did not cover, so every backboardd frame was refused a scanout piece and copied instead. */
+	const vm_size_t bytes = PAGE_SIZE + round_page(((width * 4 + 255) & ~255u) * (vm_size_t) height + (2u << 20));
 	unsigned made = 0;
 
 	if (gScanoutLock != NULL || width == 0 || height == 0) {
@@ -986,8 +1100,25 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 		s->release();
 		return NULL;
 	}
+	/* the window server's frames of the display's size: one piece below 4 GB for the display controller (MiniIOSurfaceSetScanout) */
+	bool scanout = wrapped == NULL && planeCount == 0 && bpe == 4 && gScanoutWidth != 0 && width == gScanoutWidth && height == gScanoutHeight;
+	if (scanout) {
+		char who[32] = "";
+		OSString * region = OSDynamicCast(OSString, props->getObject("IOSurfaceMemoryRegion"));
+
+		proc_selfname(who, sizeof(who));
+		scanout = strcmp(who, "backboardd") == 0 && region != NULL && region->isEqualTo("PurpleGfxMem");
+	}
+	/* fb_ubwc=1: the screen's own surface is compressed (fb_ubwc.h); made linear again below if it got no low piece */
+	struct fb_ubwc_layout ubwcLayout;
+	bool compressed = gUbwcOn && scanout && lossless && fb_ubwc_layout(width, height, &ubwcLayout);
+	uint32_t bprLinear = bpr;
+
+	if (compressed) {
+		bpr = ubwcLayout.pitch;
+	}
 	if (planeCount == 0) {
-		needed = (uint64_t) bpr * ((height + eh - 1) / eh);
+		needed = compressed ? ubwcLayout.total : (uint64_t) bpr * ((height + eh - 1) / eh);
 		/* the one implicit plane, for the per-plane getters */
 		s->planes[0].width = width;
 		s->planes[0].height = height;
@@ -1029,16 +1160,8 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 	}
 
 	/* the window server's frames, the display's size: one piece below 4 GB, for the display controller (MiniIOSurfaceSetScanout) */
-	if (wrapped == NULL && planeCount == 0 && bpe == 4 && gScanoutWidth != 0 && width == gScanoutWidth && height == gScanoutHeight) {
-		char who[32] = "";
-
-		/* (QuartzCore's own frames for the display ask for the memory region "PurpleGfxMem", the display's on Apple's phones;
-		 * the window server's other surfaces of the display's size -- one more at start, made without -- took a piece each
-		 * otherwise, and the third frame CoreAnimation shows found none: a third of the frames copied, scan5's run) */
-		OSString * region = OSDynamicCast(OSString, props->getObject("IOSurfaceMemoryRegion"));
-
-		proc_selfname(who, sizeof(who));
-		if (strcmp(who, "backboardd") == 0 && region != NULL && region->isEqualTo("PurpleGfxMem")) {
+	if (scanout) {
+		{
 			IOLockLock(gScanoutLock);
 			for (unsigned i = 0; i < SCANOUT_SLOTS; i++) {
 				/* (a piece whose last holder has let go since its surface did) */
@@ -1070,6 +1193,19 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 			    s->scanoutPhys != 0 ? "from the low pool, for the display controller" : "no piece put aside free, as any other",
 			    (unsigned long long) s->scanoutPhys);
 		}
+	}
+	if (compressed && s->scanoutPhys == 0) {
+		/* not in one piece below 4 GB: the display cannot fetch it, so it is linear (the same geometry for these widths) */
+		compressed = false;
+		bpr = bprLinear;
+		s->planes[0].bytesPerRow = bpr;
+		s->planes[0].size = (uint32_t) ((uint64_t) bpr * height);
+	}
+	s->compressed = compressed;
+	if (compressed) {
+		s->ubwc = ubwcLayout;
+	} else {
+		memset(&s->ubwc, 0, sizeof(s->ubwc));
 	}
 	if (s->memory == NULL) {
 		s->memory = surfaceMemory((vm_size_t) PAGE_SIZE + (wrapped ? 0 : alloc));
@@ -1242,6 +1378,13 @@ MiniIOSurfaceCopy(uint32_t sid)
 	}
 	IOLockUnlock(gSurfaceLock);
 	return s;
+}
+
+/* a surface this caller may use: the kernel's own clients (HakiosVideo) ask on behalf of the client that opened them */
+MiniIOSurface *
+MiniIOSurfaceCopyForCaller(uint32_t sid)
+{
+	return MiniIOSurfaceCopy(sid);
 }
 
 /* How many surfaces there are and how much (wired) memory they hold: for the kernel's memory report. */
@@ -1496,6 +1639,9 @@ MiniIOSurfaceStart(IOService * provider)
 bool
 MiniIOSurface::refreshSnapshot(void)
 {
+	if (compressed) {
+		return false;                   /* (its rows are UBWC, not pixels: nothing is copied from them) */
+	}
 	IOLockLock(snapshotLock);
 	uint32_t seed = shared()->seed;
 	bool changed = writers == 0 && seed != snapshotSeed;
@@ -2142,10 +2288,10 @@ IOSurfaceRootUserClient::methodLookupFromPort(IOExternalMethodArguments * args)
 		uint32_t size = right->surface->info.allocSize;
 
 		/* what is in it by now: how many of its bytes are not zero, its first pixel and one in the middle */
-		for (uint32_t at = 0; pixels != NULL && at < size; at += 64) {
+		for (uint32_t at = 0; pixels != NULL && at < size && !right->surface->compressed; at += 64) {
 			nonzero += pixels[at] != 0 || pixels[at + 1] != 0 || pixels[at + 2] != 0 || pixels[at + 3] != 0;
 		}
-		if (pixels != NULL && size >= 8) {
+		if (pixels != NULL && size >= 8 && !right->surface->compressed) {
 			memcpy(&first, pixels, 4);
 			memcpy(&middle, pixels + (size / 2 & ~3u), 4);
 		}

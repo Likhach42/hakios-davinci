@@ -738,6 +738,9 @@ faulty(struct amplifier *a, uint16_t *status)
 #define TFA_AUDIO_CTRL_DPSA     (1u << 7)
 
 static bool tfa_prepared, tfa_started, tfa_broken;
+static bool tfa_call_gain_set;
+static uint16_t tfa_amp_cfg_original = 0x56dc;
+static uint8_t tfa_amp_gain_original = 0xb6;
 static uint16_t tfa_rev;
 static bool tfa_reset_saved;
 static uint32_t tfa_reset_cfg, tfa_reset_io;
@@ -827,6 +830,7 @@ tfa_prepare(void)
 	tfa_broken = false;
 	tfa_prepared = false;
 	tfa_started = false;
+	tfa_call_gain_set = false;
 	say("speaker: TFA9874 at %#x: reset gpio%u high 1 ms, then low 1 ms (reset is active high)\n", address,
 	    b->speaker.reset);
 	tfa_reset_line(true);
@@ -869,8 +873,12 @@ tfa_prepare(void)
 	{
 		uint16_t amp_cfg = 0;
 
+		tfa_amp_cfg_original = 0x56dc;
+		tfa_amp_gain_original = 0xb6;
 		if (register_read(address, TFA_REG_AMP_CFG, &amp_cfg)) {
-			say("speaker: TFA9874: AMP_CFG 0x%04x (gain [12:5]=0x%02x)\n", amp_cfg, (amp_cfg >> 5) & 0xff);
+			tfa_amp_cfg_original = amp_cfg;
+			tfa_amp_gain_original = (uint8_t)((amp_cfg >> 5) & 0xff);
+			say("speaker: TFA9874: AMP_CFG 0x%04x (gain [12:5]=0x%02x)\n", amp_cfg, tfa_amp_gain_original);
 		}
 	}
 	if (register_read(address, TFA_REG_SYS_CTRL0, &back)) {
@@ -909,6 +917,46 @@ tfa_volume(uint32_t below, uint32_t step_ms)
 	return !tfa_broken && tfa_prepared;
 }
 
+/*
+ * The call's downlink bypasses Darwin's samples, so use the TFA9874 amplifier gain field:
+ * AMP_CFG (0x52) bits 12:5. Read-modify-write keeps CLIPCTRL/SLOPEE/SLOPESET/HNDSFRCV intact,
+ * and the original register is restored when the call route stops.
+ */
+static bool
+tfa_call_volume(uint32_t percent)
+{
+	uint16_t before = 0, after = 0, want;
+	uint32_t gain;
+	uint8_t address = tfa_address();
+
+	if (tfa_broken || !tfa_prepared) {
+		return false;
+	}
+	if (percent > 100) {
+		percent = 100;
+	}
+	gain = ((uint32_t)tfa_amp_gain_original * percent + 50u) / 100u;
+	if (gain > 255u) {
+		gain = 255u;
+	}
+	want = (uint16_t)((tfa_amp_cfg_original & ~(0xffu << 5)) | (gain << 5));
+	if (!register_read(address, TFA_REG_AMP_CFG, &before)) {
+		return false;
+	}
+	if (!register_write(address, TFA_REG_AMP_CFG, want)) {
+		return false;
+	}
+	(void)register_read(address, TFA_REG_AMP_CFG, &after);
+	say("speaker: TFA9874 call gain %u%%: AMP_CFG 0x%04x -> 0x%04x, reads 0x%04x\n", percent, before, want, after);
+	if (after != want) {
+		(void)register_write(address, TFA_REG_AMP_CFG, tfa_amp_cfg_original);
+		return false;
+	}
+	tfa_call_gain_set = true;
+	return true;
+}
+
+
 static bool
 tfa_healthy(void)
 {
@@ -922,6 +970,13 @@ tfa_stop(void)
 		return;
 	}
 	if (!tfa_broken) {
+		if (tfa_call_gain_set) {
+			uint16_t now = 0;
+			if (!register_read(tfa_address(), TFA_REG_AMP_CFG, &now) || now != tfa_amp_cfg_original) {
+				(void)register_write(tfa_address(), TFA_REG_AMP_CFG, tfa_amp_cfg_original);
+			}
+			tfa_call_gain_set = false;
+		}
 		(void)tfa_update(TFA_REG_SYS_CTRL0, TFA_SYS_CTRL0_AMPE, 0);
 		(void)tfa_update(TFA_REG_SYS_CTRL0, TFA_SYS_CTRL0_PWDN, TFA_SYS_CTRL0_PWDN);
 	}
@@ -1288,6 +1343,27 @@ hakios_speaker_monitor(bool tell)
 		}
 	}
 	return wanted;
+}
+
+/* TFA9874's own calibration of the coil at 25 C (registers 0xf0 MTPEX bit 1, 0xf5 R25C in mohm); 0: not calibrated. */
+uint32_t
+hakios_tfa_re25(void)
+{
+	uint16_t mtp = 0, re = 0;
+
+	if (!tfa_speaker() || !tfa_prepared || tfa_broken) {
+		return 0;
+	}
+	return register_read(tfa_address(), 0xf0, &mtp) && (mtp & 2) && register_read(tfa_address(), 0xf5, &re) ? re : 0;
+}
+
+bool
+hakios_speaker_call_volume(uint32_t percent)
+{
+	if (tfa_speaker()) {
+		return tfa_call_volume(percent);
+	}
+	return hakios_speaker_volume(240 + (100 - (percent > 100 ? 100 : percent)) * 4, 1);
 }
 
 void

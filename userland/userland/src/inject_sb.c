@@ -40,6 +40,7 @@
 #include <mach-o/dyld.h>
 #include <mach/mach_time.h>
 #include <notify.h>
+#include <pthread.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include <math.h>
@@ -2729,6 +2730,814 @@ sb_clip_hold_install(void)
 	method_setImplementation(m, (IMP)sb_add_modifier);
 }
 
+/*
+ * Skip Control Center drag stretch work (boot-arg sb_cc_stretch=0|1|2|3; default 3).
+ * bit 1: skip -[CCUIOverlayStatusBarPresentationProvider _applyPageStretch]
+ * bit 2: skip -[CCUIStretchApplier applyStretchTo:applyScale:applyTranslation:]
+ */
+static unsigned cc_page_skip_count;
+static unsigned cc_icon_skip_count;
+
+static void
+skip_cc_page_stretch(__unused id self, __unused SEL sel)
+{
+	unsigned n = ++cc_page_skip_count;
+
+	if (n == 1 || n == 64 || n == 256) {
+		say("hakios: sb_cc_stretch: _applyPageStretch skipped (%u)\n", n);
+	}
+}
+
+static void
+skip_cc_icon_stretch(__unused id self, __unused SEL sel, __unused id target, __unused BOOL scale, __unused BOOL translation)
+{
+	unsigned n = ++cc_icon_skip_count;
+
+	if (n == 1 || n == 64 || n == 256) {
+		say("hakios: sb_cc_stretch: applyStretchTo skipped (%u)\n", n);
+	}
+}
+
+static void
+cc_stretch_skip(const char *arguments)
+{
+	int mode = 0, page = 0, icon = 0;
+
+	if (boot_arg(arguments, "sb_cc_stretch=0")) {
+		return;
+	} else if (boot_arg(arguments, "sb_cc_stretch=1")) {
+		mode = 1;
+	} else if (boot_arg(arguments, "sb_cc_stretch=2")) {
+		mode = 2;
+	} else {
+		mode = 3;
+	}
+	if (mode & 1) {
+		Class cls = objc_getClass("CCUIOverlayStatusBarPresentationProvider");
+		Method m = cls ? class_getInstanceMethod(cls, sel_registerName("_applyPageStretch")) : NULL;
+		const char *enc = m ? method_getTypeEncoding(m) : NULL;
+
+		if (m != NULL && method_getNumberOfArguments(m) == 2 && enc != NULL && enc[0] == 'v') {
+			method_setImplementation(m, (IMP)skip_cc_page_stretch);
+			page = 1;
+		}
+	}
+	if (mode & 2) {
+		Class cls = objc_getClass("CCUIStretchApplier");
+		Method m = cls ? class_getInstanceMethod(cls, sel_registerName("applyStretchTo:applyScale:applyTranslation:")) : NULL;
+		const char *enc = m ? method_getTypeEncoding(m) : NULL;
+
+		if (m != NULL && method_getNumberOfArguments(m) == 5 && enc != NULL && enc[0] == 'v') {
+			method_setImplementation(m, (IMP)skip_cc_icon_stretch);
+			icon = 1;
+		}
+	}
+	say("hakios: sb_cc_stretch: mode=%d page=%d icon=%d\n", mode, page, icon);
+}
+
+
+/*
+ * Control Center's material rebuilt only when it must be (boot-arg sb_ccbg=1 log, =2 skip, =3 skip with printed-trait equality; default 3; sb_ccbg=0 off).
+ * Each warm open of Control Center runs a trait pass whose registry block calls -[UIView _invalidateBackground] (UIKitCore
+ * 0x184804170): 31 samples (105-110 ms) of material and glass rebuild in a 256-275 ms turn (run 212247, steps 16/18), 18-22
+ * of them a forced layoutBelowIfNeeded under it. The one caller that may be skipped is known by its return address: the
+ * trait registry's block (0x1847f45b0, after its objc_msgSend), which calls only because a trait the background registered
+ * for changed. A view in Control Center's window whose whole trait collection equals the one its material was last built
+ * for is skipped; one in a hidden or detached window (the dismiss) is skipped without comparing and without storing, so the
+ * next visible call compares with the collection of the last build -- but only while the settings traits (dark mode,
+ * contrast, bold text, Dynamic Type) are the stored ones: such a change made while Control Center is closed rebuilds at
+ * once. The first call per view, and every other caller, run the original -- among them
+ * _invalidateBackgroundForVisibilityChange's Swift tail call (0x184804148): it invalidates for a subtree's visibility, an
+ * input the trait collection does not hold (seen at the cold open), and the background setter (0x1847a781c, in an unnamed
+ * Swift function at 0x1847a75e8 that calls it or _updateBackground). The collection is stored (retained by an associated
+ * object of the view) after every original call made for a view in Control Center, hidden or not, so it is always the one
+ * of the last build; a view that moved to another window loses it. No tail call: the hook's frame stays in sbstack.
+ * =3 also counts as equal two collections that isEqual: tells apart but that print alike (address left out) unless the
+ * traits that differ (-changedTraitsFromTraitCollection:) name the glass elevation; the first 20 such skips are said.
+ * Every mode counts the calls of each burst (calls less than CCBG_BURST_GAP s apart) and says them every 10 calls and when
+ * the next burst starts, at rwtouch's uptime, so a burst maps to its ui_bench step.
+ * sb_ccbg=1 runs every call and keeps the store as =3 would, saying for the first CCBG_LOG_CALLS calls -- then for up to
+ * CCBG_LOG_INTERESTING more at the registry site or stored and unequal -- what =3 would do (skip=), the trait names that
+ * differ from the last build (changed=), and the printed traits only in the current collection (now=) or the stored (was=).
+ */
+#define CCBG_SITE_REGISTRY 0x1847f45b0UL
+#define CCBG_SITE_VISIBILITY 0x184804148UL
+#define CCBG_LOG_CALLS 60
+#define CCBG_LOG_INTERESTING 200
+#define CCBG_SAY_EVERY 50
+#define CCBG_BURST_GAP 0.5
+#define CCBG_DESC 4096
+
+static void (*original_invalidate_background)(id, SEL);
+static int ccbg_mode;
+static char ccbg_key;
+static Class ccbg_window_class;
+static unsigned ccbg_skipped, ccbg_ran, ccbg_registry, ccbg_visibility, ccbg_other, ccbg_logged, ccbg_calls;
+static unsigned ccbg_logged_interesting, ccbg_soft;
+/* (resolved once in cc_background_skip: the hook runs for every background invalidation, and sel_registerName on each call
+ * interns the string again) */
+static SEL ccbg_sel_window, ccbg_sel_is_kind, ccbg_sel_hidden, ccbg_sel_traits, ccbg_sel_equal;
+/* (mode 3: the calls of one burst -- the ones less than CCBG_BURST_GAP s apart -- counted, to tell the steps apart) */
+static unsigned ccbg_bursts, ccbg_b_calls, ccbg_b_skipped, ccbg_b_registry, ccbg_b_visibility, ccbg_b_other, ccbg_b_hidden,
+    ccbg_b_soft;
+static double ccbg_b_start, ccbg_b_last;
+
+static void
+ccbg_desc(id object, char *buffer, size_t length)
+{
+	id description = object ? ((id (*)(id, SEL))objc_msgSend)(object, sel_registerName("description")) : NULL;
+	const char *utf8 = description ? ((const char *(*)(id, SEL))objc_msgSend)(description, sel_registerName("UTF8String")) : NULL;
+
+	snprintf(buffer, length, "%s", utf8 ? utf8 : "(nil)");
+}
+
+/* the items of description `a` (split at ',' ';' '<' '>') that are not items of `b`, joined by '|' into out */
+static void
+ccbg_diff(const char *a, const char *b, char *out, size_t length)
+{
+	size_t used = 0;
+
+	out[0] = 0;
+	for (const char *p = a; *p != 0;) {
+		const char *end;
+		size_t n;
+		bool found = false;
+
+		while (*p == ' ' || *p == ',' || *p == ';' || *p == '<' || *p == '>') p++;
+		for (end = p; *end != 0 && *end != ',' && *end != ';' && *end != '<' && *end != '>'; end++) {
+		}
+		n = (size_t)(end - p);
+		while (n > 0 && p[n - 1] == ' ') n--;
+		if (n == 0) {
+			p = end;
+			continue;
+		}
+		for (const char *q = b; *q != 0 && !found;) {
+			const char *qend;
+			size_t m;
+
+			while (*q == ' ' || *q == ',' || *q == ';' || *q == '<' || *q == '>') q++;
+			for (qend = q; *qend != 0 && *qend != ',' && *qend != ';' && *qend != '<' && *qend != '>'; qend++) {
+			}
+			m = (size_t)(qend - q);
+			while (m > 0 && q[m - 1] == ' ') m--;
+			found = m == n && memcmp(p, q, n) == 0;
+			q = qend;
+		}
+		if (!found && used + n + 2 < length) {
+			if (used != 0) out[used++] = '|';
+			memcpy(out + used, p, n);
+			used += n;
+			out[used] = 0;
+		}
+		p = end;
+	}
+}
+
+/* the description of a trait collection without its object address; NULL when the buffer was too small to hold it all */
+static const char *
+ccbg_printed(id object, char *buffer, size_t length)
+{
+	const char *p;
+
+	ccbg_desc(object, buffer, length);
+	if (strlen(buffer) + 1 >= length || (p = strstr(buffer, "0x")) == NULL) {
+		return NULL;
+	}
+	for (p += 2; (*p >= '0' && *p <= '9') || (*p >= 'a' && *p <= 'f'); p++) {
+	}
+	return p;
+}
+
+/* (rwtouch's clock for its "ui_bench: step N ... at uptime" lines (rwtouch.c uptime()): CLOCK_MONOTONIC, which on Darwin
+ * runs on through sleep, where mach_absolute_time stops -- so a burst maps to a step even after the phone slept) */
+static double
+ccbg_uptime(void)
+{
+	struct timespec t;
+
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	return t.tv_sec + t.tv_nsec / 1e9;
+}
+
+/* the names of the traits that differ between two collections (-changedTraitsFromTraitCollection:, iOS 18 on): the ones the
+ * description leaves out as well */
+static void
+ccbg_changed(id now, id was, char *buffer, size_t length)
+{
+	SEL changed = sel_registerName("changedTraitsFromTraitCollection:");
+
+	if (now == NULL || was == NULL ||
+	    !((BOOL (*)(id, SEL, SEL))objc_msgSend)(now, sel_registerName("respondsToSelector:"), changed)) {
+		snprintf(buffer, length, "(unknown)");
+		return;
+	}
+	ccbg_desc(((id (*)(id, SEL, id))objc_msgSend)(now, changed, was), buffer, length);
+	for (char *p = buffer; *p != 0; p++) {
+		if (*p == '\n') *p = ' ';
+	}
+}
+
+/* the traits a user changes in Settings (dark mode, Increase Contrast, Bold Text, Dynamic Type) equal in both: a hidden-window
+ * skip is safe only for those, since no later call is known to come for a view whose material registered only for them */
+static bool
+ccbg_settings_equal(id now, id was)
+{
+	static const char *const integers[] = { "userInterfaceStyle", "accessibilityContrast", "legibilityWeight" };
+	id a, b;
+
+	if (now == NULL || was == NULL) {
+		return false;
+	}
+	for (size_t i = 0; i < sizeof(integers) / sizeof(integers[0]); i++) {
+		SEL get = sel_registerName(integers[i]);
+
+		if (((long (*)(id, SEL))objc_msgSend)(now, get) != ((long (*)(id, SEL))objc_msgSend)(was, get)) {
+			return false;
+		}
+	}
+	a = ((id (*)(id, SEL))objc_msgSend)(now, sel_registerName("preferredContentSizeCategory"));
+	b = ((id (*)(id, SEL))objc_msgSend)(was, sel_registerName("preferredContentSizeCategory"));
+	return a == b || (a != NULL && b != NULL && ((BOOL (*)(id, SEL, id))objc_msgSend)(a, sel_registerName("isEqual:"), b));
+}
+
+static void
+ccbg_say_burst(const char *what)
+{
+	say("hakios: sb_ccbg: burst %u %s at uptime %.3f-%.3f s: %u calls, %u %s (%u of them equal only as printed), %u ran; "
+	    "registry %u, visibility %u, other %u; %u in a hidden window\n", ccbg_bursts, what, ccbg_b_start, ccbg_b_last,
+	    ccbg_b_calls, ccbg_b_skipped, ccbg_mode == 1 ? "=3 would skip" : "skipped", ccbg_b_soft,
+	    ccbg_mode == 1 ? ccbg_b_calls : ccbg_b_calls - ccbg_b_skipped, ccbg_b_registry, ccbg_b_visibility, ccbg_b_other,
+	    ccbg_b_hidden);
+}
+
+static void
+ccbg_say_counts(void)
+{
+	say("hakios: sb_ccbg: skipped %u (%u equal only as printed), ran %u (registry %u, visibility %u, other %u)\n",
+	    ccbg_skipped, ccbg_soft, ccbg_ran, ccbg_registry, ccbg_visibility, ccbg_other);
+}
+
+static void
+ccbg_invalidate_background(id self, SEL selector)
+{
+	uintptr_t site;
+	id window, stored, tc;
+	bool hidden, strict = false, equal = false, skip, soft = false, settled;
+	static char changed[512];
+
+	/* (UIKit's state is the main thread's: any other caller is let through untouched) */
+	if (!pthread_main_np()) {
+		original_invalidate_background(self, selector);
+		return;
+	}
+	site = ((uintptr_t)__builtin_return_address(0) & 0x7fffffffffUL) - slide;
+	window = ((id (*)(id, SEL))objc_msgSend)(self, ccbg_sel_window);
+	stored = objc_getAssociatedObject(self, &ccbg_key);
+	if (window != NULL && !((BOOL (*)(id, SEL, Class))objc_msgSend)(window, ccbg_sel_is_kind, ccbg_window_class)) {
+		/* (not Control Center's: a view that was in it built its material for another window now; it starts afresh) */
+		original_invalidate_background(self, selector);
+		if (stored != NULL) {
+			objc_setAssociatedObject(self, &ccbg_key, NULL, OBJC_ASSOCIATION_RETAIN);
+		}
+		return;
+	}
+	if (window == NULL && stored == NULL) {
+		original_invalidate_background(self, selector);
+		return;
+	}
+	hidden = window == NULL || ((BOOL (*)(id, SEL))objc_msgSend)(window, ccbg_sel_hidden);
+	/* (held across the original call: the store is made after it, and the view's collection may be replaced meanwhile) */
+	tc = ((id (*)(id, SEL))objc_msgSend)(self, ccbg_sel_traits);
+	if (tc != NULL) {
+		CFRetain((CFTypeRef)tc);
+	}
+	changed[0] = 0;
+	if (tc != NULL && stored != NULL) {
+		strict = equal = ((BOOL (*)(id, SEL, id))objc_msgSend)(tc, ccbg_sel_equal, stored);
+		if (!strict && ccbg_mode != 2 && site == CCBG_SITE_REGISTRY) {
+			/* (=3, and =1 to tell what =3 would do: isEqual: is false for collections that print alike -- run 220249 calls 7
+			 * and 56 -- through a trait the description omits. Equal as printed counts, except when the omitted trait is
+			 * the glass elevation, which the material reads (-[UITraitCollection _glassElevationLevel] under
+			 * _invalidateBackground in run 212247's dismiss turn L25761). Unproven that nothing else omitted is read: the
+			 * soft skips are counted and the first named, to look for a stale material on the phone) */
+			static char printed_now[CCBG_DESC], printed_was[CCBG_DESC];
+			const char *a = ccbg_printed(tc, printed_now, sizeof(printed_now));
+			const char *b = ccbg_printed(stored, printed_was, sizeof(printed_was));
+
+			if (a != NULL && b != NULL && strcmp(a, b) == 0) {
+				ccbg_changed(tc, stored, changed, sizeof(changed));
+				soft = equal = strstr(changed, "GlassElevation") == NULL && strstr(changed, "glassElevation") == NULL;
+			}
+		}
+	}
+	/* (a hidden or detached window's call is skipped unstored only while the user's settings traits are the stored ones: a
+	 * dark mode or Dynamic Type change made while Control Center is closed rebuilds there and then, since no call at the next
+	 * open is known to come for every view that registered for it) */
+	settled = hidden && stored != NULL && ccbg_settings_equal(tc, stored);
+	skip = site == CCBG_SITE_REGISTRY && stored != NULL && (settled || equal);
+	ccbg_calls++;
+	{
+		double now_s = ccbg_uptime();
+
+		if (ccbg_b_calls != 0 && now_s - ccbg_b_last > CCBG_BURST_GAP) {
+			ccbg_say_burst("ended");
+			ccbg_b_calls = ccbg_b_skipped = ccbg_b_registry = ccbg_b_visibility = ccbg_b_other = ccbg_b_hidden = ccbg_b_soft = 0;
+		}
+		if (ccbg_b_calls == 0) {
+			ccbg_bursts++;
+			ccbg_b_start = now_s;
+		}
+		ccbg_b_last = now_s;
+		ccbg_b_calls++;
+		ccbg_b_hidden += hidden;
+		ccbg_b_registry += site == CCBG_SITE_REGISTRY;
+		ccbg_b_visibility += site == CCBG_SITE_VISIBILITY;
+		ccbg_b_other += site != CCBG_SITE_REGISTRY && site != CCBG_SITE_VISIBILITY;
+		if (skip) {
+			ccbg_b_skipped++;
+			ccbg_b_soft += soft;
+			ccbg_soft += soft;
+		}
+		if (ccbg_b_calls % 10 == 0) {
+			ccbg_say_burst("so far");
+		}
+	}
+	if (site == CCBG_SITE_REGISTRY) {
+		ccbg_registry++;
+	} else if (site == CCBG_SITE_VISIBILITY) {
+		ccbg_visibility++;
+	} else {
+		ccbg_other++;
+	}
+	if (ccbg_mode == 1 && (ccbg_logged < CCBG_LOG_CALLS ||
+	    ((site == CCBG_SITE_REGISTRY || (stored != NULL && !strict)) && ccbg_logged_interesting < CCBG_LOG_INTERESTING))) {
+		static char now[2048], before[2048], only_now[360], only_before[360];
+
+		if (ccbg_logged++ >= CCBG_LOG_CALLS) {
+			ccbg_logged_interesting++;
+		}
+		ccbg_desc(tc, now, sizeof(now));
+		if (stored != NULL) {
+			ccbg_desc(stored, before, sizeof(before));
+			ccbg_diff(now, before, only_now, sizeof(only_now));
+			ccbg_diff(before, now, only_before, sizeof(only_before));
+			if (!strict && changed[0] == 0) {
+				ccbg_changed(tc, stored, changed, sizeof(changed));
+			}
+		} else {
+			snprintf(only_now, sizeof(only_now), "%.300s", now);
+			snprintf(only_before, sizeof(only_before), "(none)");
+		}
+		say("hakios: sb_ccbg: call %u at uptime %.3f site=%#lx class=%s hidden=%d key=%d stored=%d equal=%d soft=%d settled=%d "
+		    "skip=%d changed=%.300s now=%s was=%s\n", ccbg_calls, ccbg_b_last, (unsigned long)site,
+		    class_getName(object_getClass(self)), hidden,
+		    window ? (int)((BOOL (*)(id, SEL))objc_msgSend)(window, sel_registerName("isKeyWindow")) : -1, stored != NULL,
+		    strict, soft, settled, skip, changed[0] != 0 ? changed : "-", only_now, only_before);
+	}
+	if (ccbg_mode >= 2 && skip) {
+		ccbg_skipped++;
+		if (soft && ccbg_soft <= 20) {
+			say("hakios: sb_ccbg: soft skip %u (%s, uptime %.3f): isEqual: false, printed alike; changed %.300s\n", ccbg_soft,
+			    class_getName(object_getClass(self)), ccbg_b_last, changed);
+		}
+		if (ccbg_skipped == 1 || ccbg_calls % CCBG_SAY_EVERY == 1) {
+			ccbg_say_counts();
+		}
+		if (tc != NULL) {
+			CFRelease((CFTypeRef)tc);
+		}
+		return;
+	}
+	ccbg_ran++;
+	original_invalidate_background(self, selector);
+	/* (what =2/=3 ran, its material was built for: kept, hidden or not; =1's calls that =3 would skip leave it as =3 would) */
+	if (tc != NULL) {
+		if (!skip) {
+			objc_setAssociatedObject(self, &ccbg_key, tc, OBJC_ASSOCIATION_RETAIN);
+		}
+		CFRelease((CFTypeRef)tc);
+	} else if (!skip && stored != NULL) {
+		objc_setAssociatedObject(self, &ccbg_key, NULL, OBJC_ASSOCIATION_RETAIN);
+	}
+	if (ccbg_mode >= 2 && ccbg_calls % CCBG_SAY_EVERY == 1) {
+		ccbg_say_counts();
+	}
+}
+
+static void
+cc_background_skip(void)
+{
+	char arguments[1024] = "";
+	size_t size = sizeof(arguments) - 1;
+	const char *at;
+
+	/* default 3 (12-16 A/B, 3+2 runs: SpringBoard CPU about a third lower, GPU and fps alike); sb_ccbg=0 turns it off */
+	ccbg_mode = 3;
+	if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) == 0 && (at = strstr(arguments, "sb_ccbg=")) != NULL &&
+	    (at == arguments || at[-1] == ' ')) {
+		ccbg_mode = at[strlen("sb_ccbg=")] - '0';
+	}
+	if (ccbg_mode < 1 || ccbg_mode > 3) {
+		return;
+	}
+	ccbg_window_class = objc_getClass("SBControlCenterWindow");
+	if (ccbg_window_class == NULL) {
+		say("hakios: sb_ccbg: SBControlCenterWindow not found; left alone\n");
+		return;
+	}
+	ccbg_sel_window = sel_registerName("window");
+	ccbg_sel_is_kind = sel_registerName("isKindOfClass:");
+	ccbg_sel_hidden = sel_registerName("isHidden");
+	ccbg_sel_traits = sel_registerName("traitCollection");
+	ccbg_sel_equal = sel_registerName("isEqual:");
+#if defined(HAKIOS_IOS27)
+	if (replace_method("UIView", "_invalidateBackground", 0x184804170UL, (IMP)ccbg_invalidate_background,
+	    (IMP *)&original_invalidate_background)) {
+		say("hakios: sb_ccbg: -[UIView _invalidateBackground] replaced (mode %d)\n", ccbg_mode);
+	}
+#else
+	(void)ccbg_invalidate_background;
+	say("hakios: sb_ccbg: only for iOS 27's UIKitCore; left alone\n");
+#endif
+}
+
+
+/*
+ * The home screen's content kept visible under Control Center (boot-arg sb_keepvis; default on, sb_keepvis=0 off).
+ * When Control Center finishes presenting, -[SBHomeScreenController _controlCenterDidPresent:] (27.2: 0x227a1c248) does,
+ * once the notification's window scene is its own and the presenting view occludesUnderlyingContent:
+ *   [self addIconOcclusionReason:4 updateVisibleIcons:YES]; [[self iconManager] setEditing:NO]; [[self iconManager] cancelAllDrags]
+ * and -[SBHomeScreenController _controlCenterWillDismiss:] (0x227a1c324) is its inverse (removeIconOcclusionReason:4
+ * updateVisibleIcons:YES). The reason (an option mask, 4 = Control Center) reaches -[SBHIconManager setContentVisibility:], which
+ * runs the per-icon -[SBIconView setContentVisibility:] loop (~50 ms) and, for widgets, a synchronous snapshot round trip to the
+ * render server (~80 ms) -- and the dismiss and the next swipe's restore run the loop back (~71 ms). setContentVisibility: returns
+ * at once when the value is unchanged (its first three instructions), so with the reason never added neither the hide nor the
+ * restore does anything. The two handlers do nothing else needing the occlusion, so they are kept (editing off, drags
+ * cancelled); only the add and the remove of reason 4 made from inside them are dropped. Others' reasons (and any other caller's
+ * reason 4) go through, so an application in front still hides the home screen.
+ */
+static void (*original_cc_did_present)(id, SEL, id);
+static void (*original_cc_will_dismiss)(id, SEL, id);
+static void (*original_add_occlusion)(id, SEL, unsigned long, BOOL);
+static void (*original_remove_occlusion)(id, SEL, unsigned long, BOOL);
+static int cc_handler_depth;
+static unsigned keepvis_skipped;
+
+#define KEEPVIS_CC_REASON 4UL
+#define KEEPVIS_SAY_EVERY 10
+
+static bool
+keepvis_skip(const char *what, unsigned long reasons)
+{
+	if (cc_handler_depth <= 0 || reasons != KEEPVIS_CC_REASON) {
+		return false;
+	}
+	if (++keepvis_skipped % KEEPVIS_SAY_EVERY == 1) {
+		say("hakios: sb_keepvis: %s of Control Center's occlusion skipped (%u so far)\n", what, keepvis_skipped);
+	}
+	return true;
+}
+
+static void
+keepvis_add_occlusion(id self, SEL selector, unsigned long reasons, BOOL update)
+{
+	if (!keepvis_skip("add", reasons)) {
+		original_add_occlusion(self, selector, reasons, update);
+	}
+}
+
+static void
+keepvis_remove_occlusion(id self, SEL selector, unsigned long reasons, BOOL update)
+{
+	if (!keepvis_skip("remove", reasons)) {
+		original_remove_occlusion(self, selector, reasons, update);
+	}
+}
+
+static void
+keepvis_did_present(id self, SEL selector, id notification)
+{
+	cc_handler_depth++;
+	original_cc_did_present(self, selector, notification);
+	cc_handler_depth--;
+}
+
+static void
+keepvis_will_dismiss(id self, SEL selector, id notification)
+{
+	cc_handler_depth++;
+	original_cc_will_dismiss(self, selector, notification);
+	cc_handler_depth--;
+}
+
+static void
+home_screen_keep_visible(void)
+{
+	char arguments[1024] = "";
+	size_t size = sizeof(arguments) - 1;
+	Class cls = objc_getClass("SBHomeScreenController");
+	Method present, dismiss, add, remove;
+
+	if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) == 0 && boot_arg(arguments, "sb_keepvis=0")) {
+		return;
+	}
+	present = cls ? class_getInstanceMethod(cls, sel_registerName("_controlCenterDidPresent:")) : NULL;
+	dismiss = cls ? class_getInstanceMethod(cls, sel_registerName("_controlCenterWillDismiss:")) : NULL;
+	add = cls ? class_getInstanceMethod(cls, sel_registerName("addIconOcclusionReason:updateVisibleIcons:")) : NULL;
+	remove = cls ? class_getInstanceMethod(cls, sel_registerName("removeIconOcclusionReason:updateVisibleIcons:")) : NULL;
+	if (present == NULL || dismiss == NULL || add == NULL || remove == NULL) {
+		say("hakios: the home screen not kept visible under Control Center (sb_keepvis): %s not found\n",
+		    cls == NULL ? "SBHomeScreenController" : present == NULL ? "_controlCenterDidPresent:" :
+		    dismiss == NULL ? "_controlCenterWillDismiss:" : add == NULL ? "addIconOcclusionReason:updateVisibleIcons:" :
+		    "removeIconOcclusionReason:updateVisibleIcons:");
+		return;
+	}
+	/* (the occlusion hooks first: they act only inside the handlers, which are hooked last) */
+	original_add_occlusion = (void (*)(id, SEL, unsigned long, BOOL))method_setImplementation(add, (IMP)keepvis_add_occlusion);
+	original_remove_occlusion = (void (*)(id, SEL, unsigned long, BOOL))method_setImplementation(remove, (IMP)keepvis_remove_occlusion);
+	original_cc_did_present = (void (*)(id, SEL, id))method_setImplementation(present, (IMP)keepvis_did_present);
+	original_cc_will_dismiss = (void (*)(id, SEL, id))method_setImplementation(dismiss, (IMP)keepvis_will_dismiss);
+	say("hakios: home screen kept visible under Control Center (sb_keepvis)\n");
+}
+
+
+/*
+ * Control Center's modules made ready once after the start (default on; sb_ccwarm=0 off). The first open after a boot
+ * builds the modules' controls and freezes for ~440 ms (~350 with this: 12-26, 4+4 boots); here each module is shown and hidden once, one per CCWARM_STEP_MS,
+ * while Control Center's window is hidden.
+ * A module that raises ends SpringBoard (this file is C, no handler), so it is tried once a boot: the next SpringBoard skips it.
+ */
+#define CCWARM_DELAY_S  20
+#define CCWARM_STEP_MS  150
+
+#define CCWARM_MARK     "/private/var/mobile/Library/hakios-ccwarm.boot"
+
+static id ccwarm_window;
+static CFMutableArrayRef ccwarm_modules;
+static unsigned ccwarm_done, ccwarm_skipped;
+static double ccwarm_spent;
+
+static void
+ccwarm_collect(id controller)
+{
+	id children = SEND(id, controller, "childViewControllers");
+	unsigned long n = SEND(unsigned long, children, "count");
+
+	for (unsigned long i = 0; i < n; i++) {
+		id child = SEND1(id, children, "objectAtIndex:", unsigned long, i);
+
+		if (strcmp(object_getClassName(child), "CCUIContentModuleContainerViewController") != 0) {
+			ccwarm_collect(child);
+			continue;
+		}
+		id content = SEND(id, child, "childViewControllers");
+		for (unsigned long j = 0, m = SEND(unsigned long, content, "count"); j < m; j++) {
+			CFArrayAppendValue(ccwarm_modules, SEND1(id, content, "objectAtIndex:", unsigned long, j));
+		}
+	}
+}
+
+static void
+ccwarm_step(void *unused)
+{
+	(void)unused;
+	long left = CFArrayGetCount(ccwarm_modules);
+
+	/* done, or somebody pulled Control Center down: the rest is left to iOS */
+	if (left == 0 || !SEND(BOOL, ccwarm_window, "isHidden")) {
+		say("hakios: sb_ccwarm: %u modules made ready in %.0f ms (%u not hidden or not loaded, %ld left)\n",
+		    ccwarm_done, ccwarm_spent * 1e3, ccwarm_skipped, left);
+		CFRelease(ccwarm_modules);
+		CFRelease(ccwarm_window);
+		ccwarm_modules = NULL;
+		ccwarm_window = NULL;
+		return;
+	}
+	id module = (id)CFRetain(CFArrayGetValueAtIndex(ccwarm_modules, 0));
+	CFArrayRemoveValueAtIndex(ccwarm_modules, 0);
+	/* _appearState 0: disappeared */
+	if (class_respondsToSelector(object_getClass(module), sel_registerName("_appearState")) &&
+	    SEND(int, module, "_appearState") == 0 && SEND(BOOL, module, "isViewLoaded")) {
+		void (*appear)(id, SEL, BOOL, BOOL) = (void (*)(id, SEL, BOOL, BOOL))objc_msgSend;
+		SEL begin = sel_registerName("beginAppearanceTransition:animated:");
+		double start = CFAbsoluteTimeGetCurrent();
+		id view = SEND(id, module, "view");
+
+		appear(module, begin, YES, NO);
+		SEND(void, view, "setNeedsLayout");
+		SEND(void, view, "layoutIfNeeded");
+		SEND(void, module, "endAppearanceTransition");
+		appear(module, begin, NO, NO);
+		SEND(void, module, "endAppearanceTransition");
+		ccwarm_spent += CFAbsoluteTimeGetCurrent() - start;
+		ccwarm_done++;
+	} else {
+		ccwarm_skipped++;
+	}
+	CFRelease(module);
+	dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, CCWARM_STEP_MS * NSEC_PER_MSEC), dispatch_get_main_queue(), NULL, ccwarm_step);
+}
+
+/* true once a boot: the mark holds the boot's start time. A mark that cannot be written counts as tried. */
+static bool
+ccwarm_first_this_boot(void)
+{
+	struct timeval boot = { 0 }, was = { 0 };
+	size_t size = sizeof(boot);
+	int fd;
+	bool first;
+
+	if (sysctlbyname("kern.boottime", &boot, &size, NULL, 0) != 0 || (fd = open(CCWARM_MARK, O_RDWR | O_CREAT, 0644)) < 0) {
+		return false;
+	}
+	first = pread(fd, &was, sizeof(was), 0) != sizeof(was) || was.tv_sec != boot.tv_sec || was.tv_usec != boot.tv_usec;
+	first = first && pwrite(fd, &boot, sizeof(boot), 0) == sizeof(boot) && fsync(fd) == 0;
+	close(fd);
+	return first;
+}
+
+static void
+ccwarm_start(void *unused)
+{
+	(void)unused;
+	id app = SEND(id, objc_getClass("UIApplication"), "sharedApplication");
+	id scenes = SEND(id, SEND(id, app, "connectedScenes"), "allObjects");
+
+	for (unsigned long i = 0, n = SEND(unsigned long, scenes, "count"); i < n; i++) {
+		id scene = SEND1(id, scenes, "objectAtIndex:", unsigned long, i);
+
+		if (!class_respondsToSelector(object_getClass(scene), sel_registerName("windows"))) {
+			continue;
+		}
+		id windows = SEND(id, scene, "windows");
+		for (unsigned long j = 0, m = SEND(unsigned long, windows, "count"); j < m; j++) {
+			id window = SEND1(id, windows, "objectAtIndex:", unsigned long, j);
+
+			if (strcmp(object_getClassName(window), "SBControlCenterWindow") != 0) {
+				continue;
+			}
+			id root = SEND(id, window, "rootViewController");
+			if (root == NULL || !SEND(BOOL, window, "isHidden")) {
+				say("hakios: sb_ccwarm: Control Center's window in use or empty; nothing done\n");
+				return;
+			}
+			if (!ccwarm_first_this_boot()) {
+				say("hakios: sb_ccwarm: already tried this boot, or no mark could be written; nothing done\n");
+				return;
+			}
+			ccwarm_window = (id)CFRetain(window);
+			ccwarm_modules = CFArrayCreateMutable(NULL, 0, &kCFTypeArrayCallBacks);
+			ccwarm_collect(root);
+			say("hakios: sb_ccwarm: %ld modules found\n", (long)CFArrayGetCount(ccwarm_modules));
+			ccwarm_step(NULL);
+			return;
+		}
+	}
+	say("hakios: sb_ccwarm: no SBControlCenterWindow yet; nothing done\n");
+}
+
+static void
+cc_warm(void)
+{
+	if (!boot_arg_is_set("sb_ccwarm=0")) {
+		dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, CCWARM_DELAY_S * NSEC_PER_SEC), dispatch_get_main_queue(), NULL, ccwarm_start);
+	}
+}
+
+
+/*
+ * Control Center's status bar kept between presentations (boot-arg sb_ccreuse; default on, sb_ccreuse=0 off).
+ * Every present costs the main thread a fresh CCUIStatusBar: -[CCUIHeaderPocketView setMode:orientationHint:] (27.2:
+ * 0x226c3e3e4) returns at once when the mode is unchanged; else it removes and releases the old header background view and
+ * the old status bar, and, for mode 1 and 2 (0 = dismissed: nothing is built), builds the new one --
+ *   [[CCUIStatusBar alloc] initWithFrame:self.bounds windowScene:scene]; setOrientation:hint; setAlignCompactAndExpandedStatusBars:
+ *   (mode == 1); setDelegate:self.statusBarDelegate; addSubview:; prepareForPresentation; setNeedsLayout; layoutIfNeeded;
+ *   _updateAlpha
+ * and -[CCUIMainViewController _endDismissalWithUUID:animated:] (0x226c4f2ac) ends with setMode:0 orientationHint:0 on the
+ * overlayHeaderView, so each dismiss destroys the bar and each open builds it again (initWithFrame:windowScene: ~24 ms of the
+ * 341 ms open turn -- STUIStatusBar's visual provider and regions -- and the teardown in the ~34 ms of the dismiss).
+ * Here, when a mode change to 0 is about to release the bar, one reference of it is kept; when the next mode change builds
+ * one, -[CCUIStatusBar initWithFrame:windowScene:] (inside that call only) hands back the kept bar for the same window scene
+ * (after releasing the not yet initialised allocation), its frame, alpha, transform and hidden state set back to what a new
+ * one has. Everything the original then does to the new bar (orientation, alignment, delegate, addSubview, prepare, layout,
+ * alpha) it does to this one, and attaching it to the window registers it with the status bar server again, which pushes the
+ * current data, as for a new one. Nothing else is touched; the module views, glass views and traits are not.
+ */
+static void (*original_hp_set_mode)(id, SEL, unsigned long, long);
+static id (*original_ccsb_init)(id, SEL, CGRect, id);
+static id ccreuse_parked;
+static int ccreuse_depth;
+static unsigned ccreuse_parks, ccreuse_reuses, ccreuse_misses;
+
+#define CCREUSE_SAY_EVERY 10
+#define CCREUSE_DIAG_CALLS 12
+
+static void
+ccreuse_set_mode(id self, SEL selector, unsigned long mode, long hint)
+{
+	long current = ((long (*)(id, SEL))objc_msgSend)(self, sel_registerName("mode"));
+	static unsigned calls;
+
+	if (calls < CCREUSE_DIAG_CALLS) {
+		calls++;
+		say("hakios: sb_ccreuse: setMode:%lu orientationHint:%ld on a %s (mode was %ld, statusBar %s, parked %s)\n", mode, hint,
+		    object_getClassName(self), current, ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("statusBar")) ?
+		    object_getClassName(((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("statusBar"))) : "nil",
+		    ccreuse_parked ? "yes" : "no");
+	}
+	if (mode == 0 && current != 0 && ccreuse_parked == nil) {
+		id bar = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("statusBar"));
+
+		if (bar != nil) {
+			ccreuse_parked = ((id (*)(id, SEL))objc_msgSend)(bar, sel_registerName("retain"));
+			ccreuse_parks++;
+			if (ccreuse_parks <= CCREUSE_DIAG_CALLS || ccreuse_parks % CCREUSE_SAY_EVERY == 1) {
+				say("hakios: sb_ccreuse: Control Center's status bar %p parked (%u so far)\n", (void *)bar, ccreuse_parks);
+			}
+		}
+	}
+	ccreuse_depth++;
+	original_hp_set_mode(self, selector, mode, hint);
+	ccreuse_depth--;
+}
+
+static id
+ccreuse_init(id self, SEL selector, CGRect frame, id scene)
+{
+	id bar = ccreuse_parked;
+	static unsigned calls;
+
+	if (calls < CCREUSE_DIAG_CALLS) {
+		calls++;
+		say("hakios: sb_ccreuse: %s initWithFrame:windowScene: (inside setMode: %d, parked %s%s%s)\n", object_getClassName(self),
+		    ccreuse_depth, bar ? "yes" : "no", bar ? ", its superview " : "",
+		    bar ? (((id (*)(id, SEL))objc_msgSend)(bar, sel_registerName("superview")) ? "set" : "nil") : "");
+	}
+	if (ccreuse_depth > 0 && bar != nil) {
+		ccreuse_parked = nil;
+		id superview = ((id (*)(id, SEL))objc_msgSend)(bar, sel_registerName("superview"));
+		id bar_scene = ((id (*)(id, SEL))objc_msgSend)(bar, sel_registerName("windowScene"));
+
+		if (superview == nil && (bar_scene == nil || bar_scene == scene)) {
+			CGAffineTransform identity = { 1, 0, 0, 1, 0, 0 }; /* (CGAffineTransformIdentity: CoreGraphics is not linked here) */
+
+			((void (*)(id, SEL))objc_msgSend)(self, sel_registerName("release"));
+			((void (*)(id, SEL, CGRect))objc_msgSend)(bar, sel_registerName("setFrame:"), frame);
+			((void (*)(id, SEL, CGFloat))objc_msgSend)(bar, sel_registerName("setAlpha:"), 1.0);
+			((void (*)(id, SEL, CGAffineTransform))objc_msgSend)(bar, sel_registerName("setTransform:"), identity);
+			((void (*)(id, SEL, BOOL))objc_msgSend)(bar, sel_registerName("setHidden:"), NO);
+			ccreuse_reuses++;
+			if (ccreuse_reuses <= CCREUSE_DIAG_CALLS || ccreuse_reuses % CCREUSE_SAY_EVERY == 1) {
+				say("hakios: sb_ccreuse: Control Center's status bar %p reused (%u so far, %u parked, %u not usable; its scene %p, asked %p)\n",
+				    (void *)bar, ccreuse_reuses, ccreuse_parks, ccreuse_misses, (void *)bar_scene, (void *)scene);
+			}
+			return bar;
+		}
+		ccreuse_misses++;
+		say("hakios: sb_ccreuse: the parked bar %p not usable: superview %p, its scene %p, asked %p (%u so far)\n", (void *)bar,
+		    (void *)superview, (void *)bar_scene, (void *)scene, ccreuse_misses);
+		((void (*)(id, SEL))objc_msgSend)(bar, sel_registerName("release"));
+	}
+	return original_ccsb_init(self, selector, frame, scene);
+}
+
+
+static void
+cc_status_bar_reuse(void)
+{
+	char arguments[1024] = "";
+	size_t size = sizeof(arguments) - 1;
+	Class pocket, bar;
+	Method set_mode, init;
+	SEL needed[] = { sel_registerName("mode"), sel_registerName("statusBar"), sel_registerName("windowScene"),
+	    sel_registerName("superview"), sel_registerName("setFrame:"), sel_registerName("setAlpha:"),
+	    sel_registerName("setTransform:"), sel_registerName("setHidden:") };
+
+	if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) == 0 && boot_arg(arguments, "sb_ccreuse=0")) {
+		return;
+	}
+	pocket = objc_getClass("CCUIHeaderPocketView");
+	bar = objc_getClass("CCUIStatusBar");
+	set_mode = pocket ? class_getInstanceMethod(pocket, sel_registerName("setMode:orientationHint:")) : NULL;
+	init = bar ? class_getInstanceMethod(bar, sel_registerName("initWithFrame:windowScene:")) : NULL;
+	if (set_mode == NULL || init == NULL || !class_respondsToSelector(pocket, needed[0]) ||
+	    !class_respondsToSelector(pocket, needed[1]) || !class_respondsToSelector(bar, needed[2]) ||
+	    !class_respondsToSelector(bar, needed[3]) || !class_respondsToSelector(bar, needed[4]) ||
+	    !class_respondsToSelector(bar, needed[5]) || !class_respondsToSelector(bar, needed[6]) ||
+	    !class_respondsToSelector(bar, needed[7])) {
+		say("hakios: Control Center's status bar not reused (sb_ccreuse): %s not found\n",
+		    pocket == NULL ? "CCUIHeaderPocketView" : bar == NULL ? "CCUIStatusBar" :
+		    set_mode == NULL ? "setMode:orientationHint:" : init == NULL ? "initWithFrame:windowScene:" : "a selector");
+		return;
+	}
+	original_ccsb_init = (id (*)(id, SEL, CGRect, id))method_setImplementation(init, (IMP)ccreuse_init);
+	original_hp_set_mode = (void (*)(id, SEL, unsigned long, long))method_setImplementation(set_mode, (IMP)ccreuse_set_mode);
+	say("hakios: Control Center's status bar kept between presentations (sb_ccreuse)\n");
+}
+
+
+
 __attribute__((constructor))
 static void
 hakios_springboard_init(void)
@@ -2766,12 +3575,26 @@ hakios_springboard_init(void)
 	 * this one opens it, the way a jailbreak's own hook does.
 	 */
 	load_tweaks();
+	slide = (uintptr_t)_dyld_get_shared_cache_range(&length) - CACHE_BASE;
 	/* (the rates SpringBoard's display links and animations ask the window server for: dl_max, anim_max) */
 	display_link_rates();
 	focus_updates_off();
 	reachability_off();
 	fluid_switcher_style_hooks();
 	home_screen_pages();
+	home_screen_keep_visible();
+	{
+		char arguments[1024] = "";
+		size_t arguments_size = sizeof(arguments) - 1;
+
+		if (sysctlbyname("kern.bootargs", arguments, &arguments_size, NULL, 0) != 0) {
+			arguments[0] = 0;
+		}
+		cc_stretch_skip(arguments);
+	}
+	cc_background_skip();
+	cc_warm();
+	cc_status_bar_reuse();
 	/*
 	 * Everything the Metal driver says, it says with printf, and SpringBoard's standard output
 	 * goes nowhere -- so inside this process every refusal our driver prints has been invisible.

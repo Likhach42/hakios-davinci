@@ -57,6 +57,10 @@ int umi_voice_route_health(void);
 bool umi_voice_route_mic(void);
 int umi_voice_mic_take(void);
 int umi_voice_mic_release(void);
+int umi_voice_rx_take(void);       /* WCD937x receiver path (RX macro + RX SoundWire + EAR), davinci */
+int umi_voice_rx_set_volume(uint32_t percent);
+int umi_voice_rx_release(void);
+int umi_voice_rx_available(void);
 /* (3d) diagnostics, read-only on the AP side, logged as "voice-audio: diag ..." */
 void umi_voice_diag_begin(uint32_t call, unsigned direction, unsigned rat);
 void umi_voice_diag_mailbox(const char *when, bool started, enum umi_voice_route route);

@@ -226,6 +226,42 @@ flash_root(const char *dev)
 		if (ok) {
 			chdir("/");
 			check(bind_dir("/private/preboot/hakios", "/hakios"), "this image back on /hakios");
+			{
+				/* hakios_vdec=1: this image's videodecoders (our ExampleIPB.videodecoder + the system's metallibs) shown
+				 * over VideoDecoders, so VideoToolbox finds our decoder (components/video/video_decoder.c) */
+				const char *vdec = boot_arg("hakios_vdec");
+				struct stat vst;
+
+				if (vdec != NULL && strcmp(vdec, "1") == 0 &&
+				    stat("/hakios/videodecoders/ExampleIPB.videodecoder", &vst) == 0 &&
+				    bind_dir("/hakios/videodecoders", "/System/Library/VideoDecoders")) {
+					printf("  hakios: video decoders: ours bound on /System/Library/VideoDecoders\n");
+				}
+			}
+			{
+				/* speaker_chain=N (default 0: Apple): /hakios/speaker-chain/N, a full copy of VAD with effects bypassed */
+				const char *sc = boot_arg("speaker_chain");
+				const char *vad = "/Library/Audio/Tunings/D53p/VAD";
+
+				if (sc != NULL && (strcmp(sc, "1") == 0 || strcmp(sc, "2") == 0 || strcmp(sc, "3") == 0)) {
+					char dir[64], probe[96];
+					struct stat sc_st;
+
+					char *q;
+
+					strcpy(dir, "/hakios/speaker-chain/");
+					q = dir + strlen(dir);
+					strcpy(q, sc);
+					strcpy(probe, dir);
+					q = probe + strlen(probe);
+					strcpy(q, "/d53p_speaker_general.austrip");
+					if (stat(probe, &sc_st) == 0 && bind_dir(dir, vad)) {
+						printf("  hakios: speaker chain: level %s (speaker_chain=%s) over %s\n", sc, sc, vad);
+					} else {
+						printf("  hakios: speaker chain: Apple's (speaker_chain=%s, no %s)\n", sc, probe);
+					}
+				}
+			}
 			if (stat("/hakios/lib/BTAudioHALPlugin.driver", &fw_st) == 0) {
 				/* The Bluetooth audio plug-in: the system image leaves Apple's BTAudioHALPlugin.driver out
 				 * (select-system.py), so its place in the HAL directory is made and filled from /hakios. */
@@ -312,6 +348,16 @@ flash_root(const char *dev)
 	mount_cryptex("OS", ",c=1", devpath);
 	mount_cryptex("App", ",c=2", devpath);
 	check(bind_dir("/private/preboot/hakios", "/hakios"), "this image back on /hakios");
+	{
+		const char *vdec = boot_arg("hakios_vdec");
+		struct stat vst;
+
+		if (vdec != NULL && strcmp(vdec, "1") == 0 &&
+		    stat("/hakios/videodecoders/ExampleIPB.videodecoder", &vst) == 0 &&
+		    bind_dir("/hakios/videodecoders", "/System/Library/VideoDecoders")) {
+			printf("  hakios: video decoders: ours bound on /System/Library/VideoDecoders\n");
+		}
+	}
 	{
 		/* BBUpdater checks /private/preboot/<boot-manifest-hash>/usr/local/standalone/firmware/Baseband/Mav20;
 		 * /private/preboot here is the RAM image's mount point, so make the preboot directory chain on it and

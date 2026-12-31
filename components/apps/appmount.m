@@ -28,14 +28,41 @@ synthetic(const char *path)
 	}
 }
 
+#include <fcntl.h>
+static void
+ctell(const char *line)
+{
+	int fd = open("/dev/console", O_WRONLY | O_NOCTTY);
+
+	if (fd >= 0) {
+		dprintf(fd, "appmount: %s\n", line);
+		close(fd);
+	}
+}
+
 static void
 bindm(const char *from, const char *to)
 {
-	if (mount("bindfs", to, MNT_RDONLY, (void *)from) == 0) {
-		printf("appmount: bindfs %s on %s: ok\n", from, to);
-	} else {
-		printf("appmount: bindfs %s on %s: %s\n", from, to, strerror(errno));
-	}
+	char line[400];
+	int rc = mount("bindfs", to, MNT_RDONLY, (void *)from);
+
+	snprintf(line, sizeof(line), "bindfs %s on %s: %s", from, to, rc == 0 ? "ok" : strerror(errno));
+	ctell(line);
+	struct stat st;
+	char probe[400];
+	snprintf(probe, sizeof(probe), "%s/Assets.car", to);
+	snprintf(line, sizeof(line), "probe %s: %s", probe, stat(probe, &st) == 0 ? "there" : strerror(errno));
+	ctell(line);
+}
+
+static void
+bindmu(const char *from, const char *to)
+{
+	char line[400];
+	int rc = mount("bindfs", to, MNT_RDONLY | MNT_UNION, (void *)from);
+
+	snprintf(line, sizeof(line), "bindfs union %s on %s: %s", from, to, rc == 0 ? "ok" : strerror(errno));
+	ctell(line);
 }
 
 static void
@@ -60,20 +87,10 @@ main(void)
 		}
 		sleep(1);
 	}
-	synthetic("/Applications/HakiosApps");
-	bindm("/hakios/apps", "/Applications/HakiosApps");
-	synthetic("/Applications/Map.app");
-	bindm("/hakios/apps/Map.app", "/Applications/Map.app");
-	synthetic("/Applications/NFCReader.app");
-	bindm("/hakios/apps/NFCReader.app", "/Applications/NFCReader.app");
-	synthetic("/Applications/SystemCheck.app");
-	bindm("/hakios/apps/SystemCheck.app", "/Applications/SystemCheck.app");
+	/* (Map, NFCReader and SystemCheck live in the system image's /Applications now; no bindfs of /hakios/apps) */
 	synthetic("/Applications/StockPrefs.app");
 	bindm("/Applications/Preferences.app", "/Applications/StockPrefs.app");
-	bindm("/hakios/share/framework-overlay/MPSMatrix.framework",
-	      "/System/Library/Frameworks/MetalPerformanceShaders.framework/Frameworks/MPSMatrix.framework");
-	bindm("/hakios/share/framework-overlay/SpriteKit.framework", "/System/Library/Frameworks/SpriteKit.framework");
-	bindm("/hakios/share/framework-overlay/CoreImage.framework", "/System/Library/Frameworks/CoreImage.framework");
+	/* (the Metal and Photos framework resources now live in the system image itself: no bindfs overlays) */
 	struct stat st;
 	printf("appmount: /Applications/Map.app/Info.plist: %s\n",
 	    stat("/Applications/Map.app/Info.plist", &st) == 0 ? "there" : strerror(errno));

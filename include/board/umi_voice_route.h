@@ -16,7 +16,7 @@
 #include <sys/errno.h>
 #include <sys/board/umi_voice_audio.h>
 
-static bool uva_media_suspended, uva_mic_claim, uva_output_on;
+static bool uva_media_suspended, uva_mic_claim, uva_output_on, uva_rx_active;
 
 /* weak defaults so host sound-only tests link; the strong definitions are in mic.c */
 #if defined(__GNUC__) || defined(__clang__)
@@ -93,6 +93,29 @@ umi_voice_route_set(enum umi_voice_route route, uint32_t percent)
 	if (!uva_media_suspended) {
 		return EBUSY;
 	}
+	if (route == UMI_VOICE_RECEIVER && umi_voice_rx_available()) {
+		if (!uva_rx_active) {
+			if (uva_output_on) {
+				hakios_speaker_stop();
+				uva_output_on = false;
+			}
+			error = umi_voice_rx_take();
+			if (error == 0) {
+				uva_rx_active = true;
+				uva_output_on = true;
+			}
+		}
+		if (error == 0) {
+			error = umi_voice_rx_set_volume(percent);
+		}
+		say("voice-audio: route=0 (receiver WCD937x EAR) volume=%u rc=%d\n", percent, error);
+		return error;
+	}
+	if (uva_rx_active) {
+		(void)umi_voice_rx_release();
+		uva_rx_active = false;
+		uva_output_on = false;
+	}
 	PE_parse_boot_argn("voice_below", &floor, sizeof(floor));
 	floor = floor < 96 ? 96 : floor > 816 ? 816 : floor;
 	lck_mtx_lock(&sound_lock);
@@ -113,12 +136,11 @@ umi_voice_route_set(enum umi_voice_route route, uint32_t percent)
 	if (percent == 0) {
 		attenuation = 816;
 	}
-	if (error == 0 && !hakios_speaker_volume(attenuation, 1)) {
+	if (error == 0 && !hakios_speaker_call_volume(percent)) {
 		error = EIO;
 	}
-	/* Davinci has one TFA9874: both call routes play through the loudspeaker for now. */
 	say("voice-audio: route=%u (%s) volume=%u attenuation=%u.%03u dB rc=%d\n", (unsigned)route,
-	    route == UMI_VOICE_RECEIVER ? "receiver (TFA9874 speaker path)" : "speaker (TFA9874)", percent,
+	    route == UMI_VOICE_RECEIVER ? "receiver (WCD937x EAR unavailable)" : "speaker (TFA9874)", percent,
 	    attenuation / 8, attenuation % 8 * 125, error);
 	return error;
 }
@@ -136,7 +158,14 @@ umi_voice_route_release(void)
 {
 	int error = 0;
 
-	if (uva_output_on) {
+	if (uva_rx_active) {
+		error = umi_voice_rx_release();
+		uva_rx_active = false;
+		uva_output_on = false;
+		if (error != 0) {
+			return error;
+		}
+	} else if (uva_output_on) {
 		hakios_speaker_stop();
 		uva_output_on = false;
 	}
@@ -170,6 +199,9 @@ umi_voice_route_release(void)
 int
 umi_voice_route_health(void)
 {
+	if (uva_rx_active) {
+		return 0;
+	}
 	return uva_output_on && !hakios_speaker_healthy() ? EIO : 0;
 }
 

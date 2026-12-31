@@ -94,6 +94,8 @@
 #include <sys/sysctl.h>
 #include <kern/clock.h>
 #include <kern/locks.h>
+#include <kern/sched_prim.h>
+#include <kern/thread.h>
 #include <kern/thread_call.h>
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
@@ -2588,6 +2590,18 @@ static struct block gpu = { "gpu", 0, 0x40000 };                        /* soc: 
 #define GMU_CORE_GRANTED        (1u << 31)      /* of gmu2host_intr_info */
 
 static uint32_t core_khz;               /* the 3D core's speed, as asked of the GMU */
+/* Dynamic GPU speed (nap): the top level asked at the start, the level applied now, and whether parked low. */
+static uint32_t gpu_top_level = 1, gpu_applied_level = 1;
+static uint32_t gpu_thermal_cap;
+static bool gpu_screen_dark;
+static volatile bool gpu_nap_low;
+static uint32_t gpu_nap_ms = 8;
+static uint64_t gpu_last_submit;
+static uint32_t gpu_nap_event;
+static uint32_t gpu_nap_count, gpu_nap_wakes, gpu_nap_fails;
+static LCK_GRP_DECLARE(gpu_nap_lck_grp, "hakios-adreno-nap");
+static LCK_MTX_DECLARE(gpu_nap_lock, &gpu_nap_lck_grp);
+static bool gpu_nap_started, gpu_nap_said;
 
 /*
  * What the vendor's driver sends at this point (a6xx_hfi_start; Linux the same with fewer
@@ -2711,6 +2725,7 @@ step_core_power(void)
 		vote[2] = speed;
 	}
 	core_khz = speeds[vote[2]].khz;
+	gpu_top_level = gpu_applied_level = vote[2];
 	printf("adreno: %u: the speed wanted: %u MHz\n", step, core_khz / 1000);
 	if (legacy) {
 		uint32_t init[5] = { 0, 0, GMU_DEBUG_ADDRESS, 0x4000, 1 };
@@ -3224,6 +3239,145 @@ core_protect(void)
 	put(&gpu, "cp_protect", CP_PROTECT(slots - 1), list[count - 1]);
 }
 
+extern bool hakios_llcc_gpu_scids(uint32_t *gpu, uint32_t *gpuhtw);
+
+static void
+llc_scids(void)
+{
+	uint32_t gpu_scid, htw_scid, all = 0;
+	uint32_t now, cntl1;
+
+	if (!hakios_llcc_gpu_scids(&gpu_scid, &htw_scid)) {
+		return;
+	}
+	for (unsigned i = 0; i < 5; i++) {
+		all = (all << 5) | gpu_scid;
+	}
+	now = get(&cx_misc, "system_cache_cntl_1", CX_MISC_SYSTEM_CACHE_CNTL_1);
+	cntl1 = (now & ~((1u << 30) - 1)) | all | (htw_scid << 25);
+	put(&cx_misc, "system_cache_cntl_1: the GPU's and GPUHTW's SCIDs", CX_MISC_SYSTEM_CACHE_CNTL_1, cntl1);
+	put(&cx_misc, "system_cache_cntl_0: overrides", CX_MISC_SYSTEM_CACHE_CNTL_0, 0x3);
+}
+
+/*
+ * HARDWARE CLOCK GATING (boot-arg gpu_hwcg=1; default 0: as before, the blocks' clocks are left as the reset leaves them).
+ * linux/kgsl a6xx_hwcg_set(on) for the A615 family (a615_hwcg_regs in adreno_a6xx.c, which the A618 uses: adreno_is_a615_family):
+ * the per-block RBBM_CLOCK_* registers (SP, TP, UCHE, RB, CCU, RAC, TSE/RAS, GPC, VFD, HLSQ, GMU_GX) tell each block to gate its
+ * own clock when it has nothing to do (the mode words, with the hysteresis and delay in the HYST/DELAY words), and the top
+ * switch RBBM_CLOCK_CNTL (0x8aa8aa82 for the A618) arms it. It is done by the host with the GMU up, as kgsl does it: the GMU's own
+ * AO clock gating (GMU_AO_GMU_CGC_*: 0x222, 0x111, 0x555 for the A615 family) first, then the SP clock off
+ * (GMU_GX_SPTPRAC_CLOCK_CONTROL bit 0), the table, the SP clock on, and the top switch. Nothing here changes a PLL, a rail or a
+ * frequency: the registers only let logic that is idle stop toggling. The GX rail must be on (these registers are inside the
+ * GX domain): step_core_start has the core powered.
+ * Not redone after a reset because this driver has none (a618_gpu_recover is false: the GPU is brought up once, by the steps);
+ * gpu_hwcg_apply() is idempotent and is the one place to call if a recover is ever added.
+ */
+static bool gx_on(const char *when);
+static uint32_t gpu_hwcg = 1;
+#define RBBM_CLOCK_CNTL_ON      0x8aa8aa82u     /* kgsl __get_rbbm_clock_cntl_on(), not an A630 or A610/A612 */
+#define GMU_GX_SPTPRAC_CLOCK_CONTROL GMU_WORD(0x0080)
+#define GMU_AO_GMU_CGC_MODE_CNTL GMU_WORD(0x9309)
+#define GMU_AO_GMU_CGC_DELAY_CNTL GMU_WORD(0x930a)
+#define GMU_AO_GMU_CGC_HYST_CNTL GMU_WORD(0x930b)
+static const struct {
+	uint32_t word, value;
+} a618_hwcg[] = {
+	{ 0x000b0, 0x02222222 },	/* rbbm_clock_cntl_sp0 */
+	{ 0x000b4, 0x02222220 },	/* rbbm_clock_cntl2_sp0 */
+	{ 0x000b8, 0x00000080 },	/* rbbm_clock_delay_sp0 */
+	{ 0x000bc, 0x0000f3cf },	/* rbbm_clock_hyst_sp0 */
+	{ 0x000c0, 0x02222222 },	/* rbbm_clock_cntl_tp0 */
+	{ 0x000c1, 0x02222222 },	/* rbbm_clock_cntl_tp1 */
+	{ 0x000c4, 0x22222222 },	/* rbbm_clock_cntl2_tp0 */
+	{ 0x000c5, 0x22222222 },	/* rbbm_clock_cntl2_tp1 */
+	{ 0x000c8, 0x22222222 },	/* rbbm_clock_cntl3_tp0 */
+	{ 0x000c9, 0x22222222 },	/* rbbm_clock_cntl3_tp1 */
+	{ 0x000cc, 0x00022222 },	/* rbbm_clock_cntl4_tp0 */
+	{ 0x000cd, 0x00022222 },	/* rbbm_clock_cntl4_tp1 */
+	{ 0x000e0, 0x77777777 },	/* rbbm_clock_hyst_tp0 */
+	{ 0x000e1, 0x77777777 },	/* rbbm_clock_hyst_tp1 */
+	{ 0x000e4, 0x77777777 },	/* rbbm_clock_hyst2_tp0 */
+	{ 0x000e5, 0x77777777 },	/* rbbm_clock_hyst2_tp1 */
+	{ 0x000e8, 0x77777777 },	/* rbbm_clock_hyst3_tp0 */
+	{ 0x000e9, 0x77777777 },	/* rbbm_clock_hyst3_tp1 */
+	{ 0x000ec, 0x00077777 },	/* rbbm_clock_hyst4_tp0 */
+	{ 0x000ed, 0x00077777 },	/* rbbm_clock_hyst4_tp1 */
+	{ 0x000d0, 0x11111111 },	/* rbbm_clock_delay_tp0 */
+	{ 0x000d1, 0x11111111 },	/* rbbm_clock_delay_tp1 */
+	{ 0x000d4, 0x11111111 },	/* rbbm_clock_delay2_tp0 */
+	{ 0x000d5, 0x11111111 },	/* rbbm_clock_delay2_tp1 */
+	{ 0x000d8, 0x11111111 },	/* rbbm_clock_delay3_tp0 */
+	{ 0x000d9, 0x11111111 },	/* rbbm_clock_delay3_tp1 */
+	{ 0x000dc, 0x00011111 },	/* rbbm_clock_delay4_tp0 */
+	{ 0x000dd, 0x00011111 },	/* rbbm_clock_delay4_tp1 */
+	{ 0x0010b, 0x22222222 },	/* rbbm_clock_cntl_uche */
+	{ 0x0010c, 0x22222222 },	/* rbbm_clock_cntl2_uche */
+	{ 0x0010d, 0x22222222 },	/* rbbm_clock_cntl3_uche */
+	{ 0x0010e, 0x00222222 },	/* rbbm_clock_cntl4_uche */
+	{ 0x00110, 0x00000004 },	/* rbbm_clock_hyst_uche */
+	{ 0x0010f, 0x00000002 },	/* rbbm_clock_delay_uche */
+	{ 0x000f0, 0x22222222 },	/* rbbm_clock_cntl_rb0 */
+	{ 0x000f4, 0x00002222 },	/* rbbm_clock_cntl2_rb0 */
+	{ 0x000f8, 0x00002020 },	/* rbbm_clock_cntl_ccu0 */
+	{ 0x000f9, 0x00002220 },	/* rbbm_clock_cntl_ccu1 */
+	{ 0x000fa, 0x00002220 },	/* rbbm_clock_cntl_ccu2 */
+	{ 0x000fb, 0x00002220 },	/* rbbm_clock_cntl_ccu3 */
+	{ 0x00100, 0x00040f00 },	/* rbbm_clock_hyst_rb_ccu0 */
+	{ 0x00101, 0x00040f00 },	/* rbbm_clock_hyst_rb_ccu1 */
+	{ 0x00102, 0x00040f00 },	/* rbbm_clock_hyst_rb_ccu2 */
+	{ 0x00103, 0x00040f00 },	/* rbbm_clock_hyst_rb_ccu3 */
+	{ 0x00104, 0x05022022 },	/* rbbm_clock_cntl_rac */
+	{ 0x00105, 0x00005555 },	/* rbbm_clock_cntl2_rac */
+	{ 0x00106, 0x00000011 },	/* rbbm_clock_delay_rac */
+	{ 0x00107, 0x00445044 },	/* rbbm_clock_hyst_rac */
+	{ 0x00108, 0x04222222 },	/* rbbm_clock_cntl_tse_ras_rbbm */
+	{ 0x00114, 0x00222222 },	/* rbbm_clock_mode_gpc */
+	{ 0x00111, 0x00002222 },	/* rbbm_clock_mode_vfd */
+	{ 0x0010a, 0x00000000 },	/* rbbm_clock_hyst_tse_ras_rbbm */
+	{ 0x00116, 0x04104004 },	/* rbbm_clock_hyst_gpc */
+	{ 0x00113, 0x00000000 },	/* rbbm_clock_hyst_vfd */
+	{ 0x0011c, 0x00000000 },	/* rbbm_clock_delay_hlsq */
+	{ 0x00109, 0x00004000 },	/* rbbm_clock_delay_tse_ras_rbbm */
+	{ 0x00115, 0x00000200 },	/* rbbm_clock_delay_gpc */
+	{ 0x00112, 0x00002222 },	/* rbbm_clock_delay_vfd */
+	{ 0x00117, 0x00000002 },	/* rbbm_clock_delay_hlsq_2 */
+	{ 0x0011b, 0x00002222 },	/* rbbm_clock_mode_hlsq */
+	{ 0x00118, 0x00000222 },	/* rbbm_clock_cntl_gmu_gx */
+	{ 0x00119, 0x00000111 },	/* rbbm_clock_delay_gmu_gx */
+	{ 0x0011a, 0x00000555 },	/* rbbm_clock_hyst_gmu_gx */
+};
+
+static void
+gpu_hwcg_apply(void)
+{
+	uint32_t before, after, sp;
+
+	PE_parse_boot_argn("gpu_hwcg", &gpu_hwcg, sizeof(gpu_hwcg));
+	if (!gpu_hwcg || !gx_on("gpu_hwcg")) {
+		return;
+	}
+	before = rd(gpu.base + RBBM_CLOCK_CNTL);
+	if (before == RBBM_CLOCK_CNTL_ON) {
+		printf("adreno: gpu_hwcg=1: RBBM_CLOCK_CNTL already %#x, nothing to do\n", before);
+		return;
+	}
+	wr(gmu.base + GMU_AO_GMU_CGC_MODE_CNTL, 0x00000222);
+	wr(gmu.base + GMU_AO_GMU_CGC_DELAY_CNTL, 0x00000111);
+	wr(gmu.base + GMU_AO_GMU_CGC_HYST_CNTL, 0x00000555);
+	sp = rd(gmu.base + GMU_GX_SPTPRAC_CLOCK_CONTROL);
+	wr(gmu.base + GMU_GX_SPTPRAC_CLOCK_CONTROL, sp & ~1u);          /* the SP clock off while its gating is written */
+	for (unsigned i = 0; i < sizeof(a618_hwcg) / sizeof(a618_hwcg[0]); i++) {
+		wr(gpu.base + GPU_WORD(a618_hwcg[i].word), a618_hwcg[i].value);
+	}
+	wr(gmu.base + GMU_GX_SPTPRAC_CLOCK_CONTROL, rd(gmu.base + GMU_GX_SPTPRAC_CLOCK_CONTROL) | 1u);
+	wr(gpu.base + RBBM_CLOCK_CNTL, RBBM_CLOCK_CNTL_ON);
+	after = rd(gpu.base + RBBM_CLOCK_CNTL);
+	printf("adreno: gpu_hwcg=1: %u gating registers written (sptprac clock control was %#x), RBBM_CLOCK_CNTL %#x -> %#x "
+	    "(wanted %#x)%s\n", (unsigned)(sizeof(a618_hwcg) / sizeof(a618_hwcg[0])), sp, before, after, RBBM_CLOCK_CNTL_ON,
+	    after == RBBM_CLOCK_CNTL_ON ? "" : ": DOES NOT HOLD");
+}
+
+
 static bool
 step_core_start(void)
 {
@@ -3254,6 +3408,10 @@ step_core_start(void)
 	} else {
 		put(&gpu, "rbbm_vbif_client_qos_cntl", RBBM_VBIF_CLIENT_QOS_CNTL, 3);
 	}
+	if (a618) {
+		gpu_hwcg_apply();
+	}
+	llc_scids();
 	put(&gpu, "rbbm_perfctr_gpu_busy_masked", RBBM_PERFCTR_GPU_BUSY_MASKED, 0xffffffff);
 	put64(&gpu, "uche_write_range_max", UCHE_WRITE_RANGE_MAX, 0x0001ffffffffffc0ull);
 	put64(&gpu, "uche_trap_base", UCHE_TRAP_BASE, 0x0001fffffffff000ull);
@@ -3290,7 +3448,11 @@ step_core_start(void)
 		put64(&gpu, "uche_gmem_range_max", GPU_WORD(0x0e0d),
 		    (uint64_t)(gpu_profile != NULL ? gpu_profile->gmem_bytes : 512u * 1024u) - 1);
 	} else {
-		put(&gpu, "rb_nc_mode_cntl", GPU_WORD(0x8e08), 1u << 11 | 1u << 4 | 1u << 1);
+		/* (bit 4 is AMSBC, only for UBWC 3.0: the display decodes UBWC 2.0, so fb_ubwc=1 drops it) */
+		uint32_t ubwcScreen = 0;
+
+		PE_parse_boot_argn("fb_ubwc", &ubwcScreen, sizeof(ubwcScreen));
+		put(&gpu, "rb_nc_mode_cntl", GPU_WORD(0x8e08), 1u << 11 | (ubwcScreen ? 0 : 1u << 4) | 1u << 1);
 		put(&gpu, "tpl1_nc_mode_cntl", GPU_WORD(0xb604), 1u << 1);
 		put(&gpu, "sp_nc_mode_cntl", GPU_WORD(0xae02), 2u << 4 | 1u << 1);
 		put(&gpu, "uche_mode_cntl", GPU_WORD(0x0e01), 1u << 21);
@@ -3872,6 +4034,65 @@ hakios_adreno_quiesce(void)
 #define GPU_FENCE_AT            0x40            /* in the scratch page */
 #define GPU_TIMES_AT            0x400           /* ... and when the core began and ended each of its last submissions */
 #define GPU_TIMES               64
+#define RBBM_INT_0_MASK         GPU_WORD(0x0038)
+#define RBBM_INT_CLEAR_CMD      GPU_WORD(0x0037)
+#define RBBM_INT_FENCE          (1u << 20)      /* CP_CACHE_FLUSH_TS (RBBM_INT_0 bit 20) */
+#define GPU_IRQ_SPI             300u
+extern kern_return_t gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void *context, uint32_t intid), void *context);
+extern void gic_v3_spi_mask(uint32_t intid);
+extern void hakios_gpu_irq_wake(void);
+static bool gpu_irq_on;
+static uint64_t gpu_irqs, gpu_irq_spurious;
+
+static void
+gpu_irq_handler(__unused void *context, uint32_t intid)
+{
+	uint32_t status = rd(gpu.base + RBBM_INT_0_STATUS);
+
+	if (status & RBBM_INT_FENCE) {
+		wr(gpu.base + RBBM_INT_CLEAR_CMD, RBBM_INT_FENCE);
+		gpu_irqs++;
+		hakios_gpu_irq_wake();
+	} else {
+		gpu_irq_spurious++;
+		gpu_irq_on = false;
+		gic_v3_spi_mask(intid);
+	}
+}
+
+bool
+hakios_gpu_irq_on(void)
+{
+	return gpu_irq_on;
+}
+
+void
+hakios_gpu_noticed(uint32_t fence)
+{
+	(void)fence;
+}
+
+static void
+gpu_irq_start(void)
+{
+	uint32_t want = 1;
+	kern_return_t kr;
+
+	if (gpu_profile == NULL || !gpu_profile->legacy_gmu) {
+		return;
+	}
+	PE_parse_boot_argn("gpu_irq", &want, sizeof(want));
+	if (want != 1) {
+		return;
+	}
+	gpu_irq_on = true;
+	kr = gic_v3_spi_attach(GPU_IRQ_SPI + 32, false, gpu_irq_handler, NULL);
+	if (kr != KERN_SUCCESS) {
+		gpu_irq_on = false;
+	}
+	printf("adreno: gpu_irq: the 3D core's interrupt (SPI %u) %s (%d)\n", GPU_IRQ_SPI,
+	    gpu_irq_on ? "is ours: fences wake their waiters" : "could not be taken: the waits look", (int)kr);
+}
 #define CP_ALWAYS_ON_COUNTER    0x0980          /* ticks of the 19.2 MHz crystal, 64 bits: for the core to read itself */
 #define CP_REG_TO_MEM           0x3e
 #define CP_SCRATCH_REG2         0x0885
@@ -3884,7 +4105,6 @@ hakios_adreno_quiesce(void)
 #define EVENT_INVALIDATE_COLOR  0x19
 /* and, for a core that has stopped answering (gpu_recover=1: hakios_gpu_recover() below) */
 #define RBBM_SW_RESET_CMD       GPU_WORD(0x0043)        /* a6xx.xml; 1 holds the 3D core's own half (GX) in reset */
-#define RBBM_INT_CLEAR_CMD      GPU_WORD(0x0037)        /* the bits of rbbm_int_0_status written here are forgotten */
 #define GMU_PWR_COL_KEEPALIVE   GMU_WORD(0x50c3)        /* a6xx_gmu.xml; 1: the GMU keeps the core powered, whatever it makes of it */
 #define GMU_AHB_FENCE_STATUS_CLR GMU_WORD(0x9314)       /* the bits of ahb_fence_status written here are forgotten */
 #define GPU_RECOVERIES          64                      /* at most in one run: a program that hangs every submission fills no log with this */
@@ -4454,6 +4674,208 @@ gx_on(const char *when)
 }
 
 /*
+ * GPU nap: after `gpu_nap_ms` without a submission the 3D core is asked for its lowest speed over the same
+ * OOB DCVS request step 17 uses; the next submission restores the top speed synchronously before the ring
+ * is written. Only the frequency changes (the core stays powered; gpu_nap_ms=0 turns it off).
+ */
+static bool
+gpu_dcvs_level(uint32_t level, const char *why)
+{
+	uint32_t info = 0, result;
+
+	if (!gpu_kept || gpu_gx_lost || gpu_profile == NULL || !gpu_profile->legacy_gmu) {
+		return false;
+	}
+	if (level < 1) {
+		level = 1;
+	}
+	if (level >= gpu_profile->speed_count) {
+		level = gpu_profile->speed_count - 1;
+	}
+	if (level == gpu_applied_level) {
+		return true;
+	}
+	if (!gx_on("a speed change")) {
+		return false;
+	}
+	wr(gmu.base + GMU_DCVS_ACK_OPTION, 0);
+	wr(gmu.base + GMU_DCVS_PERF_SETTING, 3u << 28 | (level & 0xff));
+	wr(gmu.base + GMU_DCVS_BW_SETTING, 0xff);
+	wr(gmu.base + GMU_HOST2GMU_INTR_SET, 1u << 23);
+	for (int i = 0; i < 10000; i++) {
+		info = rd(gmu.base + GMU_GMU2HOST_INTR_INFO);
+		if (info & (1u << 31)) {
+			break;
+		}
+		sleep_us(100);
+	}
+	wr(gmu.base + GMU_GMU2HOST_INTR_CLR, 1u << 31);
+	wr(gmu.base + GMU_HOST2GMU_INTR_SET, 1u << 31);
+	if (!(info & (1u << 31))) {
+		gpu_nap_fails++;
+		return false;
+	}
+	result = rd(gmu.base + GMU_DCVS_RETURN);
+	if (result != 0) {
+		gpu_nap_fails++;
+		return false;
+	}
+	gpu_applied_level = level;
+	if (why != NULL) {
+		printf("adreno: %s: 3D core at %u MHz (level %u of %u)\n", why, gpu_profile->speeds[level].khz / 1000, level,
+		    gpu_top_level);
+	}
+	return true;
+}
+
+static void
+gpu_nap_wake(void)
+{
+	uint64_t t0 = mach_absolute_time();
+
+	if (gpu_nap_low) {
+		lck_mtx_lock(&gpu_nap_lock);
+		uint32_t want = gpu_top_level;
+
+		if (gpu_thermal_cap != 0 && gpu_thermal_cap < want) {
+			want = gpu_thermal_cap;
+		}
+		if (gpu_screen_dark) {
+			want = 1;
+		}
+		if (gpu_nap_low && gpu_dcvs_level(want, NULL)) {
+			gpu_nap_low = false;
+			gpu_nap_wakes++;
+		}
+		lck_mtx_unlock(&gpu_nap_lock);
+	}
+	gpu_last_submit = mach_absolute_time();
+	(void)t0;
+	thread_wakeup((event_t)&gpu_nap_event);
+}
+
+static void
+gpu_nap_thread(void *arg, wait_result_t result)
+{
+	(void)arg;
+	(void)result;
+	while (gpu_kept) {
+		uint64_t now = mach_absolute_time(), ns;
+		uint32_t idle_ms;
+
+		absolutetime_to_nanoseconds(now - gpu_last_submit, &ns);
+		idle_ms = (uint32_t)MIN(ns / NSEC_PER_MSEC, 0xfffffff0ull);
+		if (!gpu_nap_low && idle_ms >= gpu_nap_ms && gpu_applied_level != 1 && hakios_gpu_done(gpu_fence)) {
+			lck_mtx_lock(&gpu_nap_lock);
+			if (!gpu_nap_low && gpu_kept && hakios_gpu_done(gpu_fence)) {
+				if (gpu_dcvs_level(1, gpu_nap_said ? NULL : "nap")) {
+					gpu_nap_low = true;
+					gpu_nap_count++;
+					gpu_nap_said = true;
+				}
+			}
+			lck_mtx_unlock(&gpu_nap_lock);
+		}
+		assert_wait_timeout((event_t)&gpu_nap_event, THREAD_UNINT, gpu_nap_ms, NSEC_PER_MSEC);
+		thread_block(THREAD_CONTINUE_NULL);
+	}
+	thread_terminate(current_thread());
+}
+
+static void
+gpu_nap_start(void)
+{
+	thread_t thread;
+
+	if (gpu_nap_started || gpu_profile == NULL || !gpu_profile->legacy_gmu) {
+		return;
+	}
+	PE_parse_boot_argn("gpu_nap_ms", &gpu_nap_ms, sizeof(gpu_nap_ms));
+	if (gpu_nap_ms == 0) {
+		return;
+	}
+	if (gpu_nap_ms < 2) {
+		gpu_nap_ms = 2;
+	}
+	gpu_last_submit = mach_absolute_time();
+	if (kernel_thread_start(gpu_nap_thread, NULL, &thread) == KERN_SUCCESS) {
+		thread_set_thread_name(thread, "adreno-nap");
+		thread_deallocate(thread);
+		gpu_nap_started = true;
+		printf("adreno: gpu nap: after %u ms idle the 3D core is asked for its lowest speed; a submission wakes it (gpu_nap_ms=0 off)\n",
+		    gpu_nap_ms);
+	}
+}
+
+/* For board/thermal.c: the 3D core's levels and its thermal cap (A618 only, through the same OOB DCVS request). */
+bool
+hakios_adreno_cap_range(uint32_t *lowest, uint32_t *top)
+{
+	if (!gpu_kept || gpu_profile == NULL || !gpu_profile->legacy_gmu) {
+		return false;
+	}
+	*lowest = 1;
+	*top = gpu_top_level;
+	return true;
+}
+
+uint32_t
+hakios_adreno_cap_mhz(void)
+{
+	if (!gpu_kept || gpu_profile == NULL || !gpu_profile->legacy_gmu) {
+		return 0;
+	}
+	return gpu_profile->speeds[gpu_applied_level].khz / 1000;
+}
+
+bool
+hakios_adreno_set_cap(uint32_t max_level)
+{
+	bool ok;
+
+	if (!gpu_kept || gpu_profile == NULL || !gpu_profile->legacy_gmu) {
+		return false;
+	}
+	if (max_level < 1) {
+		max_level = 1;
+	}
+	if (max_level > gpu_top_level) {
+		max_level = gpu_top_level;
+	}
+	lck_mtx_lock(&gpu_nap_lock);
+	gpu_thermal_cap = max_level;
+	uint32_t want = max_level;
+
+	if (gpu_nap_low || gpu_screen_dark) {
+		want = 1;
+	}
+	ok = gpu_dcvs_level(want, "thermal");
+	lck_mtx_unlock(&gpu_nap_lock);
+	return ok;
+}
+
+/* The display went dark: hold the 3D core at its lowest speed; lit: back to the thermal cap or the top. */
+void
+hakios_adreno_screen_dark(bool dark)
+{
+	if (!gpu_kept || gpu_profile == NULL || !gpu_profile->legacy_gmu) {
+		return;
+	}
+	lck_mtx_lock(&gpu_nap_lock);
+	gpu_screen_dark = dark;
+	uint32_t want = gpu_top_level;
+
+	if (gpu_thermal_cap != 0 && gpu_thermal_cap < want) {
+		want = gpu_thermal_cap;
+	}
+	if (gpu_nap_low || dark) {
+		want = 1;
+	}
+	(void)gpu_dcvs_level(want, dark ? "screen dark" : "screen lit");
+	lck_mtx_unlock(&gpu_nap_lock);
+}
+
+/*
  * Command buffers for the 3D core to run, in order: each an address and a count of words. As
  * Linux's a6xx_submit puts them in the ring. Returns the submission's number; 0: the ring is
  * full and the core is not reading it.
@@ -4476,6 +4898,7 @@ hakios_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t cou
 	if (!gpu_kept || !gx_on("a submission")) {
 		return 0;
 	}
+	gpu_nap_wake();
 
 	for (int i = 0; i < 20000; i++) {
 		room = (rd(gpu.base + CP_RB_RPTR) + RING_WORDS - ring_at - 1) % RING_WORDS;
@@ -4490,6 +4913,9 @@ hakios_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t cou
 	gpu_times();
 	if (++gpu_fence == 0) {
 		gpu_fence = 1;
+	}
+	if (gpu_irq_on) {
+		wr(gpu.base + RBBM_INT_0_MASK, RBBM_INT_FENCE);
 	}
 	ring_time(gpu_fence, 0);
 	ring_command(CP_EVENT_WRITE, 1);
@@ -4508,7 +4934,7 @@ hakios_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t cou
 	ring_time(gpu_fence, 1);
 	ring_register(CP_SCRATCH_REG2, gpu_fence);
 	ring_command(CP_EVENT_WRITE, 4);
-	ring(EVENT_CACHE_FLUSH);
+	ring(EVENT_CACHE_FLUSH | (gpu_irq_on ? (1u << 31) : 0));
 	ring(CORE_SCRATCH_ADDRESS + GPU_FENCE_AT);
 	ring(0);
 	ring(gpu_fence);
@@ -5057,6 +5483,265 @@ hakios_display_scan(uint32_t *frame, uint32_t *line)
 }
 
 /*
+ * The panel's refresh as an interrupt (boot-arg fb_te_vsync=1, asked by the display driver). SM7150 SDE 5.x keeps
+ * the tear check in the INTF block (INTF1 at 0x6b800: +0x280) with its RD_PTR interrupt at MDP+0x6e800 bit 2
+ * (SPI 83); the ping-pong's tear check at MDP+0x71000 is programmed as well, as Linux's dpu_hw_pp_setup_tearcheck
+ * does (boot-arg panel_autorefresh=2). The handler clears the bit and calls back with mach_absolute_time().
+ */
+#define TE_PP0_OFFSET           0x71000u
+#define TE_MDP_TOP              0x1000u
+#define TE_ITEAR_OFFSET         0x6e800u
+#define TE_INTR_EN              0x10u
+#define TE_INTR_STATUS          0x14u
+#define TE_INTR_CLEAR           0x18u
+#define TE_PP0_RD_PTR           (1u << 12)
+#define TE_ITEAR_EN             0x0u
+#define TE_ITEAR_STATUS         0x4u
+#define TE_ITEAR_CLEAR          0x8u
+#define TE_ITEAR_RD_PTR         (1u << 2)
+#define TE_MDSS_SPI             83
+#define TE_STORM                20000
+#define TE_PP_TEAR_CHECK_EN     0x000u
+#define TE_PP_SYNC_CONFIG_VSYNC 0x004u
+#define TE_PP_RD_PTR_IRQ        0x020u
+#define TE_INTF_TEAR_SEL        0x280u
+#define TE_INTF_TEAR_EN         0x284u
+#define TE_INTF_TEAR_SYNC       0x288u
+#define TE_INTF_TEAR_HEIGHT     0x28cu
+#define TE_INTF_TEAR_WRCOUNT    0x290u
+#define TE_INTF_TEAR_INIT       0x294u
+#define TE_INTF_TEAR_THRESH     0x29cu
+#define TE_INTF_TEAR_START      0x2a0u
+#define TE_INTF_TEAR_RD_PTR     0x2a4u
+#define TE_INTF_TEAR_LINE       0x2b0u
+#define TE_INTF_TEAR_AUTO       0x2b4u
+#define TE_VSYNC_COUNTER_EN     (1u << 19)
+#define TE_VSYNC_HW_TE          (1u << 20)
+#define TE_SYNC_HEIGHT          0xfff0u
+#define TE_THRESHOLD            4u
+#define TE_AUTOREFRESH_ON       0x80000001u
+
+extern kern_return_t gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void *context, uint32_t intid), void *context);
+extern void gic_v3_spi_mask(uint32_t intid);
+bool hakios_display_te_start(void (*callback)(uint64_t at));
+bool hakios_display_te_alive(void);
+void hakios_display_te_info(uint64_t *irqs, uint64_t *spurious, uint32_t *status, uint32_t *enable, uint32_t *line, uint32_t *tear);
+void hakios_display_te_info2(uint64_t *intf_irqs, uint32_t *intf_line, uint32_t *intf_en, uint32_t *intf_status, uint32_t *gpio);
+
+static vm_offset_t te_top, te_pp, te_itear, te_intf;
+static void (*te_callback)(uint64_t at);
+static bool te_on, te_attached, te_given_up;
+static uint64_t te_count, te_spurious, te_last, te_intf_count;
+
+static void
+te_handler(__unused void *context, __unused uint32_t intid)
+{
+	uint32_t status = te_top ? rd(te_top + TE_INTR_STATUS) : 0;
+	uint32_t enabled = te_top ? rd(te_top + TE_INTR_EN) : 0;
+	uint32_t istatus = te_itear ? rd(te_itear + TE_ITEAR_STATUS) : 0;
+
+	if ((status & TE_PP0_RD_PTR) || (istatus & TE_ITEAR_RD_PTR)) {
+		uint64_t at = mach_absolute_time();
+
+		if (status & TE_PP0_RD_PTR) {
+			wr(te_top + TE_INTR_CLEAR, TE_PP0_RD_PTR);
+		}
+		if (istatus) {
+			wr(te_itear + TE_ITEAR_CLEAR, istatus);
+		}
+		if (istatus & TE_ITEAR_RD_PTR) {
+			__atomic_fetch_add(&te_intf_count, 1, __ATOMIC_SEQ_CST);
+		}
+		__atomic_store_n(&te_last, at, __ATOMIC_SEQ_CST);
+		__atomic_fetch_add(&te_count, 1, __ATOMIC_SEQ_CST);
+		if (te_callback != NULL) {
+			te_callback(at);
+		}
+	} else {
+		if (status & enabled) {
+			wr(te_top + TE_INTR_CLEAR, status & enabled);
+		}
+		if (__atomic_add_fetch(&te_spurious, 1, __ATOMIC_SEQ_CST) > TE_STORM && !te_given_up) {
+			te_given_up = true;
+			gic_v3_spi_mask(TE_MDSS_SPI + 32);
+		}
+	}
+}
+
+static bool
+te_program_panel(void)
+{
+	const struct hakios_board *board = hakios_board();
+	uint32_t intf_at, mdp, vdisplay = 2340, vtotal = 2488, fps = 60, hz = 19200000, pin = 10, count;
+	vm_offset_t top, pp, intf, tlmm;
+	uint32_t gdsc, ahb, vsync, cfg;
+
+	if (board == NULL || board->display.intf == 0) {
+		printf("adreno: te: no display { } intf1: no TE\n");
+		return false;
+	}
+	intf_at = board->display.intf & 0xfffffu;
+	if (intf_at != 0x6b800u) {
+		printf("adreno: te: intf1 at %#x is not the SM7150's INTF_1 (0x6b800): no TE\n", intf_at);
+		return false;
+	}
+	mdp = board->display.intf - intf_at;
+	if (!display_layout_known()) {
+		return false;
+	}
+	need(&dispcc);
+	if (dispcc.base == 0) {
+		return false;
+	}
+	gdsc = rd(dispcc.base + DISPCC_MDSS_CORE_GDSCR);
+	ahb = rd(dispcc.base + DISPCC_MDSS_AHB_CBCR);
+	vsync = rd(dispcc.base + 0x2024u);
+	printf("adreno: te: mdss gdsc %#x ahb %#x vsync %#x\n", gdsc, ahb, vsync);
+	if (!(gdsc & (1u << 31)) || (ahb & (1u << 31)) || (vsync & (1u << 31))) {
+		printf("adreno: te: display block or vsync clock is off: no TE\n");
+		return false;
+	}
+	tlmm = ml_io_map(board->pins.tlmm, 0x100000);
+	if (tlmm != 0 && pin < 256) {
+		cfg = rd(tlmm + 0x1000u * pin);
+		printf("adreno: te: TE pin gpio%u cfg %#x\n", pin, cfg);
+		if (((cfg >> 2) & 15) != 1) {
+			wr(tlmm + 0x1000u * pin, (cfg & ~(0xfu << 2) & ~3u) | (1u << 2));
+			__asm__ volatile ("dsb sy" ::: "memory");
+			printf("adreno: te: TE pin gpio%u cfg -> %#x\n", pin, rd(tlmm + 0x1000u * pin));
+		}
+	}
+	if (vdisplay == 0 || vtotal < vdisplay || fps == 0 || hz / (vtotal * fps) == 0) {
+		return false;
+	}
+	count = hz / (vtotal * fps);
+	top = ml_io_map(mdp + TE_MDP_TOP, 0x1000);
+	pp = ml_io_map(mdp + TE_PP0_OFFSET, 0x1000);
+	intf = ml_io_map(board->display.intf, 0x1000);
+	if (top == 0 || pp == 0 || intf == 0) {
+		return false;
+	}
+	printf("adreno: te: programming tear check: %u lines of %u, %u fps, vsync clock %u Hz: %u clocks a frame\n",
+	    vdisplay, vtotal, fps, hz, count);
+	/* pp0 */
+	wr(pp + TE_PP_SYNC_CONFIG_VSYNC, TE_VSYNC_COUNTER_EN | TE_VSYNC_HW_TE | count);
+	wr(pp + 0x008u, TE_SYNC_HEIGHT);
+	wr(pp + 0x010u, vdisplay);
+	wr(pp + TE_PP_RD_PTR_IRQ, vdisplay + 1);
+	wr(pp + 0x01cu, vdisplay);
+	wr(pp + 0x018u, (TE_THRESHOLD << 16) | TE_THRESHOLD);
+	wr(pp + 0x00cu, vdisplay + TE_THRESHOLD + 1);
+	wr(pp + TE_PP_TEAR_CHECK_EN, 1);
+	/* INTF tear block */
+	wr(intf + TE_INTF_TEAR_SEL, 0);
+	wr(intf + TE_INTF_TEAR_SYNC, TE_VSYNC_COUNTER_EN | TE_VSYNC_HW_TE | count);
+	wr(intf + TE_INTF_TEAR_HEIGHT, TE_SYNC_HEIGHT);
+	wr(intf + TE_INTF_TEAR_INIT, vdisplay);
+	wr(intf + TE_INTF_TEAR_RD_PTR, vdisplay + 1);
+	wr(intf + TE_INTF_TEAR_START, vdisplay);
+	wr(intf + TE_INTF_TEAR_THRESH, (TE_THRESHOLD << 16) | TE_THRESHOLD);
+	wr(intf + TE_INTF_TEAR_WRCOUNT, vdisplay + TE_THRESHOLD + 1);
+	wr(intf + TE_INTF_TEAR_EN, 1);
+	wr(intf + TE_INTF_TEAR_AUTO, TE_AUTOREFRESH_ON);
+	wr(pp + 0x030u, TE_AUTOREFRESH_ON);
+	__asm__ volatile ("dsb sy" ::: "memory");
+	printf("adreno: te: tear check on: pp0 en %#x line %u, intf en %#x sync %#x line %u auto %#x\n",
+	    rd(pp + TE_PP_TEAR_CHECK_EN), rd(pp + 0x02cu), rd(intf + TE_INTF_TEAR_EN), rd(intf + TE_INTF_TEAR_SYNC),
+	    rd(intf + TE_INTF_TEAR_LINE), rd(intf + TE_INTF_TEAR_AUTO));
+	return true;
+}
+
+bool
+hakios_display_te_start(void (*callback)(uint64_t at))
+{
+	const struct hakios_board *board = hakios_board();
+	uint32_t en, line, intf_at, mdp;
+	vm_offset_t pp;
+	kern_return_t kr;
+
+	if (te_on) {
+		return !te_given_up;
+	}
+	if (board == NULL || board->display.intf == 0 || !display_layout_known()) {
+		printf("adreno: te: the board does not name display intf1: no TE interrupt\n");
+		return false;
+	}
+	{
+		int autorefresh = 0;
+		if (PE_parse_boot_argn("panel_autorefresh", &autorefresh, sizeof(autorefresh)) && autorefresh == 2) {
+			if (!te_program_panel()) {
+				return false;
+			}
+		}
+	}
+	intf_at = board->display.intf & 0xfffffu;
+	if (intf_at != 0x6b800u) {
+		return false;
+	}
+	mdp = board->display.intf - intf_at;
+	pp = ml_io_map(mdp + TE_PP0_OFFSET, 0x100);
+	te_top = ml_io_map(mdp + TE_MDP_TOP, 0x1000);
+	te_itear = ml_io_map(mdp + TE_ITEAR_OFFSET, 0x100);
+	te_intf = ml_io_map(board->display.intf, 0x1000);
+	if (pp == 0 || te_top == 0 || te_itear == 0 || te_intf == 0) {
+		printf("adreno: te: the registers could not be mapped\n");
+		return false;
+	}
+	if (!(rd(pp + TE_PP_TEAR_CHECK_EN) & 1) || !(rd(pp + TE_PP_SYNC_CONFIG_VSYNC) & TE_VSYNC_COUNTER_EN)) {
+		printf("adreno: te: tear check is off (panel_autorefresh=2 programs it): no TE interrupt\n");
+		return false;
+	}
+	te_pp = pp;
+	line = rd(pp + 0x02cu);
+	en = rd(te_top + TE_INTR_EN);
+	printf("adreno: te: mdp top %#x: intr_en %#x status %#x; pp0 rd_ptr_irq line %u, line counter %u; intf tear en %#x line %u itear en %#x status %#x\n",
+	    mdp + TE_MDP_TOP, en, rd(te_top + TE_INTR_STATUS), rd(pp + TE_PP_RD_PTR_IRQ), line,
+	    rd(te_intf + TE_INTF_TEAR_EN), rd(te_intf + TE_INTF_TEAR_LINE), rd(te_itear + TE_ITEAR_EN), rd(te_itear + TE_ITEAR_STATUS));
+	te_callback = callback;
+	kr = gic_v3_spi_attach(TE_MDSS_SPI + 32, false, te_handler, NULL);
+	if (kr != KERN_SUCCESS) {
+		printf("adreno: te: the display's interrupt (SPI %d) could not be taken (%d)\n", TE_MDSS_SPI, (int)kr);
+		return false;
+	}
+	te_attached = true;
+	wr(te_top + TE_INTR_CLEAR, TE_PP0_RD_PTR);
+	wr(te_top + TE_INTR_EN, en | TE_PP0_RD_PTR);
+	wr(te_itear + TE_ITEAR_CLEAR, 0xffffffffu);
+	wr(te_itear + TE_ITEAR_EN, rd(te_itear + TE_ITEAR_EN) | TE_ITEAR_RD_PTR);
+	__asm__ volatile ("dsb sy" ::: "memory");
+	te_on = true;
+	printf("adreno: te: ping-pong 0's RD_PTR interrupt on (SPI %d, level): once a refresh\n", TE_MDSS_SPI);
+	return true;
+}
+
+bool
+hakios_display_te_alive(void)
+{
+	return te_on && !te_given_up;
+}
+
+void
+hakios_display_te_info(uint64_t *irqs, uint64_t *spurious, uint32_t *status, uint32_t *enable, uint32_t *line, uint32_t *tear)
+{
+	*irqs = te_count;
+	*spurious = te_spurious;
+	*status = te_top ? rd(te_top + TE_INTR_STATUS) : 0;
+	*enable = te_top ? rd(te_top + TE_INTR_EN) : 0;
+	*line = te_pp ? rd(te_pp + 0x02cu) : 0;
+	*tear = te_pp ? rd(te_pp + TE_PP_TEAR_CHECK_EN) : 0;
+}
+
+void
+hakios_display_te_info2(uint64_t *intf_irqs, uint32_t *intf_line, uint32_t *intf_en, uint32_t *intf_status, uint32_t *gpio)
+{
+	*intf_irqs = te_intf_count;
+	*intf_line = te_intf ? rd(te_intf + TE_INTF_TEAR_LINE) : 0;
+	*intf_en = te_itear ? rd(te_itear + TE_ITEAR_EN) : 0;
+	*intf_status = te_itear ? rd(te_itear + TE_ITEAR_STATUS) : 0;
+	*gpio = 0;
+}
+
+/*
  * Boot-arg gpu=1: is this the phone, and is its GPU's firmware in the small image? Then the
  * GPU is started and kept for the system to draw with, which is what
  * "adreno=21 adreno_skip=0x1c00 adreno_pause=0 adreno_keep=1" asks for at length: the steps
@@ -5255,6 +5940,8 @@ hakios_adreno_init(void)
 				    gpu_va);
 			}
 			HakiosGPUStart();
+			gpu_irq_start();
+			gpu_nap_start();
 			return;
 		}
 		if (!by_itself) {

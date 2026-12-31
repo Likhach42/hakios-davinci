@@ -83,6 +83,7 @@
 #include <pexpert/pexpert.h>
 #include <sys/systm.h>
 #include <sys/board/audio.h>
+#include <sys/board/umi_voice_audio.h>
 #include <vm/vm_kern.h>
 #include <vm/vm_kern_xnu.h>  /* xnu-12377: the KMA flags and kmem_alloc moved to the internal header */
 
@@ -102,6 +103,12 @@ static LCK_MTX_DECLARE(sound_lock, &sound_lock_group);  /* the path being set up
 #define TFA_AMP                 (hakios_board_has(HAKIOS_HAS_SPEAKER_TFA9874))
 #define AW_AMP                  (hakios_board_has(HAKIOS_HAS_SPEAKER_AW88261))
 static uint32_t level, seconds = 3, below = 240, pause_ms = 1000, gain = HAKIOS_GUARD_MAX_GAIN;
+static bool command_quiet;      /* tfadsp.h: its routine answers are not logged */
+/* sound_rx=1 test: the tone goes to the WCD937x receiver (AFE port 0xb030) instead of TFA9874. */
+extern bool hakios_mic_control_up(void);
+extern void hakios_mic_control_down(void);
+static bool rx_test, rx_taken, mic_ctrl_taken;
+static uint32_t play_port = 0x1000, play_channels = 2, play_open_bits = 24, play_format_bits = 16, play_period_bytes = 960 * 4;
 static uint32_t guard_as = UINT32_MAX;  /* boot-arg sound_guard_as=N: the guard reckons the amplifiers at most N under (a test) */
 static char last_write[96] = "nothing written";
 
@@ -283,11 +290,17 @@ command(const char *what, uint8_t service, uint16_t port, uint32_t opcode, const
 		answer = &local;
 	}
 	snprintf(last_write, sizeof(last_write), "sent %s (opcode %#x)", what, opcode);
-	if (!hakios_adsp_apr(service, port, 0, opcode, payload, length, APR_WAIT_MS, answer)) {
-		say("sound: %s (opcode %#x to service %u, port %#x): NO ANSWER\n", what, opcode, service, port);
+	if (!(wanted != 0 ? hakios_adsp_apr_expect(service, port, 0, opcode, payload, length, APR_WAIT_MS, wanted, answer) :
+	    hakios_adsp_apr(service, port, 0, opcode, payload, length, APR_WAIT_MS, answer))) {
+		if (!command_quiet) {
+			say("sound: %s (opcode %#x to service %u, port %#x): NO ANSWER\n", what, opcode, service, port);
+		}
 		return false;
 	}
 	if (answer->opcode == APR_BASIC_RSP_RESULT && answer->words[0] == opcode) {
+		if (answer->words[1] == 0 && command_quiet) {
+			return wanted == 0;
+		}
 		say("sound: %s: %s%s\n", what, answer->words[1] == 0 ? "done" : "REFUSED: ", answer->words[1] == 0 ? "" :
 		    hakios_apr_status_name(answer->words[1]));
 		return answer->words[1] == 0 && wanted == 0;
@@ -324,7 +337,8 @@ command(const char *what, uint8_t service, uint16_t port, uint32_t opcode, const
  * vendor's kernel has it, the port's number + 0x100).
  */
 #define TDM                     ((uint32_t)hakios_board()->speaker.tdm)
-#define PORT                    (TFA_AMP ? 0x1000u : (0x9000u + 0x10u * TDM))     /* PRIMARY_MI2S_RX or *_TDM_RX_0 */
+#define MI2S_PORT               0x1000u         /* AFE_PORT_ID_PRIMARY_MI2S_RX */
+#define PORT                    (TFA_AMP ? MI2S_PORT : (0x9000u + 0x10u * TDM))     /* PRIMARY_MI2S_RX or *_TDM_RX_0 */
 #define GROUP                   (PORT + 0x100u)                 /* *_TDM_RX */
 #define GROUP_OTHER_PORT        (PORT + 2u)                     /* *_TDM_RX_1 */
 #define PORT_INVALID            0xffff
@@ -341,6 +355,13 @@ command(const char *what, uint8_t service, uint16_t port, uint32_t opcode, const
 struct afe_i2s {
 	uint32_t version;
 	uint16_t bit_width, channel_mode, mono_stereo, ws_src;
+	uint32_t rate;
+	uint16_t data_format, reserved;
+} __attribute__((packed));
+
+struct afe_i2s_cfg {
+	uint32_t version;
+	uint16_t bits, channel_mode, mono_stereo, ws_source;
 	uint32_t rate;
 	uint16_t data_format, reserved;
 } __attribute__((packed));
@@ -401,13 +422,13 @@ afe_service_param(const char *what, uint32_t module, uint32_t param, const void 
 
 /* A parameter of the port. */
 static bool
-afe_port_param(const char *what, uint32_t module, uint32_t param, const void *data, uint16_t size)
+afe_port_param(const char *what, uint16_t port, uint32_t module, uint32_t param, const void *data, uint16_t size)
 {
 	uint8_t packet[16 + sizeof(struct afe_param) + 64];
 	struct afe_param *p = (struct afe_param *)(packet + 16);
 
 	bzero(packet, sizeof(packet));
-	*(uint16_t *)packet = PORT;
+	*(uint16_t *)packet = port;
 	*(uint16_t *)(packet + 2) = (uint16_t)(sizeof(*p) + size);
 	p->module = module;
 	p->param = param;
@@ -417,6 +438,8 @@ afe_port_param(const char *what, uint32_t module, uint32_t param, const void *da
 }
 
 static bool clock_on, group_on, port_on;
+static void tfadsp_start(void);         /* (drivers/board/tfadsp.h, included below) */
+static void tfadsp_off(void);
 
 static bool
 afe_clock(bool on)
@@ -444,7 +467,8 @@ afe_on(void)
 		if (!clock_on) {
 			return false;
 		}
-		if (!afe_port_param("the MI2S port: 2 channels of 16 bits at 48 kHz, SD0, internal WS, linear PCM",
+		tfadsp_start();         /* speaker protection on the ADSP; off unless tfadsp=1 (sound=4) */
+		if (!afe_port_param("the MI2S port: 2 channels of 16 bits at 48 kHz, SD0, internal WS, linear PCM", PORT,
 		    AFE_MODULE_AUDIO_DEV_INTERFACE, AFE_PARAM_ID_I2S_CONFIG, &i2s, sizeof(i2s))) {
 			return false;
 		}
@@ -479,8 +503,8 @@ afe_on(void)
 		return false;
 	}
 	if (!afe_port_param("the port: 2 channels of 32 bits at 48 kHz in 2 slots, sync 0 1, inverted, delay 1",
-	    AFE_MODULE_AUDIO_DEV_INTERFACE, AFE_PARAM_ID_TDM_CONFIG, &tdm, sizeof(tdm)) ||
-	    !afe_port_param("the port's slots: channels at bytes 0 and 4", AFE_MODULE_TDM, AFE_PARAM_ID_PORT_SLOT_MAPPING_CONFIG,
+	    PORT, AFE_MODULE_AUDIO_DEV_INTERFACE, AFE_PARAM_ID_TDM_CONFIG, &tdm, sizeof(tdm)) ||
+	    !afe_port_param("the port's slots: channels at bytes 0 and 4", PORT, AFE_MODULE_TDM, AFE_PARAM_ID_PORT_SLOT_MAPPING_CONFIG,
 	    &mapping, sizeof(mapping))) {
 		return false;
 	}
@@ -498,6 +522,7 @@ afe_off(void)
 		command("the port, stopped", APR_SVC_AFE, 0, AFE_PORT_CMD_DEVICE_STOP, stop, sizeof(stop), 0, NULL);
 		port_on = false;
 	}
+	tfadsp_off();
 	if (group_on) {
 		afe_service_param("the group, off", AFE_MODULE_GROUP_DEVICE, AFE_PARAM_ID_GROUP_DEVICE_ENABLE, &disable,
 		    sizeof(disable));
@@ -528,7 +553,9 @@ static struct block apps_smmu_context = { "apps smmu, the audio context", 0, 0x1
 #define PERIOD_BYTES            (PERIOD_FRAMES * 4)
 #define BUFFER_BYTES            (PERIODS * 4096)        /* a page each */
 #define MIC_BYTES               (16 * 4096)             /* the microphones' (board/mic.c), behind the periods */
-#define SHARED_BYTES            (BUFFER_BYTES + MIC_BYTES)
+#define TFADSP_BYTES            4096                    /* the speaker protection's page (tfadsp.h), behind the microphones' */
+#define TFADSP_AT               (BUFFER_BYTES + MIC_BYTES)
+#define SHARED_BYTES            (TFADSP_AT + TFADSP_BYTES)
 
 static struct {
 	bool found, on, passed;         /* passed: the boot chain lets the stream through untranslated */
@@ -830,6 +857,7 @@ hakios_audio_dsp_memory_put(void)
 #define WRITE_TOKEN                             0x80000000u     /* | the period: what a write's "done" carries back */
 #define PCM_CHANNEL_FL                          1
 #define PCM_CHANNEL_FR                          2
+#define PCM_CHANNEL_FC                          3
 
 static volatile bool stopping;          /* the run is ending: whatever plays stops */
 static bool mapped, copp_open, stream_open;
@@ -881,8 +909,9 @@ stream_on(void)
 		uint16_t channels, bits;
 		uint32_t rate;
 		uint8_t map[8];
-	} __attribute__((packed)) open = { 0, ADM_PATH_PLAYBACK, PORT, 0xffff, ADM_TOPOLOGY_NONE, 2, ADM_BITS, RATE,
-		                           { PCM_CHANNEL_FL, PCM_CHANNEL_FR } };
+	} __attribute__((packed)) open = { 0, ADM_PATH_PLAYBACK, (uint16_t)play_port, 0xffff, ADM_TOPOLOGY_NONE,
+	                                   (uint16_t)play_channels, (uint16_t)play_open_bits, RATE,
+		                           { PCM_CHANNEL_FL, PCM_CHANNEL_FR, 0, 0, 0, 0, 0, 0 } };
 	struct {
 		uint32_t matrix, sessions;
 		uint16_t session, copps;
@@ -892,17 +921,25 @@ stream_on(void)
 		uint32_t flags;
 		uint16_t sink, bits;
 		uint32_t topology, format;
-	} __attribute__((packed)) write = { 0, 0, 16, ASM_TOPOLOGY_NONE, ASM_MEDIA_FMT_MULTI_CHANNEL_PCM_V2 };
+	} __attribute__((packed)) write = { 0, 0, (uint16_t)play_format_bits, ASM_TOPOLOGY_NONE, ASM_MEDIA_FMT_MULTI_CHANNEL_PCM_V2 };
 	struct {
 		uint32_t size;
 		uint16_t channels, bits;
 		uint32_t rate;
 		uint16_t is_signed, reserved;
 		uint8_t map[8];
-	} __attribute__((packed)) format = { 20, 2, 16, RATE, 1, 0, { PCM_CHANNEL_FL, PCM_CHANNEL_FR } };
+	} __attribute__((packed)) format = { 20, (uint16_t)play_channels, (uint16_t)play_format_bits, RATE, 1, 0,
+	                                      { PCM_CHANNEL_FL, PCM_CHANNEL_FR, 0, 0, 0, 0, 0, 0 } };
 	uint32_t run[3] = { 0, 0, 0 };
 	struct hakios_apr_answer answer;
 
+	/* QDSP6 mono streams use PCM_CHANNEL_FC; FL/FR are for stereo. */
+	if (play_channels == 1) {
+		open.map[0] = PCM_CHANNEL_FC;
+		open.map[1] = 0;
+		format.map[0] = PCM_CHANNEL_FC;
+		format.map[1] = 0;
+	}
 	announce("the DSP is given our periods (ASM), a device path to the port (ADM) and a stream routed to it (ASM)");
 	if (!command("our periods, mapped for the DSP", APR_SVC_ASM, 0, ASM_CMD_SHARED_MEM_MAP_REGIONS, &map, sizeof(map),
 	    ASM_CMDRSP_SHARED_MEM_MAP_REGIONS, &answer)) {
@@ -911,7 +948,7 @@ stream_on(void)
 	mapped = true;
 	map_handle = answer.words[0];
 	say("sound: our %u KB at %#llx are the DSP's handle %#x\n", BUFFER_BYTES / 1024, buffer_address, map_handle);
-	if (!command("a device path to the port: playback, no processing, 2 channels of 24 bits at 48 kHz", APR_SVC_ADM, PORT,
+	if (!command("a device path to the port: playback, no processing, 16 bits at 48 kHz", APR_SVC_ADM, (uint16_t)play_port,
 	    ADM_CMD_DEVICE_OPEN_V5, &open, sizeof(open), ADM_CMDRSP_DEVICE_OPEN_V5, &answer)) {
 		return false;
 	}
@@ -954,6 +991,8 @@ stream_off(void)
 	}
 }
 
+#include "tfadsp.h"
+
 /* ---- the test tone ----------------------------------------------------------------------------------- */
 
 /* 1 kHz at 48 kHz, -20 dBFS (a peak of 3277): one cycle */
@@ -973,18 +1012,19 @@ period_fill(unsigned period, bool silent)
 	for (unsigned frame = 0; frame < PERIOD_FRAMES; frame++) {
 		int16_t sample = silent ? 0 : tone[tone_at++ % 48];
 
-		samples[2 * frame] = sample;
-		samples[2 * frame + 1] = sample;
+		for (unsigned ch = 0; ch < play_channels; ch++) {
+			samples[frame * play_channels + ch] = sample;
+		}
 	}
 	/* the DSP reads memory, not our caches */
-	hakios_cache_clean((uintptr_t)samples, (uintptr_t)samples + PERIOD_BYTES);
+	hakios_cache_clean((uintptr_t)samples, (uintptr_t)samples + play_period_bytes);
 }
 
 static bool
 period_write(unsigned period)
 {
 	uint32_t write[8] = { (uint32_t)(buffer_address + 4096 * period), (uint32_t)((buffer_address + 4096 * period) >> 32),
-		              map_handle, PERIOD_BYTES, period, 0, 0, 0 };
+		              map_handle, play_period_bytes, period, 0, 0, 0 };
 
 	return hakios_adsp_apr(APR_SVC_ASM, STREAM_PORT, WRITE_TOKEN | period, ASM_DATA_CMD_WRITE_V2, write, sizeof(write), 0, NULL);
 }
@@ -1049,6 +1089,9 @@ play(uint32_t ms, bool amplifiers)
 			say("sound: THE DSP HAS GIVEN NO PERIOD BACK IN A SECOND\n");
 			ok = false;
 			break;
+		}
+		if (tfadsp.on) {
+			tfadsp_tick(now, began);
 		}
 		if (amplifiers && now - last_look >= 200000) {
 			last_look = now;
@@ -1140,6 +1183,8 @@ db_text(char *text, int tenths)
 	return text;
 }
 
+static void guard_refresh(void);
+
 /* What the guard has done since it was last said (board/guard.c), as one line; nothing if `quiet'. */
 static void
 guard_say(const char *when, bool quiet)
@@ -1181,7 +1226,11 @@ period_fill_darwin(unsigned period)
 	OSMemoryBarrier();
 	ring_tail = tail + n;
 	/* the guard, on every period, silence too: its filter and its averages go on (board/guard.c) */
+	guard_refresh();
 	hakios_guard_process(samples, PERIOD_FRAMES);
+	if (tfadsp.on) {
+		tfadsp_sent(samples, PERIOD_FRAMES);
+	}
 	/*
 	 * (and looked at again after it: the amplifiers given up on while this period was in the guard, it may have gone
 	 * through as nothing that reaches the speakers -- HAKIOS_GUARD_SILENT, no limit -- and is not sent)
@@ -1275,6 +1324,9 @@ feeder_thread(__unused void *parameter, __unused wait_result_t result)
 				}
 			}
 		}
+		if (guard_on) {
+			tfadsp_tick(now_us(), 0);
+		}
 		sleep_ms(2);
 	}
 	say("sound: the feeder stops: %u periods written (%u could not be sent), %u given back (%u with an error), %u underflows; "
@@ -1285,10 +1337,45 @@ feeder_thread(__unused void *parameter, __unused wait_result_t result)
 }
 
 /* The amplifiers' level as the guard is to reckon with it (sound_guard_as: louder than it is, for a test). */
+static volatile uint32_t guard_request = HAKIOS_GUARD_SILENT;
+
+static uint32_t
+guard_effective(uint32_t level_below)
+{
+	uint32_t eff = level_below;
+
+	if (eff != HAKIOS_GUARD_SILENT) {
+		/* the TFA9874 has no volume of ours: the samples are turned down by the guard, and the speaker
+		 * protection's measured coil lets them be up to tfadsp.louder eighths of a dB louder */
+		if (TFA_AMP && tfadsp.on && eff > tfadsp.lift) {
+			eff -= tfadsp.lift;
+		} else if (TFA_AMP && tfadsp.on) {
+			eff = 0;
+		}
+		if (eff > guard_as) {
+			eff = guard_as;
+		}
+	}
+	return eff;
+}
+
 static void
 guard_level(uint32_t level_below)
 {
-	hakios_guard_attenuation(level_below < guard_as ? level_below : guard_as);
+	guard_request = level_below;
+	hakios_guard_attenuation(guard_effective(level_below));
+}
+
+/* once a period: tfadsp_lift() moves one dB toward the measured coil's level */
+static void
+guard_refresh(void)
+{
+	if (guard_request != HAKIOS_GUARD_SILENT) {
+		if (TFA_AMP && tfadsp.on) {
+			(void)tfadsp_lift();
+		}
+		hakios_guard_attenuation(guard_effective(guard_request));
+	}
 }
 
 /*
@@ -1304,6 +1391,7 @@ guard_off(bool unheard)
 {
 	guard_on = false;
 	if (unheard) {
+		guard_request = HAKIOS_GUARD_SILENT;
 		hakios_guard_attenuation(HAKIOS_GUARD_SILENT);
 	}
 }
@@ -1490,10 +1578,20 @@ take_down(void)
 	}
 	if (running && !taken_down) {
 		taken_down = true;
-		hakios_speaker_stop();
+		if (rx_taken) {
+			(void)umi_voice_rx_release();
+			rx_taken = false;
+		} else {
+			hakios_speaker_stop();
+			afe_off();
+			tfadsp_unload();
+			pins_off();
+		}
+		if (mic_ctrl_taken) {
+			hakios_mic_control_down();
+			mic_ctrl_taken = false;
+		}
 		stream_off();
-		afe_off();
-		pins_off();
 		lck_mtx_lock(&hakios_smmu_lock);
 		shared_put(0);
 		lck_mtx_unlock(&hakios_smmu_lock);
@@ -1542,14 +1640,32 @@ sound_thread(__unused void *parameter, __unused wait_result_t result)
 		ok = false;
 		hakios_adsp_apr_events(events);
 	}
-	announce("the TDM pins (the board's speaker { } sound-pins) to the interface, as Android's active state has them");
-	pins_on();
-	if (!afe_on()) {
-		goto out;
+	if (rx_test) {
+		say("sound: receiver test tone: WCD937x EAR via RX_CDC_DMA_RX_0 (0xb030)\n");
+		if (!umi_voice_rx_available()) {
+			say("sound: receiver test refused: voice_rx is not enabled\n");
+			goto out;
+		}
+		if (!hakios_mic_control_up()) {
+			say("sound: receiver test refused: the microphone's SoundWire/codec was not set up\n");
+			goto out;
+		}
+		mic_ctrl_taken = true;
+		if (umi_voice_rx_take() != 0) {
+			say("sound: receiver test refused: the receiver path did not come up\n");
+			goto out;
+		}
+		rx_taken = true;
+	} else {
+		announce("the TDM pins (the board's speaker { } sound-pins) to the interface, as Android's active state has them");
+		pins_on();
+		if (!afe_on()) {
+			goto out;
+		}
+		sleep_ms(20);
+		say("sound: %s\n", tdm_clock_runs() ? "THE TDM CLOCK AND FRAME SYNC RUN at the pins" :
+		    "THE PINS DO NOT SHOW A RUNNING TDM CLOCK");
 	}
-	sleep_ms(20);
-	say("sound: %s\n", tdm_clock_runs() ? "THE TDM CLOCK AND FRAME SYNC RUN at the pins" :
-	    "THE PINS DO NOT SHOW A RUNNING TDM CLOCK");
 	if (level == 1) {
 		/* (the run's end waits for this under sound_lock: it is not held past it) */
 		for (uint64_t ms = 0; ms < seconds * 1000ull && !stopping; ms += 10) {
@@ -1596,7 +1712,7 @@ sound_thread(__unused void *parameter, __unused wait_result_t result)
 		watch();
 		thread_terminate(current_thread());
 	}
-	if (level >= 3) {
+	if (level >= 3 && !rx_test) {
 		/* the clock runs (the port is started, the stream as well): the amplifiers can lock to it */
 		announce("the amplifiers, set up from Android's Music profile, then started at the lowest volume");
 		if (!hakios_speaker_prepare(acf, acf_size) || !hakios_speaker_start()) {
@@ -1604,15 +1720,17 @@ sound_thread(__unused void *parameter, __unused wait_result_t result)
 		}
 	}
 	/* (the amplifiers are faded in before the tone begins: they fade in on silence, and the tone starts at that level) */
-	if (level >= 3 && !hakios_speaker_volume(below, 50)) {
+	if (level >= 3 && !rx_test && !hakios_speaker_volume(below, 50)) {
 		goto out;
 	}
-	if (level >= 3) {
+	if (level >= 3 && !rx_test) {
 		say("sound: THE TONE PLAYS NOW for %u s: 1 kHz at -20 dBFS, both speakers, %u.%03u dB under Android's level\n",
 		    seconds, below / 8, below % 8 * 125);
+	} else if (rx_test) {
+		say("sound: THE RECEIVER TONE PLAYS NOW for %u s: 1 kHz at -20 dBFS into AFE port 0xb030\n", seconds);
 	}
 	say_when("the tone begins");
-	ok = play(seconds * 1000, level >= 3);
+	ok = play(seconds * 1000, level >= 3 && !rx_test);
 	say_when("the tone has ended");
 	space_faults();
 out:
@@ -1650,7 +1768,42 @@ hakios_sound_dsp_up(void)
 		level = 4;
 	}
 	PE_parse_boot_argn("sound_secs", &seconds, sizeof(seconds));
+	if (TFA_AMP) {
+		below = HAKIOS_TFA_LEAST_BELOW;
+		gain = HAKIOS_TFA_GAIN;
+	}
 	PE_parse_boot_argn("sound_below", &below, sizeof(below));
+	{
+		uint32_t rx = 0;
+		rx_test = PE_parse_boot_argn("sound_rx", &rx, sizeof(rx)) && rx != 0;
+		if (rx_test) {
+			play_port = 0xb030u;
+			play_channels = rx_test == 2 ? 2 : 1;
+			play_open_bits = 16;
+			play_format_bits = 16;
+			play_period_bytes = PERIOD_FRAMES * 2 * play_channels;
+			if (level == 4) level = 2;
+			if (level == 1) level = 2;
+		} else {
+			play_port = PORT;
+			play_channels = 2;
+			play_open_bits = ADM_BITS;
+			play_format_bits = 16;
+			play_period_bytes = PERIOD_BYTES;
+		}
+	}
+	bzero(&tfadsp, sizeof(tfadsp));
+	tfadsp.wanted = level == 4;
+	PE_parse_boot_argn("tfadsp", &tfadsp.wanted, sizeof(tfadsp.wanted));
+	PE_parse_boot_argn("tfadsp_fault", &tfadsp.fault, sizeof(tfadsp.fault));
+	if (TFA_AMP) {
+		/* boot-arg tfadsp_below=N (72 to 144, default 96: 12 dB), with tfadsp: eighths of a dB under full scale while the coil is measured */
+		uint32_t least = HAKIOS_TFA_PROTECTED_BELOW;
+
+		PE_parse_boot_argn("tfadsp_below", &least, sizeof(least));
+		least = least < HAKIOS_TFA_GUARD_LOWER ? HAKIOS_TFA_GUARD_LOWER : least;
+		tfadsp.louder = tfadsp.wanted != 0 && least < HAKIOS_TFA_LEAST_BELOW ? HAKIOS_TFA_LEAST_BELOW - least : 0;
+	}
 	if (below > HAKIOS_AUDIO_BELOW_MOST) {
 		/*
 		 * Further under than the amplifiers go is as far as they go. Not left as it was: sound=4 adds Darwin's own

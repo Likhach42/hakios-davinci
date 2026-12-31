@@ -41,6 +41,7 @@ extern struct vc_info vinfo;            /* the boot framebuffer, as the text con
 #include <IOKit/IOKernelReporters.h>
 
 #include "MiniIOSurface.h"
+#include "fb_ubwc.h"
 
 extern "C" void hakios_tl(const char * format, ...) __printflike(1, 2);
 extern "C" uint64_t kvtophys(vm_offset_t va);
@@ -250,6 +251,21 @@ static TUNABLE(uint32_t, gFps, "fb_fps", 1);
  * outside the loader's window for this kernel): the one on the panel, the one flushed and not yet taken, and the one
  * drawn into.
  */
+extern "C" {
+int hakios_surface_drawn_event;
+int hakios_scanout_event;
+int hakios_scanout_waiters;
+uint64_t hakios_scanout_changed_at;
+}
+#define SCANOUT_WAKE() do { \
+	hakios_scanout_changed_at = mach_absolute_time(); \
+	__atomic_thread_fence(__ATOMIC_SEQ_CST); \
+	if (__atomic_load_n(&hakios_scanout_waiters, __ATOMIC_RELAXED) != 0) { \
+		thread_wakeup((event_t) &hakios_scanout_event); \
+	} \
+} while (0)
+/* boot-arg fb_evwait (default 1): the stale-surface wait in show() sleeps on the GPU submit path's wake */
+static TUNABLE(uint32_t, gFbEvWait, "fb_evwait", 1);
 static TUNABLE(uint32_t, gFlip, "fb_flip", 1);
 #define FLIP_BUFFERS            3
 #define FLIP_NONE               (~0u)
@@ -273,6 +289,95 @@ static TUNABLE(uint32_t, gFlip, "fb_flip", 1);
 #define QSEED_SRC_SIZE_UV       (QSEED + 0x44)
 #define QSEED_DST_SIZE          (QSEED + 0x48)
 #define QSEED_PHASE_INIT_Y_H    (QSEED + 0x90)          /* ... Y_V, UV_H, UV_V after it */
+/* display fetch QoS for the linear real-time update pipe (sdmmagpie's values; boot-arg fb_qos=0 turns it off) */
+#define SSPP_DANGER_LUT         0x060
+#define SSPP_SAFE_LUT           0x064
+#define SSPP_QOS_CTRL           0x06c
+#define SSPP_CREQ_LUT_0         0x074
+#define SSPP_CREQ_LUT_1         0x078
+#define SSPP_CDP_CNTL           0x134
+#define QOS_CREQ_LINEAR_LO      0x22223357u
+#define QOS_CREQ_LINEAR_HI      0x00112222u
+#define QOS_DANGER_LINEAR       0x0000000fu
+#define QOS_SAFE_LINEAR         0x0000fff8u
+#define QOS_CTRL_DANGER_SAFE_EN 1u
+#define QOS_CDP_ENABLE          (1u << 0)
+#define QOS_CDP_PRELOAD_64      (1u << 3)
+#define DPU_VBIF_OFF            0xb0000u
+#define DPU_VBIF_LEN            0x2008u
+#define DPU_TOP_OFF             0x1000u
+#define VBIF_RP_REMAP_000       0x550u
+#define VBIF_LVL_REMAP_000      0x590u
+#define TOP_CLK_FORCE_VIG0      0x2acu
+/* fb_video_pipe: the video's plane (NV12) on VIG1 under the UI's surface on VIG0, one flush (iokit/fb_video.h arithmetic). */
+#define DPU_VIG1                0x7000u
+#define DPU_LM0                 0x45000u
+#define TOP_CLK_FORCE_VIG1      0x2b4u
+#define DPU_FLUSH_VIDEO_BITS    (0x00020043u)   /* VIG0/VIG1 (bits 0,1), LM0 (6), CTL (17) */
+#define CTL_LAYER_LM0           0x000u
+#define CTL_LAYER_VIDEO         ((1u << 24) | 4u << 3 | 5u)
+#define LM_STAGE2               0x050u
+#define LM_STAGE3               0x068u
+#define LM_BLEND_VIDEO_OP       0x100u
+#define LM_BLEND_UI_OP          0x600u
+#define LM_CONST_ALPHA_OPAQUE   0x00ff0000u
+#define SRC_FORMAT_NV12         0x0192923fu
+#define SRC_UNPACK_NV12         0x00000201u
+#define SRC_OP_PE_OVERRIDE      0x80000000u
+#define SCALER_OP_NV12          0x83035001u
+#define SCALER_OP_RGB_ALPHA     0xa0034401u
+#define CSC10_OP_YUV            0x3u
+#define CSC_OP                  0x1a00u
+#define CSC_MATRIX_FIRST        0x1a04u
+#define SSPP_SRC1_ADDR          0x018u
+#define SSPP_SRC_YSTRIDE1       0x028u
+#define SSPP_SRC_FORMAT         0x030u
+#define SSPP_SRC_UNPACK         0x034u
+#define SSPP_SRC_OP_MODE        0x038u
+#define SSPP_OUT_SIZE           0x00cu
+#define SSPP_OUT_XY             0x010u
+#define FB_VIDEO_RING           3u
+#define FB_VIDEO_MAX_W          1920u
+#define FB_VIDEO_MAX_H          1088u
+#define FB_VIDEO_MAX_SIDE       1920u
+#define FB_VIDEO_UV_ALIGN       64u
+#define FB_VIDEO_UPSCALE_MAX    20u
+#define FB_VIDEO_DOWNSCALE_MAX  4u
+#define FB_VIDEO_PHASE_SHIFT    21
+struct fb_video_plan {
+	uint32_t luma, chroma, src_w, src_h, dst_x, dst_y, dst_w, dst_h, step[4];
+};
+static TUNABLE(uint32_t, gVideoPipe, "fb_video_pipe", 0);
+static const uint32_t video_regs[] = { 0x000, 0x008, 0x00c, 0x010, 0x014, 0x018, 0x024, 0x028, 0x030, 0x034, 0x038,
+	0x100, 0x104, 0x108, 0x110, 0x114, 0x118, 0x120, 0x124, 0x128,
+	0xa04, 0xa10, 0xa14, 0xa18, 0xa1c, 0xa20, 0xa40, 0xa44, 0xa48, 0xa90, 0xa94, 0xa98, 0xa9c,
+	CSC_OP, 0x1a04, 0x1a08, 0x1a0c, 0x1a10, 0x1a14, 0x1a18, 0x1a1c, 0x1a20, 0x1a24, 0x1a28, 0x1a2c, 0x1a30, 0x1a34, 0x1a38,
+	0x1a3c, 0x1a40, 0x1a44 };
+#define VIDEO_WORDS (sizeof(video_regs) / sizeof(video_regs[0]))
+static const uint32_t csc10_601l[17] = {
+	0x00000254, 0x02540331, 0x1e601f37, 0x04090254, 0x00000000,
+	0x004003ac, 0x004003c0, 0x004003c0, 0x000003ff, 0x000003ff,
+	0x000003ff, 0x0000ffc0, 0x0000fe00, 0x0000fe00, 0x00000000,
+	0x00000000, 0x00000000,
+};
+static volatile uint32_t * gVig1Regs, * gLm0Regs, * gVidTopRegs, * gVidCtlRegs;
+static bool gVideoOpened, gVideoOn, gVideoSlotsFailed;
+static bool videoSlotsMake(void);
+static uint32_t gVideoSaved[VIDEO_WORDS], gVideoLm[4], gVideoCtl;
+static MiniIOSurfaceLowBuffer gVideoSlot[FB_VIDEO_RING];
+static unsigned gVideoNext;
+static uint32_t gVideoShown, gVideoFlushBits, gFlushCheckMask = 1;
+static inline uint32_t fb_video_uv_offset(uint32_t w, uint32_t h) { return (w * h + FB_VIDEO_UV_ALIGN - 1) / FB_VIDEO_UV_ALIGN * FB_VIDEO_UV_ALIGN; }
+static inline bool fb_video_fits(uint32_t w, uint32_t h)
+{
+	uint32_t maxb = FB_VIDEO_MAX_W * FB_VIDEO_MAX_H + FB_VIDEO_MAX_W * FB_VIDEO_MAX_H / 2;
+	uint32_t uv = fb_video_uv_offset(w, h);
+
+	return w >= 2 && h >= 2 && !(w & 1) && !(h & 1) && w <= FB_VIDEO_MAX_SIDE && h <= FB_VIDEO_MAX_SIDE &&
+	    uv + w * (h / 2) <= maxb;
+}
+static const uint8_t qos_rt_remap[8] = { 3, 3, 4, 4, 5, 5, 6, 6 };
+static TUNABLE(uint32_t, gFbQos, "fb_qos", 1);
 /*
  * Boot-arg fb_scanout (1 by default, with flipping): a frame that is the window server's one surface over the whole
  * display, made in one piece for it (MiniIOSurfaceSetScanout), is not copied at all -- the pipe fetches the surface
@@ -281,6 +386,81 @@ static TUNABLE(uint32_t, gFlip, "fb_flip", 1);
  * kept the kernel at a second of processor time in two; the phone ran at 85 C, its cores held at 1.2-1.5 GHz.
  */
 static TUNABLE(uint32_t, gScanout, "fb_scanout", 1);
+/*
+ * Boot-arg fb_ubwc=0 turns it off (default 1; needs fb_scanout, the display fetches the surface): the window server's
+ * surface of the display's size is made compressed (MiniIOSurface.cpp, fb_ubwc.h): its pixels in UBWC, the flag plane
+ * after them, the display reads both (fb_ubwc_plan below; UBWC_STATIC 0x10 and the GPU's rb_nc_mode_cntl as UBWC 2.0).
+ */
+static TUNABLE(uint32_t, gUbwc, "fb_ubwc", 1);
+static TUNABLE(uint32_t, gUbwcSwizzle, "fb_ubwc_swizzle", FB_UBWC_SWIZZLE);
+static struct {
+	bool on;                        /* the compressed writes are on the pipe: the next linear frame puts the saved ones back */
+	bool saved;                     /* regs hold the firmware's values */
+	uint32_t regs[FB_UBWC_SAVED];
+	uint32_t format, opmode;        /* the firmware's SRC_FORMAT and SRC_OP_MODE, for fb_ubwc_plan */
+} gUbwcPipe;
+/*
+ * UBWC_STATIC (0x144 from the MDP's base): the setting of the whole decoder. sm7150's is a version 3 decoder
+ * (0x58 reads 0x30000001) which for UBWC 2.0 data takes the vendor driver's value 0x10 (no swizzle, bank bit 1 at
+ * bit 4 as the device tree says); the firmware leaves 0x1430, a UBWC 3.0 layout.
+ */
+#define SM7150_UBWC_STATIC      0x10u
+static volatile uint32_t * gMdpBaseRegs;        /* the MDP's first page: UBWC decoder version and UBWC_STATIC */
+static unsigned gUbwcLogged;
+
+/* The display's registers for a compressed surface, saved before the first one and put back for a linear one. */
+static void
+ubwcPipeRestore(volatile uint32_t * pipe)
+{
+	if (!gUbwcPipe.on) {
+		return;
+	}
+	for (unsigned i = 0; i < FB_UBWC_SAVED; i++) {
+		pipe[fb_ubwc_saved_regs[i] / 4] = gUbwcPipe.regs[i];
+	}
+	pipe[SSPP_SRC_FORMAT / 4] = gUbwcPipe.format;
+	__builtin_arm_dsb(0xf);
+	gUbwcPipe.on = false;
+}
+
+static void
+ubwcPipeShow(volatile uint32_t * pipe, const struct fb_ubwc_layout * l, uint32_t base)
+{
+	struct fb_ubwc_write w[FB_UBWC_WRITES];
+	unsigned n;
+
+	if (!gUbwcPipe.saved) {
+		for (unsigned i = 0; i < FB_UBWC_SAVED; i++) {
+			gUbwcPipe.regs[i] = pipe[fb_ubwc_saved_regs[i] / 4];
+		}
+		gUbwcPipe.format = pipe[SSPP_SRC_FORMAT / 4];
+		gUbwcPipe.opmode = pipe[FB_UBWC_OP_MODE / 4];
+		gUbwcPipe.saved = true;
+	}
+	n = fb_ubwc_plan(l, base, gUbwcPipe.format, gUbwcPipe.opmode, true, gUbwcSwizzle, w);
+	gUbwcPipe.on = true;
+	for (unsigned i = 0; i < n; i++) {
+		pipe[w[i].off / 4] = w[i].val;
+	}
+	if (gMdpBaseRegs != NULL) {
+		uint32_t was = gMdpBaseRegs[0x144 / 4];
+
+		if (was != SM7150_UBWC_STATIC) {
+			gMdpBaseRegs[0x144 / 4] = SM7150_UBWC_STATIC;
+		}
+		if (gUbwcLogged == 0) {
+			IOLog("MiniIOMobileFramebuffer: fb_ubwc: decoder version %#x, UBWC_STATIC was %#x now %#x, swizzle %u\n",
+			    gMdpBaseRegs[0x58 / 4], was, gMdpBaseRegs[0x144 / 4], gUbwcSwizzle);
+		}
+	}
+	pipe[0x138 / 4] = 1u << 31;      /* (SSPP_UBWC_ERROR_STATUS: cleared as sde does on each format) */
+	if (gUbwcLogged++ < 4) {
+		IOLog("MiniIOMobileFramebuffer: fb_ubwc: frame %u: static ctrl %#x fetch %#x unpack %#x opmode %#x, UBWC error %#x\n",
+		    gUbwcLogged, pipe[FB_UBWC_STATIC_CTRL / 4], pipe[FB_UBWC_FETCH_CONFIG / 4], pipe[FB_UBWC_SRC_UNPACK / 4],
+		    pipe[FB_UBWC_OP_MODE / 4], pipe[0x138 / 4]);
+	}
+	__builtin_arm_dsb(0xf);
+}
 #define INTF_INTR_CLEAR         0x1c8
 extern "C" void loader_screen_shown(uint64_t phys);
 extern "C" void loader_screen_shown_frame(uint64_t phys, uint32_t width, uint32_t height, uint32_t stride);
@@ -290,6 +470,7 @@ extern "C" void hakios_cpufreq_hint(void);   /* board/adreno.c: "THE BUS HUNG" *
 #define CTL_FLUSH_INTF          (1u << 31)              /* (dpu_hw_ctl.c: INTF_IDX, with CTL_INTF_FLUSH's bit for the interface) */
 class IOMobileFramebuffer;
 static IOMobileFramebuffer * gFlipping;         /* the one that flips, for hakios_display_quiesce() */
+static volatile bool gDisplayDark;              /* the panel is asleep: no flushes, frames accepted */
 
 static inline uint64_t
 micros(uint64_t absolute)
@@ -349,6 +530,166 @@ struct panel_scan {
 static struct panel_scan gPanel;
 #define SCAN_MARGIN_US  250             /* kept between a band's writing and the readout of it */
 
+static inline uint64_t usToAbs(uint64_t us);
+
+/*
+ * The panel's refresh as an interrupt (boot-arg fb_te_vsync=1; opt-in): SM7150 SDE 5.x's INTF tear check raises
+ * RD_PTR once a refresh; each interrupt's time becomes the model's start and the smoothed distance its period, so
+ * that the vsync told to the window server and the presenter's targets follow the panel. Timer fallback after
+ * 100 ms without an interrupt.
+ */
+extern "C" bool hakios_display_te_start(void (*callback)(uint64_t at));
+extern "C" bool hakios_display_te_alive(void);
+extern "C" void hakios_display_te_info(uint64_t *irqs, uint64_t *spurious, uint32_t *status, uint32_t *enable, uint32_t *line, uint32_t *tear);
+static TUNABLE(uint32_t, gTeVsync, "fb_te_vsync", 0);
+#define TE_SILENT_US    100000
+struct te_state {
+	bool            started, fed, silent;
+	volatile uint64_t irqAt;
+	uint64_t        startedAt, seenAt, t0, n0;
+	uint64_t        count, coalesced, period;
+	uint32_t        good;
+	uint64_t        pMin, pMax, pSum, pN;
+	uint64_t        logAt, logCount;
+};
+static te_state gTe;
+static thread_call_t gTeCall, gTeTickCall;
+
+static void
+teIrq(uint64_t at)
+{
+	gTe.irqAt = at;
+	if (gTeCall != NULL) {
+		thread_call_enter(gTeCall);
+	}
+}
+
+static void teLog(uint64_t now);
+
+static void
+teWatch(void)
+{
+	uint64_t now = mach_absolute_time(), last = gTe.irqAt;
+
+	if (!gTe.started) {
+		return;
+	}
+	teLog(now);
+	if (!hakios_display_te_alive() || now - (last != 0 ? last : gTe.startedAt) > usToAbs(TE_SILENT_US)) {
+		if (gTe.fed && gPanel.ok) {
+			gPanel.ok = false;
+		}
+		gTe.good = 0;
+		if (!gTe.silent) {
+			gTe.silent = true;
+			IOLog("MiniIOMobileFramebuffer: vsync: no TE interrupt for %u ms (%llu so far%s): the timer carries the vsync\n",
+			    TE_SILENT_US / 1000, gTe.count, hakios_display_te_alive() ? "" : ", the interrupt was given up");
+		}
+	}
+}
+
+static void
+teLog(uint64_t now)
+{
+	uint64_t nominal, ns, irqs, spur;
+	uint32_t status, enable, line, tear;
+	int64_t drift;
+
+	if (gTe.logAt == 0) {
+		gTe.logAt = now;
+		return;
+	}
+	if (now - gTe.logAt < usToAbs(5000000)) {
+		return;
+	}
+	nanoseconds_to_absolutetime(NSEC_PER_SEC / refreshHz(), &nominal);
+	drift = (int64_t) (gTe.seenAt - gTe.t0) - (int64_t) (gTe.n0 * nominal);
+	absolutetime_to_nanoseconds(drift < 0 ? (uint64_t) -drift : (uint64_t) drift, &ns);
+	hakios_display_te_info(&irqs, &spur, &status, &enable, &line, &tear);
+	IOLog("MiniIOMobileFramebuffer: vsync: %llu TE interrupts (%llu in 5 s, %llu coalesced), period %llu us, "
+	    "timer drift corrected: a free-running %u Hz timer would be %s%llu us off the panel since %llu refreshes, "
+	    "%llu timer fallbacks; irq handler %llu runs %llu not ours, mdp status %#x enable %#x, pp0 line counter %u tear check %u\n",
+	    gTe.count, gTe.count - gTe.logCount, gTe.coalesced, micros(gTe.pN ? gTe.pSum / gTe.pN : 0), refreshHz(),
+	    drift < 0 ? "-" : "", ns / 1000, gTe.n0, gTe.silent ? 1 : 0, irqs, spur, status, enable, line, tear);
+	gTe.logAt = now;
+	gTe.logCount = gTe.count;
+	gTe.pMin = gTe.pMax = gTe.pSum = gTe.pN = 0;
+}
+
+static void
+teTick(thread_call_param_t unused0, thread_call_param_t unused1)
+{
+	uint64_t at;
+
+	(void) unused0;
+	(void) unused1;
+	teWatch();
+	clock_interval_to_deadline(250, NSEC_PER_MSEC, &at);
+	thread_call_enter_delayed(gTeTickCall, at);
+}
+
+static void
+teThread(thread_call_param_t unused0, thread_call_param_t unused1)
+{
+	uint64_t at = gTe.irqAt, now = mach_absolute_time(), nominal, p;
+	uint64_t k = 1;
+
+	(void) unused0;
+	(void) unused1;
+	if (at == 0 || at == gTe.seenAt) {
+		return;
+	}
+	nanoseconds_to_absolutetime(NSEC_PER_SEC / refreshHz(), &nominal);
+	p = gTe.period != 0 ? gTe.period : nominal;
+	if (gTe.seenAt != 0) {
+		uint64_t dt = at - gTe.seenAt, diff;
+
+		k = (dt + p / 2) / p;
+		diff = dt > k * p ? dt - k * p : k * p - dt;
+		if (k >= 1 && k < 16 && diff < p / 5) {
+			if (k > 1) {
+				gTe.coalesced += k - 1;
+			} else {
+				uint64_t gain = gTe.good < 16 ? 4 : 32;
+
+				gTe.period = gTe.period != 0 ? (dt > gTe.period ? gTe.period + (dt - gTe.period) / gain :
+				    gTe.period - (gTe.period - dt) / gain) : dt;
+				gTe.good++;
+				gTe.pMin = gTe.pMin == 0 || dt < gTe.pMin ? dt : gTe.pMin;
+				gTe.pMax = dt > gTe.pMax ? dt : gTe.pMax;
+				gTe.pSum += dt;
+				gTe.pN++;
+			}
+		} else {
+			gTe.good = 0;
+			gTe.t0 = 0;
+		}
+	}
+	if (gTe.t0 == 0) {
+		gTe.t0 = at;
+		gTe.n0 = 0;
+	} else {
+		gTe.n0 += k;
+	}
+	gTe.seenAt = at;
+	gTe.count++;
+	if (gTe.fed && gTe.period != 0) {
+		gPanel.line_ticks = gTe.period * 52 / 100 / (gPanel.lines != 0 ? gPanel.lines : 1);
+		gPanel.period = gTe.period;
+		gPanel.start = at;
+		gPanel.frame = (uint32_t) gTe.count;
+		if (gTe.good >= 8 && gPanel.lines != 0) {
+			if (gTe.silent) {
+				IOLog("MiniIOMobileFramebuffer: vsync: TE interrupts are back\n");
+			}
+			gTe.silent = false;
+			gPanel.ok = true;
+		}
+	}
+	teLog(now);
+}
+
+
 static inline uint64_t
 usToAbs(uint64_t us)
 {
@@ -365,6 +706,10 @@ scanObserve(void)
 	uint32_t frame, line;
 	uint64_t now;
 
+	teWatch();
+	if (gTe.fed) {
+		return;
+	}
 	if (!gPanel.ok || !hakios_display_scan(&frame, &line)) {
 		gPanel.ok = false;
 		return;
@@ -709,6 +1054,10 @@ public:
 	uint32_t        fScaledW, fScaledH, fScaledStride;
 	uint32_t        fStatScanned, fStatFlushLate;
 	volatile uint32_t * fDsppRegs;          /* DSPP0: its PCC, the hardware colour matrix (Night Shift) */
+	volatile uint32_t * fVbifRegs;          /* DPU VBIF: display fetch QoS remap */
+	volatile uint32_t * fTopRegs;           /* DPU top block: the pipe's clock force for VBIF writes */
+	uint32_t        fQosW, fQosH, fQosFormat;
+	bool            fQosDone;
 	bool            fNightOn, fPccFlush;    /* what is in the PCC now, and a flush owed for it */
 	uint16_t        fNightR, fNightG, fNightB;
 	/* boot-arg fb_diff=1: which pixels of the panel each frame changed (it costs: the panel's memory is slow to read) */
@@ -770,9 +1119,13 @@ public:
 	void pipeWrite(uint32_t offset, uint32_t value, const char * name);
 	void pipeScaled(MiniIOSurface * s);
 	void pipeUnscaled(void);
+	void scanoutQos(uint32_t width, uint32_t height, uint32_t format);
 	MiniIOSurface * scanoutOf(const uint8_t * swap, MiniIOSurface ** surfaces, uint64_t * address);
+	MiniIOSurface * videoScanout(const uint8_t * swap, MiniIOSurface ** surfaces, uint64_t * address);
+	void videoRestore(void);
 public:
 	void flipQuiesce(void);
+	void flipDark(bool dark);
 	virtual IOReturn configureReport(IOReportChannelList * channels, IOReportConfigureAction action, void * result,
 	    void * destination) APPLE_KEXT_OVERRIDE;
 	virtual IOReturn updateReport(IOReportChannelList * channels, IOReportUpdateAction action, void * result,
@@ -1080,6 +1433,24 @@ IOMobileFramebuffer::start(IOService * provider)
 	if (gScan) {
 		scanCalibrate();
 	}
+	if (gTeVsync == 1 && !gTe.started) {
+		gTeCall = thread_call_allocate(teThread, NULL);
+		gTeTickCall = thread_call_allocate(teTick, NULL);
+		gPanel.lines = fPanelHeight;
+		gTe.fed = !gPanel.ok;
+		gTe.startedAt = mach_absolute_time();
+		gTe.started = gTeCall != NULL && hakios_display_te_start(teIrq);
+		if (gTe.started && gTeTickCall != NULL) {
+			thread_call_enter(gTeTickCall);
+		}
+		if (!gTe.started) {
+			gTe.fed = false;
+			IOLog("MiniIOMobileFramebuffer: fb_te_vsync=1: no TE interrupt on this board: the timer carries the vsync\n");
+		} else {
+			IOLog("MiniIOMobileFramebuffer: fb_te_vsync=1: the vsync follows the panel's TE interrupt (timer after %u ms without)\n",
+			    TE_SILENT_US / 1000);
+		}
+	}
 	if (gDoubleBuffer || hakios_backlight_soft()) {
 		vm_size_t backBufferSize = (vm_size_t) fPanelHeight * fRowBytes;
 		IOBufferMemoryDescriptor * memory = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
@@ -1201,6 +1572,19 @@ IOMobileFramebuffer::flipStart(void)
 	if (fDsppRegs == NULL) {
 		IOLog("MiniIOMobileFramebuffer: the DSPP's registers not mapped: no Night Shift in the hardware\n");
 	}
+	{
+		const uint32_t mdp = fPipePhys & ~0xfffffu;
+		gMdpBaseRegs = (volatile uint32_t *) mapPhysical(mdp, 0x1000, kIOMapInhibitCache);
+		fVbifRegs = (volatile uint32_t *) mapPhysical(mdp + DPU_VBIF_OFF, DPU_VBIF_LEN, kIOMapInhibitCache);
+		fTopRegs = (volatile uint32_t *) mapPhysical(mdp + DPU_TOP_OFF, 0x500, kIOMapInhibitCache);
+		if (fVbifRegs == NULL || fTopRegs == NULL) {
+			IOLog("MiniIOMobileFramebuffer: the VBIF/top registers not mapped: no display fetch QoS\n");
+		}
+		gVig1Regs = (volatile uint32_t *) mapPhysical(mdp + DPU_VIG1, 0x1000, kIOMapInhibitCache);
+		gLm0Regs = (volatile uint32_t *) mapPhysical(mdp + DPU_LM0, 0x1000, kIOMapInhibitCache);
+		gVidTopRegs = fTopRegs;
+		gVidCtlRegs = fCtlRegs;
+	}
 	/*
 	 * The interface's number in CTL_INTF_FLUSH: INTF_0 is bit 0 of that register (vendor
 	 * sde_hw_ctl.c: intf_flush_tbl[], indexed by the interface's id = INTF_0 + i from
@@ -1244,7 +1628,12 @@ IOMobileFramebuffer::flipStart(void)
 	 * frame drawn here goes into the firmware's buffer: while one of the window server's is on the panel, at once, or else
 	 * behind the panel's readout, as before flipping.
 	 */
+	MiniIOSurfaceSetCompressed(gUbwc != 0 && gScanout != 0);     /* (fb_ubwc: the screen's surfaces made compressed from now on) */
 	unsigned scanSlots = gScanout ? MiniIOSurfaceSetScanout(fWidth, fHeight) : 0;
+
+	if (gVideoPipe && scanSlots != 0) {
+		(void) videoSlotsMake();     /* (at start: low memory in pieces this large may not be left later) */
+	}
 	/*
 	 * (The rest of the firmware's reservation is not this kernel's: the first write into its second frame was an SError,
 	 * 205354-run.log -- the hypervisor maps the framebuffer alone. The other buffers are this kernel's memory, in one piece
@@ -1371,6 +1760,9 @@ IOMobileFramebuffer::pipeScaled(MiniIOSurface * s)
 void
 IOMobileFramebuffer::pipeUnscaled(void)
 {
+	if (gUbwcPipe.on) {
+		ubwcPipeRestore(fPipeRegs);
+	}
 	if (!fPipeScaled) {
 		return;
 	}
@@ -1382,6 +1774,61 @@ IOMobileFramebuffer::pipeUnscaled(void)
 	}
 	pipeWrite(QSEED_OP_MODE, fPipeSaved[12], "qseed op mode");
 	fPipeScaled = false;
+}
+
+/*
+ * Display fetch QoS: what Qualcomm programs for a linear real-time plane (sdmmagpie-sde.dtsi's qos-lut-linear,
+ * danger/safe LUTs, cdp-setting and vbif-qos-rt-remap, and sde_hw_sspp.c's SSPP_DANGER/SAFE_LUT, QOS_CTRL,
+ * CREQ_LUT_0/1, CDP_CNTL; sde_vbif_set_qos_remap's VBIF RP/LVL remap with the pipe's clock forced on around it).
+ * The boot loader leaves the splash's values in these registers; the pipe fetches a different (scaled and
+ * zero-copy) surface now. fb_qos=0 leaves the registers as the boot loader left them.
+ */
+void
+IOMobileFramebuffer::scanoutQos(uint32_t width, uint32_t height, uint32_t format)
+{
+	static const uint32_t regs[6] = { SSPP_CREQ_LUT_0, SSPP_CREQ_LUT_1, SSPP_DANGER_LUT, SSPP_SAFE_LUT, SSPP_QOS_CTRL, SSPP_CDP_CNTL };
+	uint32_t before[6], after[6], force;
+	const uint32_t shift = 0;               /* VIG0's xin is 0 */
+
+	if (gFbQos == 0 || fVbifRegs == NULL || fTopRegs == NULL) {
+		return;
+	}
+	if (fQosDone && width == fQosW && height == fQosH && format == fQosFormat) {
+		return;
+	}
+	fQosW = width; fQosH = height; fQosFormat = format; fQosDone = true;
+	for (unsigned i = 0; i < 6; i++) {
+		before[i] = fPipeRegs[regs[i] / 4];
+	}
+	pipeWrite(SSPP_CREQ_LUT_0, QOS_CREQ_LINEAR_LO, "sspp creq lut 0");
+	pipeWrite(SSPP_CREQ_LUT_1, QOS_CREQ_LINEAR_HI, "sspp creq lut 1");
+	pipeWrite(SSPP_DANGER_LUT, QOS_DANGER_LINEAR, "sspp danger lut");
+	pipeWrite(SSPP_SAFE_LUT, QOS_SAFE_LINEAR, "sspp safe lut");
+	pipeWrite(SSPP_QOS_CTRL, QOS_CTRL_DANGER_SAFE_EN, "sspp qos ctrl");
+	pipeWrite(SSPP_CDP_CNTL, QOS_CDP_ENABLE | QOS_CDP_PRELOAD_64, "sspp cdp cntl");
+	force = fTopRegs[TOP_CLK_FORCE_VIG0 / 4];
+	fTopRegs[TOP_CLK_FORCE_VIG0 / 4] = force | 1u;
+	__builtin_arm_dsb(0xf);
+	for (uint32_t level = 0; level < 8; level++) {
+		const uint32_t at = (level * 8 + 0) / 4;
+		const uint32_t mask = 0x7u << shift;
+		uint32_t v;
+
+		v = (fVbifRegs[(VBIF_RP_REMAP_000 + at * 4) / 4] & ~mask) | ((uint32_t)qos_rt_remap[level] << shift);
+		fVbifRegs[(VBIF_RP_REMAP_000 + at * 4) / 4] = v;
+		v = (fVbifRegs[(VBIF_LVL_REMAP_000 + at * 4) / 4] & ~mask) | ((uint32_t)qos_rt_remap[level] << shift);
+		fVbifRegs[(VBIF_LVL_REMAP_000 + at * 4) / 4] = v;
+	}
+	__builtin_arm_dsb(0xf);
+	if (!(force & 1u)) {
+		fTopRegs[TOP_CLK_FORCE_VIG0 / 4] = force;
+	}
+	for (unsigned i = 0; i < 6; i++) {
+		after[i] = fPipeRegs[regs[i] / 4];
+	}
+	IOLog("MiniIOMobileFramebuffer: scanout qos for %ux%u format %#x: creq %08x%08x -> %08x%08x danger %#x -> %#x safe %#x -> %#x ctrl %#x -> %#x cdp %#x -> %#x\n",
+	    width, height, format, before[1], before[0], after[1], after[0], before[2], after[2], before[3], after[3],
+	    before[4], after[4], before[5], after[5]);
 }
 
 /*
@@ -1401,11 +1848,12 @@ IOMobileFramebuffer::pollFlipSettle(void)
 	IOLockLock(fFlipLock);
 	if (fPending != FLIP_NONE || fPendingSurface != NULL) {
 		hakios_mmio_watch("ctl0 CTL_FLUSH (pollFlipSettle)", fCtlPhys + CTL_FLUSH);
-		const bool taken = (fCtlRegs[CTL_FLUSH / 4] & (1u << fFlipBit)) == 0;
+		const bool taken = gDisplayDark || (fCtlRegs[CTL_FLUSH / 4] & gFlushCheckMask) == 0;
 		hakios_mmio_watch(NULL, 0);
 		if (taken) {
 			if (fFrontSurface != NULL) {
 				OSDecrementAtomic((volatile SInt32 *) &fFrontSurface->shownReading);
+				SCANOUT_WAKE();
 				drop = fFrontSurface;
 			}
 			fFront = fPending;
@@ -1435,17 +1883,17 @@ IOMobileFramebuffer::flipSettle(void)
 		pending = fPending != FLIP_NONE || fPendingSurface != NULL;
 	}
 	if (pending) {
-		bool taken = false;
+		bool taken = gDisplayDark;
 
 		for (uint32_t waited = 0; waited < 250 && !taken; waited++) {          /* (25 ms: three refreshes) */
 			hakios_mmio_watch("ctl0 CTL_FLUSH (flipSettle)", fCtlPhys + CTL_FLUSH);
-			taken = (fCtlRegs[CTL_FLUSH / 4] & (1u << fFlipBit)) == 0;
+			taken = (fCtlRegs[CTL_FLUSH / 4] & gFlushCheckMask) == 0;
 			hakios_mmio_watch(NULL, 0);
 			if (!taken) {
 				delay_for_interval(100, NSEC_PER_USEC);
 			}
 		}
-		fStatFlushLate += !taken;
+		fStatFlushLate += !taken && !gDisplayDark;
 		MiniIOSurface * drop = NULL;
 		if (!fFlipQuiescing && fFlipLock != NULL) {
 			IOLockLock(fFlipLock);
@@ -1453,6 +1901,7 @@ IOMobileFramebuffer::flipSettle(void)
 		if (fPending != FLIP_NONE || fPendingSurface != NULL) {
 			if (fFrontSurface != NULL) {
 				OSDecrementAtomic((volatile SInt32 *) &fFrontSurface->shownReading);
+				SCANOUT_WAKE();
 				drop = fFrontSurface;
 			}
 			fFront = fPending;
@@ -1469,6 +1918,9 @@ IOMobileFramebuffer::flipSettle(void)
 	}
 	/* the interface starved since the last look (its underrun): counted, and in the first frames after the first flips the
 	 * sign that the controller cannot fetch this kernel's memory -- flipping undone */
+	if (gDisplayDark) {
+		return;
+	}
 	hakios_mmio_watch("intf INTR_STATUS (flipSettle)", fIntfPhys + INTF_INTR_STATUS);
 	const uint32_t intr = fIntfRegs != NULL ? fIntfRegs[INTF_INTR_STATUS / 4] : 0;
 	hakios_mmio_watch(NULL, 0);
@@ -1517,8 +1969,12 @@ flushAddress(volatile uint32_t * pipe, volatile uint32_t * ctl, uint32_t pipePhy
 	pipe[SSPP_SRC0_ADDR / 4] = (uint32_t) address;
 	hakios_mmio_watch("ctl0 CTL_INTF_FLUSH", ctlPhys + CTL_INTF_FLUSH);
 	ctl[CTL_INTF_FLUSH / 4] = 1u << intf;
+	uint32_t vbits = gVideoFlushBits;
+
+	gVideoFlushBits = 0;
+	gFlushCheckMask = (1u << bit) | (vbits & DPU_FLUSH_VIDEO_BITS);
 	hakios_mmio_watch("ctl0 CTL_FLUSH", ctlPhys + CTL_FLUSH);
-	ctl[CTL_FLUSH / 4] = (1u << bit) | extra | CTL_FLUSH_INTF;
+	ctl[CTL_FLUSH / 4] = (1u << bit) | extra | CTL_FLUSH_INTF | vbits;
 	__builtin_arm_dsb(0xf);
 	hakios_mmio_watch(NULL, 0);
 }
@@ -1534,7 +1990,9 @@ IOMobileFramebuffer::flipShow(unsigned buffer)
 	pipeUnscaled();
 	uint32_t extra = fPccFlush ? 1u << 13 : 0;              /* DSPP0's flush in CTL_FLUSH (DPU 5.x) */
 	fPccFlush = false;
-	flushAddress(fPipeRegs, fCtlRegs, fPipePhys, fCtlPhys, fFlipPhys[buffer], fFlipBit, fIntfIndex, extra);
+	if (!gDisplayDark) {
+		flushAddress(fPipeRegs, fCtlRegs, fPipePhys, fCtlPhys, fFlipPhys[buffer], fFlipBit, fIntfIndex, extra);
+	}
 	if (!fFlipQuiescing && fFlipLock != NULL) {
 		IOLockLock(fFlipLock);
 	}
@@ -1560,9 +2018,24 @@ IOMobileFramebuffer::flipShowSurface(MiniIOSurface * s, uint64_t address)
 	OSIncrementAtomic((volatile SInt32 *) &held->shownReading);
 	MiniIOSurfaceScanoutClean(held);
 	pipeScaled(held);
+	if (held->compressed) {
+		static unsigned ubwcShown;
+
+		ubwcPipeShow(fPipeRegs, &held->ubwc, (uint32_t) address);
+		if (ubwcShown++ < 4) {
+			IOLog("MiniIOMobileFramebuffer: fb_ubwc: compressed frame %u at %#llx (%ux%u, pitch %u, flags +%u pitch %u)\n",
+			    ubwcShown, (unsigned long long) address, held->info.width, held->info.height, held->ubwc.pitch,
+			    held->ubwc.flag_offset, held->ubwc.flag_pitch);
+		}
+	} else {
+		ubwcPipeRestore(fPipeRegs);
+	}
+	scanoutQos(held->info.width, held->info.height, held->info.pixelFormat);
 	uint32_t extra = fPccFlush ? 1u << 13 : 0;
 	fPccFlush = false;
-	flushAddress(fPipeRegs, fCtlRegs, fPipePhys, fCtlPhys, address, fFlipBit, fIntfIndex, extra);
+	if (!gDisplayDark) {
+		flushAddress(fPipeRegs, fCtlRegs, fPipePhys, fCtlPhys, address, fFlipBit, fIntfIndex, extra);
+	}
 	if (!fFlipQuiescing && fFlipLock != NULL) {
 		IOLockLock(fFlipLock);
 	}
@@ -1609,6 +2082,315 @@ IOMobileFramebuffer::scanoutOf(const uint8_t * swap, MiniIOSurface ** surfaces, 
 	return *address != 0 && (*address & 63) == 0 ? s : NULL;
 }
 
+/* ---- fb_video_pipe: a video's NV12 planes on VIG1 under the UI surface on VIG0 ---- */
+static void
+videoClockForce(uint32_t *saved)
+{
+	*saved = gVidTopRegs[TOP_CLK_FORCE_VIG1 / 4];
+	gVidTopRegs[TOP_CLK_FORCE_VIG1 / 4] = *saved | 1u;
+	__builtin_arm_dsb(0xf);
+}
+
+static bool
+videoOpen(void)
+{
+	if (gVideoOpened) {
+		return true;
+	}
+	if (!gVideoPipe || gVig1Regs == NULL || gLm0Regs == NULL || gVidTopRegs == NULL || gVidCtlRegs == NULL) {
+		return false;
+	}
+	uint32_t layer = gVidCtlRegs[CTL_LAYER_LM0 / 4];
+
+	if (layer & (7u << 3)) {
+		IOLog("MiniIOMobileFramebuffer: fb_video_pipe: firmware has VIG1 in its mixer (ctl0 layer %#x): left alone\n", layer);
+		return false;
+	}
+	uint32_t force;
+
+	videoClockForce(&force);
+	for (unsigned i = 0; i < VIDEO_WORDS; i++) {
+		gVideoSaved[i] = gVig1Regs[video_regs[i] / 4];
+	}
+	gVidTopRegs[TOP_CLK_FORCE_VIG1 / 4] = force;
+	__builtin_arm_dsb(0xf);
+	for (unsigned i = 0; i < 4; i++) {
+		gVideoLm[i] = gLm0Regs[(LM_STAGE2 + (i >= 2 ? LM_STAGE3 - LM_STAGE2 : 0) + 4 * (i & 1)) / 4];
+	}
+	gVideoCtl = layer;
+	gVideoOpened = true;
+	IOLog("MiniIOMobileFramebuffer: fb_video_pipe: video layer taken (VIG1 saved %u regs, lm0 %#x %#x %#x %#x, ctl %#x)\n",
+	    (unsigned)VIDEO_WORDS, gVideoLm[0], gVideoLm[1], gVideoLm[2], gVideoLm[3], gVideoCtl);
+	return true;
+}
+
+void
+IOMobileFramebuffer::videoRestore(void)
+{
+	if (!gVideoOn) {
+		return;
+	}
+	uint32_t force;
+
+	videoClockForce(&force);
+	for (unsigned i = 0; i < VIDEO_WORDS; i++) {
+		gVig1Regs[video_regs[i] / 4] = gVideoSaved[i];
+	}
+	gVidTopRegs[TOP_CLK_FORCE_VIG1 / 4] = force;
+	for (unsigned i = 0; i < 4; i++) {
+		gLm0Regs[(LM_STAGE2 + (i >= 2 ? LM_STAGE3 - LM_STAGE2 : 0) + 4 * (i & 1)) / 4] = gVideoLm[i];
+	}
+	gVidCtlRegs[CTL_LAYER_LM0 / 4] = gVideoCtl;
+	gVideoOn = false;
+	gVideoFlushBits = DPU_FLUSH_VIDEO_BITS;
+	__builtin_arm_dsb(0xf);
+}
+
+static bool
+videoStage(const struct fb_video_plan * p)
+{
+	if (!videoOpen()) {
+		return false;
+	}
+	uint32_t force;
+
+	videoClockForce(&force);
+	uint32_t w = p->src_w, h = p->src_h;
+	volatile uint32_t * v = gVig1Regs;
+
+	v[SSPP_SRC_SIZE / 4] = h << 16 | w;
+	v[SSPP_SRC_XY / 4] = 0;
+	v[SSPP_OUT_SIZE / 4] = p->dst_h << 16 | p->dst_w;
+	v[SSPP_OUT_XY / 4] = p->dst_y << 16 | p->dst_x;
+	v[SSPP_SRC0_ADDR / 4] = p->luma;
+	v[SSPP_SRC1_ADDR / 4] = p->chroma;
+	v[SSPP_SRC_YSTRIDE0 / 4] = w | w << 16;
+	v[SSPP_SRC_YSTRIDE1 / 4] = 0;
+	v[SSPP_SRC_FORMAT / 4] = SRC_FORMAT_NV12;
+	v[SSPP_SRC_UNPACK / 4] = SRC_UNPACK_NV12;
+	v[SSPP_SRC_OP_MODE / 4] = SRC_OP_PE_OVERRIDE;
+	v[0x100 / 4] = v[0x104 / 4] = v[0x110 / 4] = v[0x114 / 4] = v[0x120 / 4] = v[0x124 / 4] = 0;
+	v[(SSPP_SW_PIX_EXT + 8) / 4] = h << 16 | w;
+	v[(SSPP_SW_PIX_EXT + 0x18) / 4] = (h / 2) << 16 | (w / 2);
+	v[(SSPP_SW_PIX_EXT + 0x28) / 4] = h << 16 | w;
+	v[CSC_OP / 4] = gVideoSaved[0] & 0;   /* overwritten below with saved OR YUV */
+	v[CSC_OP / 4] = v[CSC_OP / 4];
+	for (unsigned i = 0; i < 17; i++) {
+		v[(CSC_MATRIX_FIRST + 4 * i) / 4] = csc10_601l[i];
+	}
+	for (unsigned i = 0; i < 4; i++) {
+		v[(QSEED_PHASE_STEP_Y_H + 4 * i) / 4] = p->step[i];
+	}
+	v[QSEED_PRELOAD / 4] = 4u | 3u << 8 | 4u << 16 | 3u << 24;
+	v[QSEED_SRC_SIZE_Y_RGB_A / 4] = h << 16 | w;
+	v[QSEED_SRC_SIZE_UV / 4] = (h / 2) << 16 | (w / 2);
+	v[QSEED_DST_SIZE / 4] = p->dst_h << 16 | p->dst_w;
+	for (unsigned i = 0; i < 4; i++) {
+		v[(QSEED_PHASE_INIT_Y_H + 4 * i) / 4] = 0;
+	}
+	v[QSEED_OP_MODE / 4] = SCALER_OP_NV12;
+	/* keep the CSC enable while setting YUV source format */
+	uint32_t csc = 0;
+	for (unsigned i = 0; i < VIDEO_WORDS; i++) {
+		if (video_regs[i] == CSC_OP) {
+			csc = gVideoSaved[i];
+		}
+	}
+	v[CSC_OP / 4] = csc | CSC10_OP_YUV;
+	gVidTopRegs[TOP_CLK_FORCE_VIG1 / 4] = force;
+	gVideoOn = true;
+	gVideoFlushBits = DPU_FLUSH_VIDEO_BITS;
+	__builtin_arm_dsb(0xf);
+	gLm0Regs[LM_STAGE2 / 4] = LM_BLEND_VIDEO_OP;
+	gLm0Regs[(LM_STAGE2 + 4) / 4] = LM_CONST_ALPHA_OPAQUE;
+	gLm0Regs[LM_STAGE3 / 4] = LM_BLEND_UI_OP;
+	gLm0Regs[(LM_STAGE3 + 4) / 4] = LM_CONST_ALPHA_OPAQUE;
+	gVidCtlRegs[CTL_LAYER_LM0 / 4] = CTL_LAYER_VIDEO;
+	__builtin_arm_dsb(0xf);
+	if (gVideoShown++ < 3) {
+		IOLog("MiniIOMobileFramebuffer: fb_video_pipe: frame %u: %ux%u -> %u,%u %ux%u luma %#x chroma %#x steps %#x %#x %#x %#x\n",
+		    gVideoShown - 1, w, h, p->dst_x, p->dst_y, p->dst_w, p->dst_h, p->luma, p->chroma, p->step[0], p->step[1],
+		    p->step[2], p->step[3]);
+	}
+	return true;
+}
+
+/* The three NV12 slots below 4 GB for the video plane, once, at start if the pipe is asked for (otherwise on first use). */
+static bool
+videoSlotsMake(void)
+{
+	uint32_t need;
+
+	if (gVideoSlot[0].virt) {
+		return true;
+	}
+	if (gVideoSlotsFailed) {
+		return false;
+	}
+	need = fb_video_uv_offset(FB_VIDEO_MAX_W, FB_VIDEO_MAX_H) + FB_VIDEO_MAX_W * (FB_VIDEO_MAX_H / 2);
+	for (unsigned i = 0; i < FB_VIDEO_RING; i++) {
+		if (!MiniIOSurfaceLowAllocate(need, &gVideoSlot[i])) {
+			gVideoSlotsFailed = true;
+			for (unsigned j = 0; j < i; j++) {
+				MiniIOSurfaceLowRelease(&gVideoSlot[j]);
+			}
+			return false;
+		}
+	}
+	IOLog("MiniIOMobileFramebuffer: fb_video_pipe: %u video slots of %u KB\n", (unsigned)FB_VIDEO_RING, need >> 10);
+	return true;
+}
+
+MiniIOSurface *
+IOMobileFramebuffer::videoScanout(const uint8_t * swap, MiniIOSurface ** surfaces, uint64_t * address)
+{
+	static unsigned vidDiag, vidRej, vidUIOnly;
+	MiniIOSurface * video = NULL, * ui = NULL;
+	unsigned videoLayer = 0, uiLayer = 0, videos = 0, uis = 0;
+
+	if (!gVideoPipe || !fScanoutOK || fRecBase != NULL || fDiff) {
+		return NULL;
+	}
+	for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
+		MiniIOSurface * s = surfaces[layer];
+
+		if (swapWord(swap, SWAP_SURFACE(layer)) == 0) {
+			continue;
+		}
+		if (s == NULL) {
+			vidUIOnly++;
+			return NULL;
+		}
+		if (s->info.planeCount == 2) {
+			video = s;
+			videoLayer = layer;
+			videos++;
+		} else if (s->info.planeCount == 0 && s->info.bytesPerElement == 4) {
+			ui = s;
+			uiLayer = layer;
+			uis++;
+		} else {
+			vidUIOnly++;
+			return NULL;
+		}
+	}
+	/* ordinary UI frames have no video plane: stay quiet (they used to burn the first-scan diagnostics at boot) */
+	if (videos == 0 && uis == 1) {
+		vidUIOnly++;
+		return NULL;
+	}
+	if (vidDiag < 16) {
+		vidDiag++;
+		IOLog("MiniIOMobileFramebuffer: fb_video_pipe: scan %u: surfaces %u %u %u %u formats %08x %08x %08x %08x planes %u %u %u %u (ui-only %u)\n",
+		    vidDiag, swapWord(swap, SWAP_SURFACE(0)), swapWord(swap, SWAP_SURFACE(1)), swapWord(swap, SWAP_SURFACE(2)),
+		    swapWord(swap, SWAP_SURFACE(3)), surfaces[0] ? surfaces[0]->info.pixelFormat : 0,
+		    surfaces[1] ? surfaces[1]->info.pixelFormat : 0, surfaces[2] ? surfaces[2]->info.pixelFormat : 0,
+		    surfaces[3] ? surfaces[3]->info.pixelFormat : 0, surfaces[0] ? surfaces[0]->info.planeCount : 0,
+		    surfaces[1] ? surfaces[1]->info.planeCount : 0, surfaces[2] ? surfaces[2]->info.planeCount : 0,
+		    surfaces[3] ? surfaces[3]->info.planeCount : 0, vidUIOnly);
+	}
+	#define VREJECT(why) do { if (vidRej < 32) { vidRej++; IOLog("MiniIOMobileFramebuffer: fb_video_pipe: skipped: %s (videos %u uis %u surfaces %u %u %u %u)\n", why, videos, uis, swapWord(swap, SWAP_SURFACE(0)), swapWord(swap, SWAP_SURFACE(1)), swapWord(swap, SWAP_SURFACE(2)), swapWord(swap, SWAP_SURFACE(3))); } return NULL; } while (0)
+
+	if (videos != 1 || uis != 1 || video->info.pixelFormat != FOURCC('4', '2', '0', 'v')) {
+		VREJECT("not one 420v video + one BGRA UI");
+	}
+	const struct minisurf_plane * luma = &video->planes[0], * chroma = &video->planes[1];
+
+	if (luma->width == 0 || luma->height == 0 || chroma->bytesPerElement != 2 || chroma->width * 2 != luma->width ||
+	    chroma->height * 2 != luma->height) {
+		VREJECT("planes not 4:2:0");
+	}
+	int32_t src[4], dst[4];
+	memcpy(src, swap + SWAP_SOURCE(videoLayer), sizeof(src));
+	memcpy(dst, swap + SWAP_DEST(videoLayer), sizeof(dst));
+	if (dst[2] <= 0 || dst[3] <= 0) {
+		dst[0] = dst[1] = 0;
+		dst[2] = (int32_t) fWidth;
+		dst[3] = (int32_t) fHeight;
+	}
+	int32_t sx = src[0], sy = src[1], sw = src[2], sh = src[3];
+	if (sw <= 0 || sh <= 0) {
+		sx = sy = 0;
+		sw = (int32_t) luma->width;
+		sh = (int32_t) luma->height;
+	}
+	if (sx < 0 || sy < 0 || sw < 2 || sh < 2 || (sx | sy | sw | sh) & 1 ||
+	    sx + sw > (int32_t) luma->width || sy + sh > (int32_t) luma->height) {
+		VREJECT("bad source rect");
+	}
+	/* panel destination in panel pixels */
+	int64_t dx0 = (int64_t) dst[0] * fPanelWidth / fWidth, dx1 = ((int64_t) dst[0] + dst[2]) * fPanelWidth / fWidth;
+	int64_t dy0 = (int64_t) dst[1] * fPanelHeight / fHeight, dy1 = ((int64_t) dst[1] + dst[3]) * fPanelHeight / fHeight;
+
+	if (dx1 <= dx0 || dy1 <= dy0) {
+		VREJECT("empty destination");
+	}
+	uint32_t dst_w = (uint32_t)(dx1 - dx0), dst_h = (uint32_t)(dy1 - dy0);
+	if (sw > dst_w * FB_VIDEO_DOWNSCALE_MAX || sh > dst_h * FB_VIDEO_DOWNSCALE_MAX ||
+	    dst_w > sw * FB_VIDEO_UPSCALE_MAX || dst_h > sh * FB_VIDEO_UPSCALE_MAX) {
+		VREJECT("scale out of range");
+	}
+	if (!fb_video_fits(sw, sh)) {
+		VREJECT("part larger than slot");
+	}
+	/* UI surface: one BGRA surface covering the display as the firmware's scanout */
+	int32_t us[4], ud[4];
+	memcpy(us, swap + SWAP_SOURCE(uiLayer), sizeof(us));
+	memcpy(ud, swap + SWAP_DEST(uiLayer), sizeof(ud));
+	if (!((us[2] <= 0 || us[3] <= 0) || (us[0] == 0 && us[1] == 0 && us[2] == (int32_t) ui->info.width && us[3] == (int32_t) ui->info.height)) ||
+	    !((ud[2] <= 0 || ud[3] <= 0) || (ud[0] == 0 && ud[1] == 0 && ud[2] == (int32_t) fWidth && ud[3] == (int32_t) fHeight))) {
+		VREJECT("UI rect not full display");
+	}
+	*address = MiniIOSurfaceScanoutAddress(ui);
+	if (*address == 0 || (*address & 63) != 0) {
+		VREJECT("UI no scanout address");
+	}
+	/* copy the visible part into a low slot */
+	const uint8_t * base = video->pixels();
+	if (base == NULL ||
+	    !video->holds(luma->offset + (uint64_t)(sy + sh - 1) * luma->bytesPerRow, (uint64_t)(sx + sw)) ||
+	    !video->holds(chroma->offset + (uint64_t)(sy / 2 + sh / 2 - 1) * chroma->bytesPerRow, (uint64_t)(sx + sw))) {
+		VREJECT("video memory bounds");
+	}
+	if (!videoSlotsMake()) {
+		VREJECT("no low memory for video slots");
+	}
+	MiniIOSurfaceLowBuffer * slot = &gVideoSlot[gVideoNext++ % FB_VIDEO_RING];
+	uint32_t uv = fb_video_uv_offset(sw, sh), bytes = uv + sw * (sh / 2);
+
+	if (bytes > slot->bytes) {
+		VREJECT("slot too small");
+	}
+	const uint8_t * lrow = base + luma->offset + (size_t) sy * luma->bytesPerRow + sx;
+	const uint8_t * crow = base + chroma->offset + (size_t)(sy / 2) * chroma->bytesPerRow + sx;
+	for (uint32_t y = 0; y < sh; y++) {
+		memcpy(slot->virt + (size_t) y * sw, lrow + (size_t) y * luma->bytesPerRow, sw);
+	}
+	for (uint32_t y = 0; y < sh / 2; y++) {
+		memcpy(slot->virt + uv + (size_t) y * sw, crow + (size_t) y * chroma->bytesPerRow, sw);
+	}
+	MiniIOSurfaceLowCleanRange(slot->virt, bytes);
+	struct fb_video_plan plan;
+
+	bzero(&plan, sizeof(plan));
+	plan.luma = (uint32_t) slot->phys;
+	plan.chroma = (uint32_t)(slot->phys + uv);
+	plan.src_w = sw;
+	plan.src_h = sh;
+	plan.dst_x = (uint32_t) dx0;
+	plan.dst_y = (uint32_t) dy0;
+	plan.dst_w = dst_w;
+	plan.dst_h = dst_h;
+	plan.step[0] = (uint32_t)(((uint64_t) sw << FB_VIDEO_PHASE_SHIFT) / dst_w);
+	plan.step[1] = (uint32_t)(((uint64_t) sh << FB_VIDEO_PHASE_SHIFT) / dst_h);
+	plan.step[2] = plan.step[0] / 2;
+	plan.step[3] = plan.step[1] / 2;
+	if (!videoStage(&plan)) {
+		VREJECT("videoStage failed");
+	}
+	return ui;
+}
+
 /* Before the kernel gives the phone back to the loader: the frame on the panel put into the firmware's buffer, which is
  * shown again -- the loader and the UEFI draw into that one (loader_return.c) */
 void
@@ -1621,6 +2403,9 @@ IOMobileFramebuffer::flipQuiesce(void)
 		return;
 	}
 	fFlipQuiescing = true;
+	if (gVideoOn) {
+		videoRestore();
+	}
 	surface = fPendingSurface != NULL ? fPendingSurface : fPending == FLIP_NONE ? fFrontSurface : NULL;
 	shown = fPending != FLIP_NONE ? fPending : fFront;
 	if (surface != NULL) {
@@ -1651,6 +2436,44 @@ IOMobileFramebuffer::flipQuiesce(void)
 	loader_screen_shown(0);
 }
 
+void
+IOMobileFramebuffer::flipDark(bool dark)
+{
+	if (dark) {
+		if (!gDisplayDark) {
+			gDisplayDark = true;
+			IOLog("MiniIOMobileFramebuffer: display dark: flips gated (panel asleep)\n");
+		}
+		return;
+	}
+	if (!gDisplayDark) {
+		return;
+	}
+	gDisplayDark = false;
+	IOLog("MiniIOMobileFramebuffer: display lit: flips resumed, latest frame flushed\n");
+	if (fFlipLock == NULL || fCtlRegs == NULL || fPipeRegs == NULL || fFlipCount == 0) {
+		return;
+	}
+	uint64_t addr = 0;
+	IOLockLock(fFlipLock);
+	if (fPendingSurface != NULL) {
+		addr = MiniIOSurfaceScanoutAddress(fPendingSurface);
+	} else if (fPending != FLIP_NONE && fPending != 0) {
+		addr = fFlipPhys[fPending];
+	} else if (fFrontSurface != NULL) {
+		addr = MiniIOSurfaceScanoutAddress(fFrontSurface);
+	} else if (fFront != FLIP_NONE && fFront != 0) {
+		addr = fFlipPhys[fFront];
+	}
+	IOLockUnlock(fFlipLock);
+	if (addr != 0) {
+		uint32_t extra = fPccFlush ? 1u << 13 : 0;
+
+		fPccFlush = false;
+		flushAddress(fPipeRegs, fCtlRegs, fPipePhys, fCtlPhys, addr, fFlipBit, fIntfIndex, extra);
+	}
+}
+
 extern "C" void
 hakios_display_poll_settle(void)
 {
@@ -1667,6 +2490,14 @@ hakios_display_quiesce(void)
 	}
 }
 
+extern "C" void
+hakios_display_dark(bool dark)
+{
+	if (gFlipping != NULL) {
+		gFlipping->flipDark(dark);
+	}
+}
+
 void
 IOMobileFramebuffer::record(MiniIOSurface * s)
 {
@@ -1678,7 +2509,7 @@ IOMobileFramebuffer::record(MiniIOSurface * s)
 	if (fFirstFrame == 0) {
 		fFirstFrame = now;
 	}
-	if (fRecBase == NULL || fRecDone || s->info.width < fWidth || s->info.height < fHeight) {
+	if (fRecBase == NULL || fRecDone || s->compressed || s->info.width < fWidth || s->info.height < fHeight) {
 		return;
 	}
 	absolutetime_to_nanoseconds(now - fFirstFrame, &since_first);
@@ -2583,11 +3414,26 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		for (slot = 0; slot < SHOWN_SLOTS && fShown[slot].sid != s->sid; slot++) {
 		}
 		if (slot < SHOWN_SLOTS && fShown[slot].drawn == s->drawn && s->drawn != 0) {
-			uint64_t waitedUs = 0;
-
-			while (s->drawn == fShown[slot].drawn && waitedUs < SWAP_NEW_MS * 1000) {
-				delay_for_interval(200, NSEC_PER_USEC);
-				waitedUs += 200;
+			if (gFbEvWait != 0) {
+				uint64_t limit;
+				nanoseconds_to_absolutetime((uint64_t) SWAP_NEW_MS * NSEC_PER_MSEC, &limit);
+				limit += mach_absolute_time();
+				while (*(volatile uint32_t *) &s->drawn == fShown[slot].drawn) {
+					assert_wait_deadline((event_t) &hakios_surface_drawn_event, THREAD_UNINT, limit);
+					if (*(volatile uint32_t *) &s->drawn != fShown[slot].drawn) {
+						clear_wait(current_thread(), THREAD_AWAKENED);
+						break;
+					}
+					if (thread_block(THREAD_CONTINUE_NULL) == THREAD_TIMED_OUT) {
+						break;
+					}
+				}
+			} else {
+				uint64_t waitedUs = 0;
+				while (s->drawn == fShown[slot].drawn && waitedUs < SWAP_NEW_MS * 1000) {
+					delay_for_interval(200, NSEC_PER_USEC);
+					waitedUs += 200;
+				}
 			}
 			fStatStale++;
 			if (s->drawn == fShown[slot].drawn) {
@@ -2729,20 +3575,65 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	unsigned flipTo = FLIP_NONE;
 	MiniIOSurface * scanned = NULL;
 	uint64_t scannedAt = 0;
-	if (fFlipCount != 0 && fGraphics) {
+	if (fFlipCount != 0 && (fGraphics || (surfaces[0] != NULL && surfaces[0]->compressed))) {
 		flipSettle();
 		if (fFlipCount != 0) {
-			scanned = scanoutOf(swap, surfaces, &scannedAt);
+			if (gVideoPipe) {
+				scanned = videoScanout(swap, surfaces, &scannedAt);
+			}
+			if (scanned == NULL) {
+				if (gVideoPipe && gVideoOn) {
+					videoRestore();
+				}
+				scanned = scanoutOf(swap, surfaces, &scannedAt);
+			}
 			if (scanned == NULL) {
 				flipTo = flipBack();
 				fBase = fFlipVirt[flipTo];
 			}
 		}
 	}
+	/*
+	 * A compressed surface's rows are UBWC, not pixels: a frame the display does not take is dropped as a frame
+	 * whose GPU work is not done is (queue slot given back, the panel keeps its picture), never copied.
+	 */
+	if (scanned == NULL) {
+		bool compressedSwap = false;
+
+		for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
+			if (surfaces[layer] != NULL && surfaces[layer]->compressed) {
+				compressedSwap = true;
+			}
+		}
+		if (compressedSwap) {
+			static unsigned droppedLogged;
+
+			if (droppedLogged++ < 4) {
+				IOLog("MiniIOMobileFramebuffer: fb_ubwc: swap %u is dropped: a compressed surface is not copied (scan-out did not take it)\n",
+				    swapWord(swap, SWAP_ID));
+			}
+			fComposing = false;
+			IOLockLock(fSwapLock);
+			fSwapFirst = (fSwapFirst + 1) % SWAP_QUEUE;
+			fSwapsWaiting--;
+			fStatLost++;
+			fReportLost++;
+			IOLockWakeup(fSwapLock, &fSwapsWaiting, true);
+			IOLockUnlock(fSwapLock);
+			IOLockUnlock(fLock);
+			return;
+		}
+	}
 	/* more than one layer of pixels: the frame is put together in RAM first (fComposeBuffer) */
 	fComposing = false;
 	if (scanned != NULL) {
 		layers = 1;
+		if (!fGraphics) {
+			/* (the first frame shown as it is: the kernel's text console must stop drawing over it) */
+			fGraphics = true;
+			PE_initialize_console(NULL, kPEGraphicsMode);
+			PE_initialize_console(NULL, kPEReleaseScreen);
+		}
 	} else {
 	if (fBackBuffer == NULL) {
 		unsigned drawn = 0;
@@ -2796,6 +3687,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 			fOver = true;
 		}
 		OSDecrementAtomic((volatile SInt32 *) &s->shownReading);
+		SCANOUT_WAKE();
 	}
 	for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
 		uint32_t sid = swapWord(swap, SWAP_SURFACE(layer));
@@ -2881,6 +3773,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 			OSIncrementAtomic((volatile SInt32 *) &s->shownReading);
 			drawLayer(s, src, dst);
 			OSDecrementAtomic((volatile SInt32 *) &s->shownReading);
+			SCANOUT_WAKE();
 			/*
 			 * Every layer above goes over this one by its alpha (premultiplied), as the display's planes do: the window
 			 * server leaves a hole in its frame where the layer below shows through. Copied as it was, the frame put

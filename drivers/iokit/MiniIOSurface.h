@@ -14,6 +14,7 @@
 #include <IOKit/IOBufferMemoryDescriptor.h>
 
 #include "MiniDrivers.h"
+#include "fb_ubwc.h"
 
 #define MINISURF_MAX_PLANES     4
 #define MINISURF_RESULT_MAX     0xa68           /* what IOSurface.framework reserves for a result */
@@ -177,6 +178,9 @@ public:
 	uint64_t                        scanoutPhys;
 	uint8_t *                       scanoutVirt;
 	vm_size_t                       scanoutSize;
+	/* fb_ubwc=1: the screen surface is compressed (pixels in UBWC, flag plane after them) */
+	bool                            compressed;
+	struct fb_ubwc_layout           ubwc;
 	uint32_t                        purgeable;
 	/*
 	 * Of `holders`, those of other parts of the kernel (MiniIOSurfaceCopy(): a swap the display has yet to show, a GPU
@@ -230,6 +234,8 @@ public:
  * A surface found or made here is held until MiniIOSurfaceDrop().
  */
 MiniIOSurface * MiniIOSurfaceCopy(uint32_t sid);
+MiniIOSurface * MiniIOSurfaceCopyForCaller(uint32_t sid);
+void            MiniIOSurfaceSetCompressed(bool on);
 /*
  * What making and freeing surfaces has cost since this was last asked: how many, microseconds
  * each; how many got memory that was kept from one before.

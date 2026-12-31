@@ -42,6 +42,7 @@
 #include <mach/mach_time.h>
 #include <mach/vm_param.h>
 extern "C" void flush_dcache64(addr64_t addr, unsigned count, int phys);
+extern "C" { extern int hakios_surface_drawn_event; extern int hakios_scanout_event; extern int hakios_scanout_waiters; extern uint64_t hakios_scanout_changed_at; }
 #include <sys/systm.h>
 #include <sys/proc.h>
 #include <sys/signal.h>
@@ -68,6 +69,9 @@ void hakios_gpu_to_memory(void * start, uint64_t size);
 uint32_t hakios_gpu_submit(const uint64_t * addresses, const uint32_t * words, uint32_t count);
 extern uint32_t gpu_log;
 bool hakios_gpu_done(uint32_t fence);
+bool hakios_gpu_irq_on(void);
+void hakios_gpu_noticed(uint32_t fence);
+extern "C" void hakios_gpu_irq_wake(void);
 uint32_t hakios_gpu_last(void);
 void hakios_gpu_worked(uint64_t * microseconds, uint32_t * submissions, uint32_t by[7]);
 void hakios_gpu_report(const char * why);
@@ -184,6 +188,8 @@ struct hakios_surface {
 	uint64_t size;                          /* how big it is, */
 	uint32_t offset, rowBytes;              /* where the pixels start in it and how long a row of them is, */
 	uint32_t width, height, pixelFormat, planes;    /* and what they are */
+	uint32_t compressed, flagOffset, flagPitch;     /* fb_ubwc: 1 for the screen's own UBWC surface, whose flag plane lies flagOffset bytes past the
+	                                                 * pixels and flagPitch bytes a row (MiniIOSurface.h's ubwc); 0 for any other. A 40-byte request gets none */
 };
 struct hakios_show {
 	uint64_t pixels;
@@ -255,6 +261,7 @@ gpuRefusalSaid(void)
                                                  * "drawn" mark only, not to be pushed out of the cache here (the plugin does) */
 #define GPU_PATIENCE_MS         5000            /* for a buffer or a submission that somebody waits for without a limit */
 #define GPU_ASK_AGAIN_US        200             /* while waiting for the core: how long between two looks at how far it is */
+#define GPU_IRQ_BACKSTOP_US     2000            /* with the core's interrupt: a look anyway this often, should one be lost */
 #define GPU_PUSH_AGAIN_MS       16              /* a surface is pushed out of the cache again for a submission this long after the last (4 ms was 8 MB a submission, 2.4 GB/s on the home screen; 100 ms left a writer that does not say so stale for a tenth of a second, black or old blocks that flicker: one frame) */
 
 static IOLock * gGPULock;                       /* around everything that is the GPU's (hakios_gpu_...) */
@@ -283,6 +290,18 @@ static struct {
 	uint64_t making;                        /* ... and the time it took to make the others */
 	uint32_t shownWaits;                    /* submissions that waited for the display's copy of a surface they draw into */
 } gGPUStat;
+
+/* boot-arg gpu_wait=0: spin 200 us as before; 1 (default): sleep until the 3D core's interrupt wakes us; 2: sleep 200 us */
+static TUNABLE(uint32_t, gGPUWaitMode, "gpu_wait", 1);
+static TUNABLE(uint32_t, gGPUScanoutEv, "gpu_scanout_ev", 1);
+static uint32_t gScanoutEvWakes, gScanoutEvTimeouts;
+static int gGPUFenceEvent;
+
+extern "C" void
+hakios_gpu_irq_wake(void)
+{
+	thread_wakeup((event_t) &gGPUFenceEvent);
+}
 
 /*
  * Track which pid submitted each recent fence so repeated GPU hangs from an app/daemon can terminate the
@@ -399,15 +418,28 @@ gpuWait(uint32_t fence, uint64_t milliseconds)
 			if (iter != 0) {
 				gGPUStat.waits++;
 				gGPUStat.waiting += mach_absolute_time() - began;
+				hakios_gpu_noticed(fence);
 			}
 			return true;
 		}
 		if (mach_absolute_time() - began >= patience || gGPUReported) {
 			break;                  /* (a GPU that has stopped answering is not waited for again) */
 		}
-		const uint32_t askUs = iter < 8 ? 50 : iter < 16 ? 100 : GPU_ASK_AGAIN_US;
 		IOLockUnlock(gGPULock);
-		delay_for_interval(askUs, NSEC_PER_USEC);
+		if (gGPUWaitMode == 0) {
+			const uint32_t askUs = iter < 8 ? 50 : iter < 16 ? 100 : GPU_ASK_AGAIN_US;
+			delay_for_interval(askUs, NSEC_PER_USEC);
+		} else {
+			uint32_t waitUs = (gGPUWaitMode == 1 && hakios_gpu_irq_on()) ? GPU_IRQ_BACKSTOP_US :
+			    (iter < 8 ? 50 : iter < 16 ? 100 : GPU_ASK_AGAIN_US);
+			/* put the wait down before the look, so an interrupt in between is not lost */
+			assert_wait_timeout((event_t) &gGPUFenceEvent, THREAD_UNINT, waitUs, NSEC_PER_USEC);
+			if (hakios_gpu_done(fence)) {
+				clear_wait(current_thread(), THREAD_AWAKENED);
+			} else {
+				thread_block(THREAD_CONTINUE_NULL);
+			}
+		}
 		IOLockLock(gGPULock);
 	}
 	/*
@@ -1761,6 +1793,9 @@ HakiosGPUUserClient::surfaceBuffer(struct hakios_surface * request)
 	request->height = s->info.height;
 	request->pixelFormat = s->info.pixelFormat;
 	request->planes = s->info.planeCount;
+	request->compressed = s->compressed ? 1 : 0;
+	request->flagOffset = s->compressed ? s->ubwc.flag_offset : 0;
+	request->flagPitch = s->compressed ? s->ubwc.flag_pitch : 0;
 	if (request->handle == kHakiosDescribe) {
 		request->handle = 0;
 		memory->release();
@@ -1830,6 +1865,9 @@ HakiosGPUUserClient::clientSurfaceBuffer(MiniIOSurface * s, struct hakios_surfac
 	request->height = s->info.height;
 	request->pixelFormat = s->info.pixelFormat;
 	request->planes = s->info.planeCount;
+	request->compressed = 0;                /* (a program's own memory is never the screen's compressed surface) */
+	request->flagOffset = 0;
+	request->flagPitch = 0;
 	if (request->handle == kHakiosDescribe) {
 		request->handle = 0;
 		MiniIOSurfaceDrop(s);
@@ -2063,8 +2101,11 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 	 * lock let go meanwhile (MiniIOSurface shownReading). A copy takes some 10 ms at most; past GPU_SHOWN_WAIT_MS the
 	 * submission goes on all the same, as before.
 	 */
-	for (uint32_t waited = 0; waited < GPU_SHOWN_WAIT_MS * 10; waited++) {
-		bool reading = false;
+	uint64_t shownDeadline;
+	nanoseconds_to_absolutetime((uint64_t) GPU_SHOWN_WAIT_MS * NSEC_PER_MSEC, &shownDeadline);
+	shownDeadline += mach_absolute_time();
+	for (uint32_t waited = 0; gGPUScanoutEv != 0 ? mach_absolute_time() < shownDeadline : waited < GPU_SHOWN_WAIT_MS * 10; waited++) {
+		bool reading = false, held = false;
 
 		for (uint32_t i = 0; i < request->nr_bos && !reading; i++) {
 			struct gpu_buffer * b = buffer(bos[i].handle);
@@ -2078,6 +2119,32 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 		}
 		if (waited == 1) {
 			gGPUStat.shownWaits++;
+		}
+		if (gGPUScanoutEv != 0) {
+			__atomic_add_fetch(&hakios_scanout_waiters, 1, __ATOMIC_SEQ_CST);
+			assert_wait_deadline((event_t) &hakios_scanout_event, THREAD_UNINT, shownDeadline);
+			for (uint32_t i = 0; i < request->nr_bos && !held; i++) {
+				struct gpu_buffer * b = buffer(bos[i].handle);
+				uint32_t flags = bos[i].flags;
+
+				held = b != NULL && b->surface != NULL && b->surface->shownReading != 0 &&
+				    ((flags & MSM_SUBMIT_BO_WRITE) != 0 || (flags & (MSM_SUBMIT_BO_READ | MSM_SUBMIT_BO_WRITE)) == 0);
+			}
+			if (!held) {
+				clear_wait(current_thread(), THREAD_AWAKENED);
+				__atomic_sub_fetch(&hakios_scanout_waiters, 1, __ATOMIC_SEQ_CST);
+				break;
+			}
+			IOLockUnlock(gGPULock);
+			wait_result_t wr = thread_block(THREAD_CONTINUE_NULL);
+			__atomic_sub_fetch(&hakios_scanout_waiters, 1, __ATOMIC_SEQ_CST);
+			IOLockLock(gGPULock);
+			if (wr == THREAD_TIMED_OUT) {
+				gScanoutEvTimeouts++;
+				break;
+			}
+			gScanoutEvWakes++;
+			continue;
 		}
 		IOLockUnlock(gGPULock);
 		if (waited != 0) {
@@ -2251,6 +2318,7 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 			if (b->surface != NULL && ((flags & (MSM_SUBMIT_BO_WRITE | GPU_SUBMIT_BO_TRACK)) != 0 ||
 			    (flags & (MSM_SUBMIT_BO_READ | MSM_SUBMIT_BO_WRITE)) == 0)) {
 				b->surface->drawn = request->fence;
+				thread_wakeup((event_t) &hakios_surface_drawn_event);
 			}
 		}
 	}
@@ -2558,11 +2626,11 @@ HakiosGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
 		/* (the first few, and every refusal of the first forty: which surfaces a program could not have) */
 		if (said < 40 && (ret != kIOReturnSuccess || said < 12)) {
 			said++;
-			IOLog("HakiosGPU: surface %u%s for pid %d: %#x (%ux%u '%c%c%c%c', %u a row, offset %u, %llu bytes)\n",
+			IOLog("HakiosGPU: surface %u%s for pid %d: %#x (%ux%u '%c%c%c%c', %u a row, offset %u, %llu bytes, compressed %u)\n",
 			    r.surface.surface, asked == kHakiosDescribe ? " described" : "", proc_selfpid(), ret, r.surface.width,
 			    r.surface.height, (char) (r.surface.pixelFormat >> 24), (char) (r.surface.pixelFormat >> 16),
 			    (char) (r.surface.pixelFormat >> 8), (char) r.surface.pixelFormat, r.surface.rowBytes,
-			    r.surface.offset, r.surface.size);
+			    r.surface.offset, r.surface.size, r.surface.compressed);
 		}
 		break;
 	}

@@ -73,12 +73,18 @@ boot_predicate(void)
 			}
 		}
 	}
-	return terms.count != 0 ? [NSCompoundPredicate orPredicateWithSubpredicates:terms] : nil;
+	if (terms.count == 0) {
+		for (NSString *name in @[@"ReplayKitAngel", @"replayd", @"screenshotsyncd", @"videocodecd"])
+			[terms addObject:[NSPredicate predicateWithFormat:@"process CONTAINS %@", name]];
+		[terms addObject:[NSPredicate predicateWithFormat:@"process == 'backboardd' AND (eventMessage CONTAINS[c] 'virtual' OR eventMessage CONTAINS[c] 'vfb' OR eventMessage CONTAINS[c] 'capture' OR eventMessage CONTAINS[c] 'Fig' OR eventMessage CONTAINS[c] 'screen')"]];
+	}
+	return [NSCompoundPredicate orPredicateWithSubpredicates:terms];
 }
 
 int
 main(int argc, char **argv)
 {
+	setvbuf(stdout, NULL, _IOLBF, 0);
 	@autoreleasepool {
 		NSPredicate *predicate = nil;
 		NSDateFormatter *clock = [NSDateFormatter new];
@@ -88,7 +94,7 @@ main(int argc, char **argv)
 			if (predicate == nil) {
 				return 0;
 			}
-			if (freopen("/private/var/tmp/oslog-boot.txt", "a", stdout) == NULL) {
+			if (freopen("/dev/console", "a", stdout) == NULL) {
 				return 1;
 			}
 		} else if (argc > 1) {

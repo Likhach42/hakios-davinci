@@ -191,7 +191,25 @@ static bool voice_switch_wanted, voice_forced;
  * umi_ims=1           force IMS enabled for bring-up instead of /var/db/hakios-voice/ims-on.
  * umi_modem_ims=1     force IMS route B (modem IMS) for bring-up instead of /var/db/hakios-voice/modem-ims.
  */
+#include <sys/board/audio.h>
 #include <sys/board/umi_voice_audio_control.h>
+
+extern "C" void
+hakios_voice_call_volume_changed(void)
+{
+  uint32_t percent = 70, generation = 0;
+  bool muted = false;
+
+  if (!hakios_audio_call_volume(&percent, &muted, &generation)) return;
+  IOLockLock(bb_lock);
+  if (uva_control.active) {
+    uva_control.volume = percent;
+    uva_control.muted = muted ? 1u : 0u;
+    uva_control.volume_request++;
+    if (voice_switch_call) thread_call_enter(voice_switch_call);
+  }
+  IOLockUnlock(bb_lock);
+}
 
 static void
 voice_check_switch(thread_call_param_t, thread_call_param_t)
@@ -222,13 +240,24 @@ voice_schedule_switch(void)
 
 /* QMI VOICE all-call-status indication (0x2e): call state drives the Q6Voice worker. */
 static void
-voice_note_sdu(const uint8_t *p, uint32_t n)
+voice_note_sdu(uint8_t *p, uint32_t n)
 {
   if (!cbd_sdu_ok(p, n) || p[0] != CBQ_QMI_INDICATION || cbd_rd16(p + 3) != 0x002eu) return;
   uint32_t len = 0;
-  const uint8_t *calls = cbd_find(p, n, 0x01, &len);
+  uint8_t *calls = (uint8_t *)cbd_find(p, n, 0x01, &len);
   if (!calls || !len || len != 1u + 7u * calls[0]) return;
-  for (uint32_t i = 0; i < calls[0]; i++) uva_call_state(calls + 1u + i * 7u);
+  for (uint32_t i = 0; i < calls[0]; i++) {
+    uint8_t *entry = calls + 1u + i * 7u;
+    if (entry[2] == 2u) {
+      /* The modem labels VoLTE calls as VoIP (type 2); CommCenter/CallKit kept the call
+       * in Sending with type 2 on this stack. Present it as a voice call (type 0), the
+       * form that gave the working Active state and timer on CS. */
+      static uint32_t type2_fixed;
+      if (type2_fixed++ < 16u) BB_LOG("voice-audio: call %u type 2 -> 0 for the host\n", entry[0]);
+      entry[2] = 0u;
+    }
+    uva_call_state(entry);
+  }
 }
 
 #include <sys/board/bb_bridge.h>
