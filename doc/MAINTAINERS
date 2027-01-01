@@ -252,6 +252,7 @@ F:	boot/loader/mkboot.py
 F:	boot/loader/mkpayload.py
 F:	boot/loader/mkidentity.py
 F:	tools/identity.py
+F:	tools/screenshot.py
 T:	tests/image_test.py
 T:	tests/mkboot_test.py
 T:	tests/identity_test.py

@@ -4,6 +4,7 @@
 
 struct platform {
 	const char *name;
+	const char *description;         /* the board's human-readable name (Maker Model), for the banner */
 	uint64_t io_base, io_size;       /* one window covering the SoC peripherals */
 	uint64_t gic_dist, gic_redist;   /* GICv3 */
 	uint64_t gic_redist_size;        /* the redistributors' region, 0 = 1 MB (8 GICv3 frames of 128 KB) */
@@ -11,6 +12,7 @@ struct platform {
 	uint64_t uart;                   /* PL011, 0 if none */
 	uint64_t ufs;                    /* the UFS host controller's registers, 0 if the SoC file does not say */
 	uint32_t ufs_irq;                /* the UFS host controller's GIC SPI interrupt, 0 if not given */
+	uint64_t restart_reason;         /* physical address of the SoC's restart-reason word (Qualcomm IMEM 0x65c), 0 if none */
 	int psci_hvc;                    /* the firmware's power interface is called with HVC, not SMC */
 	int log_other_cpu;               /* keep notes in the log partition while a kernel starts on another core */
 	int uefi_charger;                /* the firmware has Qualcomm's charger protocols: the battery is read through them */

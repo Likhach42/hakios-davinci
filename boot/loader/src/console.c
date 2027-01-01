@@ -25,7 +25,7 @@ console_attribute(uint64_t attribute)
 }
 
 static void
-console_banner(void)
+console_banner(const char *board)
 {
 	if (ST->con_out != NULL && ST->con_out->clear_screen != NULL) {
 		ST->con_out->clear_screen(ST->con_out);
@@ -37,7 +37,7 @@ console_banner(void)
 	console_attribute(EFI_TEXT_ATTRIBUTE(EFI_TEXT_LIGHTCYAN, EFI_TEXT_BLACK));
 	print("+--------------------------------------------------+\n");
 	console_attribute(EFI_TEXT_ATTRIBUTE(EFI_TEXT_LIGHTGRAY, EFI_TEXT_BLACK));
-	print("  Open XNU boot environment  /  POCO X5 Pro\n\n");
+	print("  Open XNU boot environment  /  %s\n\n", board);
 }
 
 static void
@@ -77,6 +77,16 @@ print(const char *fmt, ...)
 }
 
 #define READ_SYSREG(name) ({ uint64_t _v; __asm__ volatile ("mrs %0, " #name : "=r" (_v)); _v; })
+
+static void
+delay_us(uint64_t us)
+{
+	uint64_t freq = READ_SYSREG(CNTFRQ_EL0);
+	uint64_t start = READ_SYSREG(CNTVCT_EL0);
+
+	while (READ_SYSREG(CNTVCT_EL0) - start < us * freq / 1000000ULL) {
+	}
+}
 
 /*
  * Write back and drop cached copies of a range. Required for memory the

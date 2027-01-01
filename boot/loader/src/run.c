@@ -12,7 +12,7 @@ entropy(uint8_t *out, unsigned length)
 	efi_rng *rng = NULL;
 	uint64_t state = READ_SYSREG(CNTVCT_EL0);
 
-	if (EFI_ERROR(BS->locate_protocol(&rng_guid, NULL, (void **)&rng)) || rng == NULL ||
+	if (win_uses_gap || EFI_ERROR(BS->locate_protocol(&rng_guid, NULL, (void **)&rng)) || rng == NULL ||
 	    EFI_ERROR(rng->get_rng(rng, NULL, length, out))) {
 		memset(out, 0, length);
 	}
@@ -109,9 +109,7 @@ show_boot_logo(const uint8_t *logo, uint32_t size)
 static int
 run_kernel(int have_checkpoint, uint64_t checkpoint)
 {
-	static uint8_t map_buf[65536] __attribute__((aligned(16)));    /* (read as efi_memory_descriptor) */
-	uint64_t map_size, map_key, desc_size;
-	uint32_t desc_ver;
+	uint64_t map_size, desc_size;
 	struct payload_info pi;
 
 	if (cores_left_on) {
@@ -126,6 +124,7 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	if (!have_checkpoint) {
 		checkpoint = pi.checkpoint;
 	}
+	hold_parse(pi.cmdline);
 	const uint8_t *kernel = pi.kernel;
 	const struct mach_header_64 *mh = (const struct mach_header_64 *)kernel;
 
@@ -232,7 +231,7 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	/* "bootcpu=N" among the kernel's arguments: run it on core N (see run_on_other_cpu) */
 	uint64_t this_mpidr = READ_SYSREG(MPIDR_EL1) & 0xFFFFFF, kernel_mpidr = this_mpidr;
 	/* "cpus=N" or "cpumask=M" there too: the kernel may have more cores than the one it starts on */
-	int more_cores = 0, battery_requested = 0, ufs_requested = 0;
+	int more_cores = 0, battery_requested = 0, charger_off = 0, ufs_requested = 0;
 	/* "torch=N" (not 0) there too: the phone's flashlight is the kernel's (bsd/dev/board/video/torch.c) */
 	int torch_requested = 0;
 	/* "cam=5" there too: the phone's wide camera is Darwin's (bsd/dev/board/media/camera.c) */
@@ -254,6 +253,8 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		more_cores |= (starts_with(c, "cpus=") || starts_with(c, "cpumask=")) && (c == pi.cmdline || c[-1] == ' ');
 		battery_requested |= starts_with(c, "battery=1") && (c == pi.cmdline || c[-1] == ' ') &&
 		    (c[9] == 0 || c[9] == ' ');
+		charger_off |= starts_with(c, "nocharger=1") && (c == pi.cmdline || c[-1] == ' ') &&
+		    (c[11] == 0 || c[11] == ' ');
 		torch_requested |= starts_with(c, "torch=") && (c == pi.cmdline || c[-1] == ' ') && c[6] >= '1' && c[6] <= '9';
 		camera_requested |= starts_with(c, "cam=5") && (c == pi.cmdline || c[-1] == ' ') && (c[5] == 0 || c[5] == ' ');
 		modem_requested |= starts_with(c, "modem=1") && (c == pi.cmdline || c[-1] == ' ') && (c[7] == 0 || c[7] == ' ');
@@ -296,6 +297,9 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		if (!modem_disabled && !modem_requested && uefi_fdt.has_modem) {
 			modem_requested = 1;
 		}
+	}
+	if (charger_off) {
+		battery_requested = 0;          /* (no UEFI charger protocols called: their firmware prints on the console; the kernel's QG reads the battery) */
 	}
 	if (battery_requested) {
 		charger_start();
@@ -605,9 +609,9 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	/* what iBoot takes from the factory configuration of a real phone; fixed size fields */
 	dt_prop_padded(&w, "serial-number", unit.serial, 32);
 	dt_prop_padded(&w, "mlb-serial-number", unit.mlb, 32);
-	dt_prop_padded(&w, "model-number", "MQAC2", 32);
+	dt_prop_padded(&w, "model-number", "MGLN3", 32);
 	dt_prop_padded(&w, "region-info", "LL/A", 32);
-	dt_prop_padded(&w, "regulatory-model-number", "A1865", 32);
+	dt_prop_padded(&w, "regulatory-model-number", "A2341", 32);
 	dt_prop_u32(&w, "#address-cells", 2);
 	dt_prop_u32(&w, "#size-cells", 2);
 
@@ -698,7 +702,7 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	 */
 	static const uint8_t no_behavior[16];
 	dt_prop_u64(&w, "unique-chip-id", unit.ecid);
-	dt_prop_u32(&w, "chip-id", 0x8015);
+	dt_prop_u32(&w, "chip-id", 0x8101);
 	dt_prop_u32(&w, "board-id", 0x06);
 	dt_prop(&w, "mac-address-wifi0", unit.wifi_address, sizeof(unit.wifi_address));
 	dt_prop(&w, "mac-address-bluetooth0", unit.bluetooth_address, sizeof(unit.bluetooth_address));
@@ -812,6 +816,26 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	dt_prop_u32(&w, "opposed-power-vol-buttons", 1);
 	dt_end(&w);
 
+	/*
+	 * The baseband node of the iPhone's device tree: MobileGestalt answers HasBaseband and
+	 * cellular-data from it (without it Darwin takes the phone for one with no modem).
+	 * No driver of ours matches it; the modem is the kernel's (bsd/dev/board/mpss.c).
+	 */
+	dt_begin(&w, "baseband");
+	dt_prop_str(&w, "compatible", "baseband,n41");
+	dt_prop_str(&w, "device_type", "baseband");
+	dt_prop_u32(&w, "class", 3);
+	dt_prop_u32(&w, "default-options", 4);
+	dt_prop_u32(&w, "imeisv", 0x37);
+	dt_prop_u32(&w, "backpowering-pin-count", 0);
+	dt_prop_u32(&w, "backpowering-alias-count", 1);
+	dt_prop_str(&w, "backpowering-alias0", "function-coredump");
+	{
+		const uint32_t bb_config[10] = { 250, 500, 0, 1000, 100, 100, 0, 0, 0, 100 };
+		dt_prop(&w, "config", bb_config, sizeof(bb_config));
+	}
+	dt_end(&w);
+
 	/* IOKit publishes its NVRAM object on this node; without it IOKit asserts. */
 	dt_begin(&w, "options");
 	dt_end(&w);
@@ -902,8 +926,20 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		dt_prop_u32(&w, "camera-rear", 1);
 		dt_end(&w);
 	}
+	{
+		const uint32_t bb_cfg[10] = { 250, 500, 0, 1000, 100, 100, 0, 0, 0, 100 };
+		dt_begin(&w, "baseband");
+		dt_prop_str(&w, "compatible", "baseband,n41");
+		dt_prop_str(&w, "device_type", "baseband");
+		dt_prop_u32(&w, "class", 3);
+		dt_prop_u32(&w, "default-options", 4);
+		dt_prop_u32(&w, "imeisv", 0x37);
+		dt_prop(&w, "config", bb_cfg, sizeof(bb_cfg));
+		dt_end(&w);
+	}
 	dt_begin(&w, "gic");
 	dt_prop_str(&w, "device_type", "interrupt-controller");
+	dt_prop_str(&w, "interrupt-controller", "master");
 	dt_prop_str(&w, "compatible", "arm,gic-v3");
 	uint64_t gic_reg[4] = { plat->gic_dist - plat->io_base, 0x10000, plat->gic_redist - plat->io_base,
 	    plat->gic_redist_size ? plat->gic_redist_size : 0x100000 };
@@ -911,6 +947,11 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	if (plat->gic_redist_stride != 0) {
 		dt_prop_u64(&w, "redistributor-stride", plat->gic_redist_stride);
 	}
+	dt_end(&w);
+	dt_begin(&w, "timer");
+	dt_prop_str(&w, "device_type", "timer");
+	uint64_t timer_reg[2] = { plat->gic_dist - plat->io_base, 0x1000 };
+	dt_prop(&w, "reg", timer_reg, sizeof(timer_reg));
 	dt_end(&w);
 	if (plat->uart != 0) {
 		dt_begin(&w, "uart0");
@@ -952,18 +993,31 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	/* From here on the kernel feeds the watchdog (boot-arg hv_wdt_pet, see loader_return.c in XNU). */
 	wdt_set_ms(60000);
 
+	if (checkpoint == 901) {
+		print("STAGE 901: before loader_save_ctx\n");
+		hold_forever();
+	}
 	/* --- hand off (UEFI is left resident, see loader_save_ctx) ------------ */
 	if (loader_save_ctx() == 0) {
+		if (checkpoint == 902) {
+			print("STAGE 902: after loader_save_ctx\n");
+			hold_forever();
+		}
 		/*
 		 * On real hardware (under the Qualcomm hypervisor) dirty data-cache
 		 * lines do not survive the MMU-off round trip. UEFI stays resident,
 		 * so everything it owns must be written back to RAM first: clean
 		 * every allocated region in the memory map, then this stack again.
 		 */
-		map_size = sizeof(map_buf);
-		if (!EFI_ERROR(BS->get_memory_map(&map_size, map_buf, &map_key, &desc_size, &desc_ver))) {
+		map_size = boot_map_size;
+		desc_size = boot_desc_size;
+		if (checkpoint == 911) {
+			print("STAGE 911: after get_memory_map (snapshot, %x, %x descriptors)\n", map_size, desc_size ? map_size / desc_size : 0);
+			hold_forever();
+		}
+		if (map_size != 0 && !skip_map_clean) {
 			for (uint64_t off = 0; off < map_size; off += desc_size) {
-				efi_memory_descriptor *d = (efi_memory_descriptor *)(map_buf + off);
+				efi_memory_descriptor *d = (efi_memory_descriptor *)(boot_map + off);
 				/* loader/boot-services/runtime code and data, ACPI tables; XNU's own window is handled below */
 				if (d->phys_start >= win_base && d->phys_start < win_base + win_size) {
 					continue;
@@ -973,9 +1027,21 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 				}
 			}
 		}
+		if (checkpoint == 912) {
+			print("STAGE 912: after memory-map cache clean\n");
+			hold_forever();
+		}
 		uint64_t sp_now = (uint64_t)(uintptr_t)__builtin_frame_address(0);
-		clean_dcache(sp_now - 0x2000, sp_now + 0x2000);
+		clean_mapped_dcache(sp_now - 0x2000, sp_now + 0x2000);
+		if (checkpoint == 913) {
+			print("STAGE 913: after stack cache clean\n");
+			hold_forever();
+		}
 		flush_dcache(phys_base, top);
+		if (checkpoint == 914) {
+			print("STAGE 914: after kernel window flush (%x..%x)\n", phys_base, top);
+			hold_forever();
+		}
 		if (checkpoint == CHECKPOINT_SELFTEST) {
 			/* Do not enter the kernel at all: exercise only the return path. */
 			jump_to_kernel((uint64_t)(uintptr_t)&loader_return_stub, 0);
@@ -1013,6 +1079,10 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		}
 	}
 
+	if (checkpoint == 904) {
+		print("STAGE 904: returned to C\n");
+		hold_forever();
+	}
 	/* --- the kernel came back ------------------------------------------- */
 	touch_uefi_stop();
 	wdt_set_ms(WDT_BITE_MS);
@@ -1037,7 +1107,7 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 			if (state == 1 || state == PSCI_NOT_SUPPORTED) {
 				break;
 			}
-			BS->stall(1000);
+			delay_us(1000);
 		}
 		if (state != 1 && state != PSCI_NOT_SUPPORTED) {
 			print("THE KERNEL LEFT ITS OWN CORE %x RUNNING (the firmware says %d): restart before running another\n",
@@ -1118,5 +1188,13 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 #undef KERNEL_WORDS
 #undef IN_RAM
 	write_logs(klog, klog_len);
+	if (klog != NULL && klog_len != 0) {
+		uint64_t start = klog_len > 3000 ? klog_len - 3000 : 0;
+		print("\n== KERNEL LOG TAIL (%d of %d bytes) ==\n", klog_len - start, klog_len);
+		for (uint64_t i = start; i < klog_len; i++) {
+			put_char(klog[i]);
+		}
+		print("\n== END OF KERNEL LOG ==\n");
+	}
 	return 1;
 }

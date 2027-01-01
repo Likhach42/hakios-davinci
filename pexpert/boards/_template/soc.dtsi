@@ -223,6 +223,7 @@
 		cores = <8>;                    // the cpu@ nodes
 		core-shift = <8>;               // where the core's number is in its reg: 8 for 0x000, 0x100 ..., 0 for 0, 1 ...
 		small-cores = <0x0f>;           // optional: a bit for each core of the lowest capacity-dmips-mhz
+		restart-reason = <0x00000000>;  // optional: physical address of the SoC's restart-reason word (Qualcomm IMEM 0x65c)
 		psci = "smc";                   // the psci node's method: "smc" or "hvc"
 		timeout-scale = <20>;           // optional: how many times longer the kernel waits for a lock; for emulators
 	};

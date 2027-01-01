@@ -31,6 +31,7 @@ dsu_command(char *cmd)
 	uint8_t *dest;
 
 	log_len = 0;
+	kernel_part_len = 0;
 	/*
 	 * (the storage only through UEFI's own transfer list, as the block service and the log's writer use it: a read
 	 * rings the controller's doorbell too, and after a run whose list could not be put back that slot is the kernel's)
@@ -81,6 +82,7 @@ dsu_command(char *cmd)
 		return;
 	}
 	log_len = 0;
+	kernel_part_len = 0;
 	dest = (uint8_t *)(win_base + RESIDENT_RD_OFFSET);
 	t0 = READ_SYSREG(CNTVCT_EL0);
 	for (unsigned x = 0; x < dsu_extents && got < want; x++) {

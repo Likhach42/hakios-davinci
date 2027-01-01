@@ -42,6 +42,7 @@ as when it was one file.
 | `src/return.c` | The reset, the way back from the kernel, the jump into it. |
 | `src/othercore.c` | The kernel on another core: the stub it starts in, its log read while it runs. |
 | `src/charger.c` | The battery, read through the firmware's charger protocols. |
+| `src/charger_mode.c` | Offline charging animation on a cold boot from a charger plug, or `charger_anim=1` to force once; exits to normal boot after `charger_anim_sec` seconds or on cable unplug. |
 | `src/touch_uefi.c` | Universal UEFI pointer (`EFI_ABSOLUTE_POINTER_PROTOCOL`) fallback when no native DT touch driver answers. |
 | `src/ufs_survey.c` | `ufs=1`: what the phone's storage holds, read only. |
 | `src/block_page.h` | The page through which the kernel asks for the storage's blocks, as both sides lay it out. |
@@ -54,7 +55,7 @@ as when it was one file.
 | `src/charger_start.c` | The firmware's charger protocols found, the first reading (`charger.c` reads). |
 | `src/othercore_start.c` | The kernel on another core: started through the firmware's power interface, watched. |
 | `src/watchdog.c` | The hypervisor's watchdog. |
-| `src/exception.c` | A fault of the loader into the log instead of onto the screen. |
+| `src/exception.c` | A fault of the loader into the log instead of onto the screen; with no kernel running it reboots into ABL bootloader fastboot. |
 | `src/payload.c` | The payload: kernel, images and boot arguments, found and taken apart. |
 | `src/uefi_fdt.c` | Live UEFI `EFI_DTB_GUID` flattened device tree parser and runtime `darwin-board 1` / `struct platform` synthesizer. |
 | `src/board_given.c` | Runtime board selection from payload `"board"` (`tools/boarddata.py`), built-in `platforms[]`, or live UEFI FDT. |
@@ -63,7 +64,8 @@ as when it was one file.
 | `src/window.c` | The kernel's memory: the firmware's map and the block chosen from it. |
 | `src/pac.c` | Pointer authentication of the kernel image: keys, and the image's pointers signed. |
 | `src/run.c` | The kernel loaded, given its device tree and boot arguments, and run. |
-| `src/usb.c` | The USB command channel: a small server of the fastboot protocol. |
+| `src/usb_dwc3.c` | Polled DWC3 USB device controller for the Qualcomm UEFI fallback path. |
+| `src/usb.c` | The USB command channel: a small server of the fastboot protocol. A stuck transfer times out and the gadget is restarted. |
 | `src/dsu_write.c` | The system image written through its extents, and nowhere else. |
 | `src/dsu.c` | The Darwin system image as an Android DSU image ("oem dsu"). |
 | `src/download.c` | Where a download over USB goes, and how much of it fits. |

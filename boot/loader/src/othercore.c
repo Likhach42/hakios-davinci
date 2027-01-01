@@ -267,8 +267,10 @@ struct kernel_live {
 #define KERNEL_LIVE_MAGIC3      0x334556494c554e58ULL
 #define KERNEL_LIVE_MAGIC4      0x344556494c554e58ULL
 
-/* the geometry of the frame "oem screenshot" staged last, which "getvar screen" gives from then on (0: none staged) */
+/* the geometry of the frame "oem screenshot" staged last, which "getvar screen" gives from then on (0: none staged),
+ * and what get_staged gets ("bmp": a BMP file, "raw": 4-byte BGRx pixels), which "getvar screenshot" gives */
 static uint64_t shot_width, shot_height, shot_stride;
+static const char *shot_kind = "raw";
 
 /*
  * Battery state shared with XNU.  Qualcomm's charger firmware remains a UEFI
@@ -305,13 +307,14 @@ struct loader_battery {
  * voltage (mV), [5] temperature (C). `rest` is oversized on purpose so a firmware that writes
  * more than the fields we name cannot smash the stack.
  */
+/* 40 bytes as passed by QcomChargerApp (memset 0x28): SOC % at +8 and voltage mV at +16 confirmed by the app's format string */
 struct qcom_battery_status {
-	uint32_t status0, status1;
-	int32_t state_of_charge;
-	int32_t charge_current_ma;
-	int32_t battery_voltage_mv;
-	int32_t battery_temperature_c;
-	uint32_t rest[26];
+	uint32_t status0, status1;             /* +0 flags/pad, +4 VbatThresholdForDisp (mV, default 3700) */
+	int32_t state_of_charge;               /* +8 CurrSoc, percent */
+	int32_t charge_current_ma;             /* +12 (checked against plausible range before use) */
+	int32_t battery_voltage_mv;            /* +16 BatteryVolt, mV */
+	int32_t battery_temperature_c;         /* +20 (checked against plausible range before use) */
+	uint32_t rest[5];                      /* +24..+36 (40 bytes total) */
 };
 
 static struct loader_battery charger_shared __attribute__((aligned(0x2000))) = {
@@ -448,8 +451,11 @@ compose_live_log(const struct kernel_live *live, uint64_t slide)
 			    secondary_probe[5], secondary_probe[6]);
 		}
 	}
-	compose_logs(NULL, 0);
-	n = staged_len;
+	/* Loader's log from the start, then this live kernel's log right after it (not an older
+	 * saved kernel part in between). */
+	memcpy(out_buf, log_buf, log_len);
+	n = log_len;
+	kernel_part_at = n;
 #define PUT(from, size) do { \
 	uint64_t take = (size); \
 	if (n >= room) { \
@@ -473,5 +479,7 @@ compose_live_log(const struct kernel_live *live, uint64_t slide)
 		PUT(log + live->log_head, ring_at);
 	}
 #undef PUT
+	kernel_part_len = n - kernel_part_at;
+	staged_data = out_buf;
 	staged_len = n;
 }

@@ -198,6 +198,7 @@
 		                                // window's start; settle both against the loader's log before trusting them.
 		gic-dist = <0x17a00000>;        // the arm,gic-v3 node's reg: its first entry
 		gic-redist = <0x17a60000>;      // ... its second
+		restart-reason = <0x146aa65c>;  // the SoC's restart-reason word (Qualcomm IMEM 0x65c), written before reboot
 		ufs = <0x01d84000>;             // optional: the UFS host controller (the ufshc node's reg "ufs_mem"), for the
 		                                // loader's and the kernel's own requests to the storage (ufs_native=)
 		psci = "smc";                   // the psci node's method: "smc" or "hvc"
