@@ -1,0 +1,89 @@
+/dts-v1/;
+
+// Xiaomi Mi 9T (davinci, SM7150). First HXNU port of the davinci package.
+// Values are carried over from the working davinci branch; drivers/peripherals that
+// are not in this tree yet are listed in README.md and enabled one by one.
+/ {
+	name = "davinci";
+	description = "Xiaomi Mi 9T";
+	soc = "sm7150";
+
+	// Boot features that the new tree already provides for this board.
+	features = "adsp", "battery-uefi", "buttons-pmic", "cpufreq-epss", "display-scan";
+
+	uefi {
+		fd-base = <0x9FC00000>;
+		fd-size = <0x00300000>;
+	};
+
+	// The firmware's framebuffer, cont_splash_region@9c000000 (23 MiB).
+	screen {
+		statusbar-leading-shift = <0>;
+		flip-region = <0x1700000>;
+	};
+
+	// Framebuffer reported by the UEFI: 1080 x 2340 at 0x9c000000.
+	loader {
+		fb-base = <0x9c000000>;
+		uefi-charger;
+	};
+
+	// qcom,mdss_dsi_ss_fhd_ea_f10_cmd
+	backlight {
+		type = "dcs";
+		panel-mode = "command";
+		min = <2>;
+		max = <2047>;
+		bytes = <2>;
+		byte-order = "msb-first";
+	};
+
+	// PM6150 power-on block and the PM6150L volume-up GPIO.
+	buttons {
+		pon = <0x008>;
+		pon-name = "the PM6150's power-on block";
+		volume-up = <0x4c1>;
+		volume-up-name = "GPIO2 of the PM6150L";
+	};
+
+	// Goodix GT9886 on i2c7 (gpio6/gpio7, reset gpio8, interrupt gpio9).
+	// The new tree's touch-goodix driver is the SPI variant for now; the I2C driver is ported later.
+	touch-i2c {
+		sda = <6>;
+		scl = <7>;
+		interrupt = <9>;
+		reset = <8>;
+		address = <0x5d>;
+		contacts = <10>;
+		coordinates = <1079 2339>;
+		analog-supply = "ldoc6";
+		analog-millivolts = <3000>;
+	};
+
+	// PM6150's RTC.
+	rtc {
+		peripheral = <0x060>;
+		name = "the PM6150's RTC";
+	};
+
+	// The port's partition on the phone's storage.
+	storage {
+		type-guid = "7c3457ef-0000-11aa-aa11-00306543ecac";
+		unique-guid = "fd6854ad-24aa-4fc3-94fe-290116858d68";
+		first-lba = <12683259>;
+		last-lba = <15304698>;
+		write-first = <1179648>;
+	};
+
+	// ARM/OSM thermal policy (little, big).
+	thermal {
+		floor-mhz = <1000 1200>;
+	};
+
+	// ADSP firmware and reserved memory.
+	adsp {
+		firmware = "fw";
+		memory = <0x95700000>;
+		memory-size = <0x02600000>;
+	};
+};
