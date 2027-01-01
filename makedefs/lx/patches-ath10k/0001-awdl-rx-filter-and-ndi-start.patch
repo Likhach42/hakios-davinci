@@ -1,0 +1,386 @@
+--- a/mac.c	2026-06-27 13:07:41.000000000 +0300
++++ b/mac.c	2026-12-29 22:15:22.190643580 +0300
+@@ -4090,7 +4090,8 @@
+ 		}
+ 	}
+ 
+-	if (!noque_offchan && info->flags & IEEE80211_TX_CTL_TX_OFFCHAN) {
++	if (!noque_offchan && info->flags & IEEE80211_TX_CTL_TX_OFFCHAN &&
++	    txpath != ATH10K_MAC_TX_WMI_MGMT) {
+ 		if (!ath10k_mac_tx_frm_has_freq(ar)) {
+ 			ath10k_dbg(ar, ATH10K_DBG_MAC, "mac queued offchannel skb %p len %d\n",
+ 				   skb, skb->len);
+@@ -9468,6 +9469,323 @@
+ 	mutex_unlock(&ar->conf_mutex);
+ 	return ret;
+ }
++
++
++/* DARWIN: arm/clear a MAC address in the firmware RX filter (WMI_VDEV_ADD_MAC_ADDR_TO_RX_FILTER).
++ * Used by the AWDL engine so that frames for awdl0's MAC (and multicast AWDL Action frames)
++ * reach the host while the station vdev is up. */
++static int
++ath10k_darwin_rx_filter_vdev(struct ath10k *ar, u32 vdev_id, const u8 mac[6], u16 freq, int enable)
++{
++	struct sk_buff *skb;
++	struct wmi_tlv *tlv;
++	__le32 *q;
++	int ret;
++
++	skb = ath10k_wmi_alloc_skb(ar, sizeof(*tlv) + 24);
++	if (!skb)
++		return -ENOMEM;
++	tlv = (void *)skb->data;
++	tlv->len = __cpu_to_le16(24);
++	tlv->tag = __cpu_to_le16(617);	/* WMI_TLV_TAG_STRUCT_VDEV_ADD_MAC_ADDR_TO_RX_FILTER_CMD */
++	q = (__le32 *)tlv->value;
++	q[0] = __cpu_to_le32(vdev_id);
++	q[1] = __cpu_to_le32(enable ? 1U : 0U);
++	q[2] = __cpu_to_le32((u32)mac[0] | ((u32)mac[1] << 8) | ((u32)mac[2] << 16) | ((u32)mac[3] << 24));
++	q[3] = __cpu_to_le32((u32)mac[4] | ((u32)mac[5] << 8));
++	q[4] = __cpu_to_le32(freq);
++	ret = ath10k_wmi_cmd_send(ar, skb, 0x501b);	/* WMI_VDEV_ADD_MAC_ADDR_TO_RX_FILTER_CMDID */
++	ath10k_info(ar, "darwin rx filter vdev %u mac %02x:%02x:%02x:%02x:%02x:%02x freq %u en %d: %d\n",
++		    vdev_id, mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], freq, enable ? 1 : 0, ret);
++	return ret;
++}
++
++int
++ath10k_darwin_rx_filter(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
++			const u8 mac[6], u16 freq, int enable)
++{
++	struct ath10k *ar = hw->priv;
++	struct ath10k_vif *arvif = (void *)vif->drv_priv;
++
++	if (!ar || !vif)
++		return -EINVAL;
++	return ath10k_darwin_rx_filter_vdev(ar, arvif->vdev_id, mac, freq, enable);
++}
++
++int
++ath10k_darwin_ndi_start(struct ieee80211_hw *hw, const u8 awdl_mac[6], u16 freq)
++{
++	struct ath10k *ar = hw->priv;
++	struct ieee80211_channel *channel;
++	struct cfg80211_chan_def chandef;
++	struct wmi_vdev_start_request_arg arg = {};
++	u8 ndi_mac[6];
++	int vdev_id, ret;
++
++	if (!ar || !ar->running_fw)
++		return -ENODEV;
++	mutex_lock(&ar->conf_mutex);
++	if (ar->free_vdev_map == 0) {
++		mutex_unlock(&ar->conf_mutex);
++		return -ENOMEM;
++	}
++	vdev_id = __ffs64(ar->free_vdev_map);
++	channel = ieee80211_get_channel(ar->hw->wiphy, freq);
++	if (!channel) {
++		mutex_unlock(&ar->conf_mutex);
++		return -EINVAL;
++	}
++	memcpy(ndi_mac, awdl_mac, 6);
++	ndi_mac[0] = (ndi_mac[0] | 0x02) & 0xfe;
++	ndi_mac[4] ^= 0x80;
++
++	ret = ath10k_wmi_vdev_create(ar, vdev_id, (enum wmi_vdev_type)7, 0, ndi_mac);
++	ath10k_info(ar, "darwin NDI vdev %d create (type 7): %d\n", vdev_id, ret);
++	if (ret) goto out_unlock;
++	ar->free_vdev_map &= ~(1LL << vdev_id);
++
++	ret = ath10k_peer_create(ar, NULL, NULL, vdev_id, ndi_mac, WMI_PEER_TYPE_DEFAULT);
++	ath10k_info(ar, "darwin NDI vdev %d self-peer default: %d\n", vdev_id, ret);
++	if (ret) {
++		ret = ath10k_peer_create(ar, NULL, NULL, vdev_id, ndi_mac, (enum wmi_peer_type)4);
++		ath10k_info(ar, "darwin NDI vdev %d self-peer nan-data: %d\n", vdev_id, ret);
++	}
++
++	memset(&chandef, 0, sizeof(chandef));
++	chandef.chan = channel;
++	chandef.width = NL80211_CHAN_WIDTH_20_NOHT;
++	chandef.center_freq1 = freq;
++	arg.vdev_id = vdev_id;
++	arg.bcn_intval = 100;
++	arg.dtim_period = 2;
++	arg.channel.freq = freq;
++	arg.channel.band_center_freq1 = freq;
++	arg.channel.mode = (enum wmi_phy_mode)8; /* MODE_11AC_VHT20, qcacld NDI profile 11ac */
++	arg.channel.chan_radar = !!(channel->flags & IEEE80211_CHAN_RADAR);
++	arg.channel.min_power = 0;
++	arg.channel.max_power = channel->max_power * 2;
++	arg.channel.max_reg_power = channel->max_reg_power * 2;
++	arg.channel.max_antenna_gain = channel->max_antenna_gain;
++	reinit_completion(&ar->vdev_setup_done);
++	reinit_completion(&ar->vdev_delete_done);
++	ret = ath10k_wmi_vdev_start(ar, &arg);
++	ath10k_info(ar, "darwin NDI vdev %d start: %d\n", vdev_id, ret);
++	if (!ret) {
++		ret = ath10k_vdev_setup_sync(ar);
++		ath10k_info(ar, "darwin NDI vdev %d setup sync: %d\n", vdev_id, ret);
++	}
++	if (!ret) {
++		/* Install a minimal beacon template before VDEV_UP (qcacld start-BSS does this). */
++		u8 bcn[128];
++		static const u8 bcast_addr[6] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
++		u8 *q = bcn;
++		struct sk_buff *bskb;
++		u32 tim_off;
++
++		memset(bcn, 0, sizeof(bcn));
++		*q++ = 0x80; *q++ = 0x00; *q++ = 0; *q++ = 0;
++		memcpy(q, bcast_addr, 6); q += 6;
++		memcpy(q, ndi_mac, 6); q += 6;
++		memcpy(q, ndi_mac, 6); q += 6;
++		*q++ = 0; *q++ = 0;
++		memset(q, 0, 8); q += 8;		/* timestamp */
++		*q++ = 100; *q++ = 0;			/* beacon interval 100 */
++		*q++ = 0x01; *q++ = 0x00;		/* capability ESS */
++		*q++ = 0; *q++ = 0;			/* SSID (len 0) */
++		*q++ = 1; *q++ = 8; *q++ = 0x82; *q++ = 0x84; *q++ = 0x8b;
++		*q++ = 0x96; *q++ = 0x0c; *q++ = 0x12; *q++ = 0x18; *q++ = 0x24;
++		tim_off = (u32)(q - bcn);
++		*q++ = 5; *q++ = 4; *q++ = 0; *q++ = 2; *q++ = 1; *q++ = 0; /* TIM */
++		bskb = dev_alloc_skb((unsigned)(q - bcn));
++		if (bskb != NULL) {
++			unsigned char *d = skb_put(bskb, (unsigned)(q - bcn));
++			memcpy(d, bcn, (size_t)(q - bcn));
++			ret = ath10k_wmi_bcn_tmpl(ar, vdev_id, tim_off, bskb, 0, 0, NULL, 0);
++			dev_kfree_skb(bskb);
++			ath10k_info(ar, "darwin NDI vdev %d bcn_tmpl: %d\n", vdev_id, ret);
++		}
++	}
++	if (!ret) {
++		u32 pval = 0;
++		ret = ath10k_wmi_vdev_set_param(ar, vdev_id, ar->wmi.vdev_param->protection_mode, pval);
++		ath10k_info(ar, "darwin NDI vdev %d protection_mode=0: %d\n", vdev_id, ret);
++	}
++	if (!ret) {
++		ret = ath10k_darwin_rx_filter_vdev(ar, vdev_id, awdl_mac, freq, 1);
++		ath10k_info(ar, "darwin NDI vdev %d rxfilter awdl: %d\n", vdev_id, ret);
++	}
++out_unlock:
++	mutex_unlock(&ar->conf_mutex);
++	return ret;
++}
++
++int
++ath10k_darwin_promisc(struct ieee80211_hw *hw, int enable)
++{
++	struct ath10k *ar = hw->priv;
++	struct sk_buff *skb;
++	struct wmi_tlv *tlv;
++	__le32 *q;
++	int ret;
++
++	skb = ath10k_wmi_alloc_skb(ar, sizeof(*tlv) + 8);
++	if (!skb)
++		return -ENOMEM;
++	tlv = (void *)skb->data;
++	tlv->len = __cpu_to_le16(8);
++	tlv->tag = __cpu_to_le16(0x2ba);	/* WMI_TLV_TAG_STRUCT_PDEV_SET_RX_FILTER_PROMISCUOUS_CMD */
++	q = (__le32 *)tlv->value;
++	q[0] = __cpu_to_le32(0);		/* pdev_id 0 */
++	q[1] = __cpu_to_le32(enable ? 1U : 0U);
++	ret = ath10k_wmi_cmd_send(ar, skb, 0x4033);	/* WMI_PDEV_SET_RX_FILTER_PROMISCUOUS_CMDID */
++	ath10k_info(ar, "darwin pdev rx promiscuous en %d: %d\n", enable ? 1 : 0, ret);
++	return ret;
++}
++
++int
++ath10k_darwin_monitor_start(struct ieee80211_hw *hw, u16 freq)
++{
++	struct ath10k *ar = hw->priv;
++	struct ieee80211_channel *channel;
++	struct cfg80211_chan_def chandef;
++	struct wmi_vdev_start_request_arg arg = {};
++	int vdev_id, ret;
++
++	if (!ar || !ar->running_fw)
++		return -ENODEV;
++
++	mutex_lock(&ar->conf_mutex);
++	if (ar->monitor_started) {
++		mutex_unlock(&ar->conf_mutex);
++		return 0;
++	}
++	channel = ieee80211_get_channel(ar->hw->wiphy, freq);
++	if (!channel) {
++		mutex_unlock(&ar->conf_mutex);
++		return -EINVAL;
++	}
++	memset(&chandef, 0, sizeof(chandef));
++	chandef.chan = channel;
++	chandef.width = NL80211_CHAN_WIDTH_20_NOHT;
++	chandef.center_freq1 = freq;
++	chandef.center_freq2 = 0;
++
++	/* Keep a second active vdev (station, started but not up) so the monitor
++	 * vdev is never a lone interface.  Do NOT vdev_up the station without
++	 * association: that crashed wlan_process. */
++	{
++		struct ath10k_vif *arvif;
++		struct cfg80211_chan_def sta_def = chandef;
++
++		list_for_each_entry(arvif, &ar->arvifs, list) {
++			if (arvif->vif && arvif->vif->type == NL80211_IFTYPE_STATION && !arvif->is_started) {
++				ret = ath10k_vdev_start(arvif, &sta_def);
++				if (ret) {
++					ath10k_warn(ar, "darwin station vdev %u start-only failed: %d\n", arvif->vdev_id, ret);
++				} else {
++					arvif->is_started = true;
++					ath10k_info(ar, "darwin station vdev %u started (not up) on %u MHz\n", arvif->vdev_id, freq);
++				}
++			}
++		}
++	}
++
++	ret = ath10k_monitor_vdev_create(ar);
++	if (ret) {
++		ath10k_warn(ar, "darwin monitor create failed: %d\n", ret);
++		mutex_unlock(&ar->conf_mutex);
++		return ret;
++	}
++	vdev_id = ar->monitor_vdev_id;
++	arg.vdev_id = vdev_id;
++	arg.channel.freq = freq;
++	arg.channel.band_center_freq1 = freq;
++	arg.channel.band_center_freq2 = 0;
++	arg.channel.mode = chan_to_phymode(&chandef);
++	arg.channel.chan_radar = !!(channel->flags & IEEE80211_CHAN_RADAR);
++	arg.channel.min_power = 0;
++	arg.channel.max_power = channel->max_power * 2;
++	arg.channel.max_reg_power = channel->max_reg_power * 2;
++	arg.channel.max_antenna_gain = channel->max_antenna_gain;
++	reinit_completion(&ar->vdev_setup_done);
++	reinit_completion(&ar->vdev_delete_done);
++	ret = ath10k_wmi_vdev_start(ar, &arg);
++	if (ret) {
++		ath10k_warn(ar, "darwin monitor vdev %d start cmd failed: %d\n", vdev_id, ret);
++		ath10k_monitor_vdev_delete(ar);
++		mutex_unlock(&ar->conf_mutex);
++		return ret;
++	}
++	ret = ath10k_vdev_setup_sync(ar);
++	if (ret) {
++		ath10k_warn(ar, "darwin monitor vdev %d setup sync failed: %d\n", vdev_id, ret);
++		ath10k_monitor_vdev_delete(ar);
++		mutex_unlock(&ar->conf_mutex);
++		return ret;
++	}
++	ret = ath10k_wmi_vdev_up(ar, vdev_id, 0, ar->mac_addr);
++	if (ret) {
++		ath10k_warn(ar, "darwin monitor vdev %d up failed: %d\n", vdev_id, ret);
++		ath10k_wmi_vdev_stop(ar, vdev_id);
++		ath10k_monitor_vdev_delete(ar);
++		mutex_unlock(&ar->conf_mutex);
++		return ret;
++	}
++	ar->monitor_vdev_id = vdev_id;
++	ar->monitor_started = true;
++	ath10k_info(ar, "darwin monitor vdev %d started on %u MHz\n", vdev_id, freq);
++	mutex_unlock(&ar->conf_mutex);
++	return 0;
++}
++
++int
++ath10k_darwin_monitor_stop(struct ieee80211_hw *hw)
++{
++	struct ath10k *ar = hw->priv;
++	int ret = 0;
++
++	if (!ar)
++		return -ENODEV;
++	mutex_lock(&ar->conf_mutex);
++	if (ar->monitor_started)
++		ret = ath10k_monitor_stop(ar);
++	mutex_unlock(&ar->conf_mutex);
++	return ret;
++}
++
++int
++ath10k_darwin_station_start(struct ieee80211_hw *hw, struct ieee80211_vif *vif, u16 freq)
++{
++	struct ath10k *ar = hw->priv;
++	struct ath10k_vif *arvif = (void *)vif->drv_priv;
++	struct ieee80211_channel *channel;
++	struct cfg80211_chan_def chandef;
++	int ret;
++
++	if (!ar || !vif)
++		return -EINVAL;
++	mutex_lock(&ar->conf_mutex);
++	if (arvif->is_started) {
++		mutex_unlock(&ar->conf_mutex);
++		return 0;
++	}
++	channel = ieee80211_get_channel(ar->hw->wiphy, freq);
++	if (!channel) {
++		mutex_unlock(&ar->conf_mutex);
++		return -EINVAL;
++	}
++	memset(&chandef, 0, sizeof(chandef));
++	chandef.chan = channel;
++	chandef.width = NL80211_CHAN_WIDTH_20_NOHT;
++	chandef.center_freq1 = freq;
++	ret = ath10k_vdev_start(arvif, &chandef);
++	if (ret == 0) {
++		arvif->is_started = true;
++		ath10k_info(ar, "darwin vif %u started on %u MHz (no up)\n", arvif->vdev_id, freq);
++	}
++	mutex_unlock(&ar->conf_mutex);
++	return ret;
++}
+ 
+ static const struct ieee80211_ops ath10k_ops = {
+ 	.tx				= ath10k_mac_op_tx,
+--- a/wmi-tlv.c	2026-06-27 13:07:41.000000000 +0300
++++ b/wmi-tlv.c	2026-12-29 22:15:22.190995850 +0300
+@@ -799,6 +799,15 @@
+ 	case WMI_TLV_MGMT_TX_BUNDLE_COMPLETION_EVENTID:
+ 		ath10k_wmi_event_mgmt_tx_bundle_compl(ar, skb);
+ 		break;
++	case 0x5008: {	/* WMI_VDEV_ADD_MAC_ADDR_TO_RX_FILTER_STATUS_EVENTID */
++		const u8 *p = (const u8 *)skb->data;
++		ath10k_info(ar, "darwin rxfilter status event len %u: %02x %02x %02x %02x %02x %02x %02x %02x\n",
++			    skb->len, skb->len > 0 ? p[0] : 0, skb->len > 1 ? p[1] : 0,
++			    skb->len > 2 ? p[2] : 0, skb->len > 3 ? p[3] : 0,
++			    skb->len > 4 ? p[4] : 0, skb->len > 5 ? p[5] : 0,
++			    skb->len > 6 ? p[6] : 0, skb->len > 7 ? p[7] : 0);
++		break;
++	}
+ 	default:
+ 		ath10k_dbg(ar, ATH10K_DBG_WMI, "Unknown eventid: %d\n", id);
+ 		break;
+@@ -2211,6 +2220,8 @@
+ 		flags |= WMI_VDEV_START_HIDDEN_SSID;
+ 	if (arg->pmf_enabled)
+ 		flags |= WMI_VDEV_START_PMF_ENABLED;
++	/* qcacld sets WMI_UNIFIED_VDEV_START_LDPC_RX_ENABLED on every vdev start. */
++	flags |= (1U << 3);
+ 
+ 	ptr = (void *)skb->data;
+ 
+@@ -3142,7 +3153,8 @@
+ 	cmd = (void *)tlv->value;
+ 	cmd->vdev_id = __cpu_to_le32(vdev_id);
+ 	cmd->desc_id = __cpu_to_le32(desc_id);
+-	cmd->chanfreq = 0;
++	cmd->chanfreq = (IEEE80211_SKB_CB(msdu)->flags & IEEE80211_TX_CTL_TX_OFFCHAN) ?
++			__cpu_to_le32(ar->scan.roc_freq) : 0;
+ 	cmd->buf_len = __cpu_to_le32(buf_len);
+ 	cmd->frame_len = __cpu_to_le32(msdu->len);
+ 	cmd->paddr = __cpu_to_le64(paddr);
+--- a/wmi.c	2026-06-27 13:07:41.000000000 +0300
++++ b/wmi.c	2026-12-29 21:52:02.447169315 +0300
+@@ -7095,7 +7095,9 @@
+ 		| WMI_SCAN_EVENT_FOREIGN_CHANNEL
+ 		| WMI_SCAN_EVENT_FOREIGN_CHANNEL_EXIT
+ 		| WMI_SCAN_EVENT_DEQUEUED;
+-	arg->scan_ctrl_flags |= WMI_SCAN_CHAN_STAT_EVENT;
++	/* WCN3990 firmware crashes on WMI_SCAN_CHAN_STAT_EVENT; skip requesting it. */
++	if (ar->hw_rev != ATH10K_HW_WCN3990)
++		arg->scan_ctrl_flags |= WMI_SCAN_CHAN_STAT_EVENT;
+ 	arg->n_bssids = 1;
+ 	arg->bssids[0].bssid = "\xFF\xFF\xFF\xFF\xFF\xFF";
+ }

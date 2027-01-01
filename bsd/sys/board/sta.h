@@ -128,6 +128,7 @@ int      darwin_sta_ask_join_standing(const struct darwin_sta_join *what);
  * it was lost, or as the radio came on), which Darwin knows nothing of.
  */
 bool     darwin_sta_join_by_darwin(void);
+bool     darwin_sta_join_wanted(void);
 int      darwin_sta_ask_leave(void);
 bool     darwin_sta_busy(void);                                        /* something asked for is not over yet */
 bool     darwin_sta_powered(void);

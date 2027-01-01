@@ -1,13 +1,13 @@
 /*
- * Darwin: the kernel's side of the Wi-Fi driver's object.
+ * HakiOS: the kernel's side of the Wi-Fi driver's object.
  *
  * The driver of the phone's radio is Linux's ath11k, compiled unmodified outside this tree on a
  * layer that gives it the kernel interfaces it expects, and tied into one object that the
- * kernel links when it is there (makedefs/lx/build.sh and makedefs/lx in the repository; the kernel
+ * kernel links when it is there (kernel/lx/build.sh and kernel/lx in the repository; the kernel
  * is built with that object when xnu-build.sh finds it). The object shows one name, lx_start(),
  * and asks for the calls of sys/board/lx.h, which are here: memory, time, threads, one lock
  * to sleep under, the kernel's options. What it asks of the radio itself -- its firmware's
- * files, its view of memory, the processor its firmware runs on -- is bsd/dev/board/net/wifi.c's to
+ * files, its view of memory, the processor its firmware runs on -- is board/wifi.c's to
  * answer, which knows the phone.
  *
  * A kernel built without the object has the lx_start() at the end of this file, which says so.
@@ -24,7 +24,7 @@
 #include <pexpert/pexpert.h>
 #include <sys/errno.h>
 #include <sys/random.h>
-#include <sys/board/irq.h>
+#include <sys/board/input.h>
 #include <sys/board/lx.h>
 #include <sys/board/net.h>
 #include <sys/systm.h>
@@ -32,10 +32,12 @@
 #include <vm/vm_kern.h>
 #include <vm/vm_kern_xnu.h>  /* xnu-12377: the KMA flags and kmem_alloc moved to the internal header */
 
-#include "wifi.h"
 #include "kernel.h"
 #include "cache.h"
+#include "wifi.h"
 #include "board.h"
+
+extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 
 #define say darwin_wifi_say
 
@@ -56,7 +58,7 @@ lx_os_free(void *memory, unsigned long size)
 	kfree_data(memory, size);
 }
 
-/* A radio whose driver wants a large pool in one piece (ath11k on PCIe: 80 MiB, makedefs/lx/src/lx_base.c)
+/* A radio whose driver wants a large pool in one piece (ath11k on PCIe: 80 MiB, kernel/lx/src/lx_base.c)
  * has it kept from before userland fragments RAM: the board's wifi { } early_pool_mb says how much.
  * Only lx_os_radio_memory may map it to the radio, after PCIe and the SMMU have been initialized.
  * Boot lifetime, like the driver's pool itself. A failed reservation leaves the normal allocation
@@ -82,7 +84,7 @@ lx_reserve_radio_pool(void)
 
 /*
  * In one physical piece, so that it can be mapped a second time without this processor's cache
- * in between (as bsd/dev/board/gpu/adreno_memory.c does with what it shares with the GPU); the first, cached
+ * in between (as board/adreno.c does with what it shares with the GPU); the first, cached
  * view is written out and never used again.
  */
 void *
@@ -127,7 +129,7 @@ lx_os_radio_memory(unsigned long size, unsigned long long *address)
 /*
  * The driver maps what the radio's firmware says its registers are (qmi.c: the device-info
  * reply), and reads and writes there as the radio's: only inside the window the radio's
- * registers can be in (bsd/dev/board/net/wifi.c) is that let through.
+ * registers can be in (board/wifi.c) is that let through.
  */
 void *
 lx_os_map_registers(unsigned long long physical, unsigned long size)
@@ -142,6 +144,79 @@ lx_os_map_registers(unsigned long long physical, unsigned long size)
 		return NULL;
 	}
 	mapped = ml_io_map_unmappable(page, round_page(physical + size) - page, VM_WIMG_IO);
+	return mapped == 0 ? NULL : (void *)(mapped + (physical - page));
+}
+
+/* The SCM assign-memory hook used by the WCN3990 QMI code (board/mpss.c). */
+extern int darwin_mpss_assign_mem(uint64_t address, uint64_t size, uint32_t source_vmids, const uint32_t *vmids,
+    const uint32_t *permissions, unsigned count);
+
+int
+lx_os_assign_mem(unsigned long long address, unsigned long long size, unsigned int source_vmids,
+    const unsigned int *vmids, const unsigned int *permissions, unsigned count)
+{
+	/*
+	 * TrustZone refuses to assign the WLAN MSA memory a second time: once it belongs to the
+	 * WLAN VMIDs, a retry from the host is rejected (answer 0xf), and the driver's firmware
+	 * restart cannot get past ath10k_qmi_setup_msa_permissions(). Remember what was assigned
+	 * and treat an identical assignment as already done; a successful unmap back to the host
+	 * forgets it again.
+	 */
+	static struct {
+		bool used;
+		unsigned long long address, size;
+		unsigned source, count;
+		unsigned vmid[4], perm[4];
+	} made[8];
+	unsigned i;
+
+	if (vmids != NULL && permissions != NULL && count <= 4) {
+		for (i = 0; i < sizeof(made) / sizeof(made[0]); i++) {
+			if (made[i].used && made[i].address == address && made[i].size == size &&
+			    made[i].source == source_vmids && made[i].count == count &&
+			    memcmp(made[i].vmid, vmids, count * sizeof(vmids[0])) == 0 &&
+			    memcmp(made[i].perm, permissions, count * sizeof(permissions[0])) == 0) {
+				return 0;
+			}
+		}
+	}
+	int error = darwin_mpss_assign_mem(address, size, source_vmids, vmids, permissions, count);
+	if (error == 0 && vmids != NULL && permissions != NULL && count <= 4) {
+		if (count == 1) {
+			for (i = 0; i < sizeof(made) / sizeof(made[0]); i++) {
+				if (made[i].used && made[i].address == address && made[i].size == size) {
+					made[i].used = false;
+				}
+			}
+		} else {
+			for (i = 0; i < sizeof(made) / sizeof(made[0]); i++) {
+				if (!made[i].used) {
+					made[i].used = true;
+					made[i].address = address;
+					made[i].size = size;
+					made[i].source = source_vmids;
+					made[i].count = count;
+					memcpy(made[i].vmid, vmids, count * sizeof(vmids[0]));
+					memcpy(made[i].perm, permissions, count * sizeof(permissions[0]));
+					break;
+				}
+			}
+		}
+	}
+	return error;
+}
+
+/* Physical DDR outside the Darwin RAM window that a device needs mapped (the WCN3990's MSA). */
+void *
+lx_os_map_memory(unsigned long long physical, unsigned long size)
+{
+	unsigned long long page = trunc_page(physical);
+	vm_offset_t mapped;
+
+	if (size == 0 || round_page(physical + size) <= page) {
+		return NULL;
+	}
+	mapped = ml_io_map((vm_offset_t)page, (vm_size_t)(round_page(physical + size) - page));
 	return mapped == 0 ? NULL : (void *)(mapped + (physical - page));
 }
 
@@ -435,14 +510,23 @@ lx_os_net_input(const unsigned char *frame, unsigned long length)
 
 /* ---- the radio's interrupts ------------------------------------------------------------------------------- */
 
+extern kern_return_t gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void *context, uint32_t intid), void *context);
+extern void gic_v3_spi_mask(uint32_t intid);
+extern void gic_v3_spi_unmask(uint32_t intid);
+extern void gic_v3_spi_detach(uint32_t intid);
+extern uint64_t gic_v3_spi_count(uint32_t intid);
+
 #define LX_VECTORS      32
 
 static struct {
 	void (*function)(void *);
 	void *argument;
 	bool attached;
+	bool enabled;
 } lx_vector[LX_VECTORS];
 static uint32_t lx_irq_first;                   /* the GIC's number of vector 0; 0: no interrupts */
+static bool lx_irq_edge = true;                 /* whether the lines are edge-triggered */
+static bool lx_irq_auto_unmask;                 /* level platform lines: the GIC line is unmasked again after its function */
 static uint32_t lx_irq_pending;                 /* the vectors that have fired and are not dealt with yet */
 static uint32_t lx_irq_running;                 /* the vectors whose function the thread is in */
 static thread_t lx_irq_thread;
@@ -485,6 +569,9 @@ lx_irq_runs(__unused void *parameter, __unused wait_result_t result)
 			lx_vector[v].function(lx_vector[v].argument);
 			lck_mtx_lock(&lx_irq_lock);
 			lx_irq_running &= ~(1u << v);
+			if (lx_vector[v].attached && lx_vector[v].enabled && lx_irq_auto_unmask) {
+				gic_v3_spi_unmask(lx_irq_first + v);
+			}
 			lck_mtx_unlock(&lx_irq_lock);
 			thread_wakeup((event_t)&lx_irq_running);
 		}
@@ -500,7 +587,22 @@ lx_os_irq_msi(unsigned long long *address, unsigned *data)
 		return 0;
 	}
 	lx_irq_first = first;
+	lx_irq_edge = true;
+	lx_irq_auto_unmask = false;
 	return 1;
+}
+
+int
+lx_os_irq_platform(unsigned first_spi, int edge)
+{
+	if (first_spi == 0 || first_spi + LX_VECTORS <= first_spi) {
+		return EINVAL;
+	}
+	/* (the GIC's API takes intids: SPIs begin at 32, as bt_wcn6750's 32 + SPI does) */
+	lx_irq_first = 32 + first_spi;
+	lx_irq_edge = edge != 0;
+	lx_irq_auto_unmask = true;
+	return 0;
 }
 
 int
@@ -512,8 +614,8 @@ lx_os_irq_attach(unsigned vector, void (*function)(void *), void *argument)
 		return EINVAL;
 	}
 	if (lx_irq_thread == THREAD_NULL) {
-		darwin_wifi_tell("lx: wifi_irq: THE GIC'S DISTRIBUTOR IS WRITTEN for the radio's interrupts: each vector's SPI (%u + v) edge-"
-		    "triggered, group 1, routed to this processor, then enabled\n", lx_irq_first);
+		darwin_wifi_tell("lx: wifi_irq: THE GIC'S DISTRIBUTOR IS WRITTEN for the radio's interrupts: each vector's SPI (%u + v) %s-"
+		    "triggered, group 1, routed to this processor, then enabled\n", lx_irq_first - 32, lx_irq_edge ? "edge" : "level");
 		if (kernel_thread_start(lx_irq_runs, NULL, &lx_irq_thread) != KERN_SUCCESS) {
 			lx_irq_thread = THREAD_NULL;
 			return ENOMEM;
@@ -524,8 +626,9 @@ lx_os_irq_attach(unsigned vector, void (*function)(void *), void *argument)
 	lx_vector[vector].function = function;
 	lx_vector[vector].argument = argument;
 	lx_vector[vector].attached = true;
+	lx_vector[vector].enabled = false;
 	lck_mtx_unlock(&lx_irq_lock);
-	if ((kr = gic_v3_spi_attach(lx_irq_first + vector, true, lx_irq_arrived, NULL)) != KERN_SUCCESS) {
+	if ((kr = gic_v3_spi_attach(lx_irq_first + vector, lx_irq_edge, lx_irq_arrived, NULL)) != KERN_SUCCESS) {
 		lck_mtx_lock(&lx_irq_lock);
 		lx_vector[vector].attached = false;
 		lck_mtx_unlock(&lx_irq_lock);
@@ -544,7 +647,28 @@ lx_os_irq_enable(unsigned vector)
 	/* (looked at under the lock: a vector being let go of is not unmasked again by a function that finishes meanwhile) */
 	lck_mtx_lock(&lx_irq_lock);
 	if (lx_vector[vector].attached) {
+		lx_vector[vector].enabled = true;
 		gic_v3_spi_unmask(lx_irq_first + vector);
+	}
+	lck_mtx_unlock(&lx_irq_lock);
+}
+
+void
+lx_os_irq_disable(unsigned vector)
+{
+	if (vector >= LX_VECTORS || !lx_vector[vector].attached) {
+		return;
+	}
+	lck_mtx_lock(&lx_irq_lock);
+	lx_vector[vector].enabled = false;
+	gic_v3_spi_mask(lx_irq_first + vector);
+	lck_mtx_unlock(&lx_irq_lock);
+	if (current_thread() == lx_irq_thread) {
+		return;                         /* (from the vector's own function, or another's: nothing to wait for) */
+	}
+	lck_mtx_lock(&lx_irq_lock);
+	while (lx_irq_running & 1u << vector) {
+		lck_mtx_sleep(&lx_irq_lock, LCK_SLEEP_DEFAULT, (event_t)&lx_irq_running, THREAD_UNINT);
 	}
 	lck_mtx_unlock(&lx_irq_lock);
 }
@@ -596,13 +720,19 @@ lx_os_station_lost(int error)
 	darwin_sta_lost(error);
 }
 
+bool
+lx_os_join_wanted(void)
+{
+	return (darwin_sta_join_wanted());
+}
+
 /* ---- the driver ---------------------------------------------------------------------------------------- */
 
 /* The object has its own; this is the one of a kernel built without it. */
 __attribute__((weak)) int
 lx_start(void)
 {
-	say("lx: THE DRIVER IS NOT BUILT IN: its object was not there when this kernel was built (makedefs/lx/build.sh, then "
+	say("lx: THE DRIVER IS NOT BUILT IN: its object was not there when this kernel was built (kernel/lx/build.sh, then "
 	    "build the kernel again)\n");
 	return ENXIO;
 }

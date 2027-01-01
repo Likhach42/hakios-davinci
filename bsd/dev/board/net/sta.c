@@ -629,6 +629,17 @@ darwin_sta_ask_join(const struct darwin_sta_join *what)
 }
 
 bool
+darwin_sta_join_wanted(void)
+{
+	bool wanted;
+
+	lck_mtx_lock(&sta_lock);
+	wanted = asked_join || asked_leave;
+	lck_mtx_unlock(&sta_lock);
+	return wanted;
+}
+
+bool
 darwin_sta_join_by_darwin(void)
 {
 	return join_by_darwin;

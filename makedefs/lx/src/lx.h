@@ -1,4 +1,4 @@
-/* What the files of makedefs/lx/src know of one another. */
+/* What the files of kernel/lx/src know of one another. */
 #ifndef _LX_H_
 #define _LX_H_
 
@@ -16,5 +16,9 @@ void	lx_station_leave(void);		/* lx_80211.c: leave it, and the interface down */
 int	lx_station_send(const unsigned char *frame, unsigned long length);	/* lx_80211.c: an Ethernet frame for the network */
 int	lx_station_offer(void);	/* lx_80211.c: the station given to the kernel to ask (sys/board/sta.h); 0, or an errno */
 void	lx_station_withdraw(void);	/* lx_80211.c: ... and taken back */
+int	lx_ath10k_start(void);	/* lx_ath10k.c: the WCN3990-family radio on SNOC */
+void	lx_ath10k_stop(void);
+int	lx_ath10k_prepare(void);
+int	lx_ath10k_transmit(const unsigned char *frame, unsigned long length);
 
 #endif

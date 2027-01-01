@@ -5,7 +5,7 @@
  * AES decryption and the unwrapping of a key with it (FIPS 197, RFC 3394), and the messages of
  * the four-way and the group-key handshake (12.7.6, 12.7.7; figure 12-35 is the layout).
  *
- * Nothing here is taken from another implementation; tests/lx_wpa_test.c checks it
+ * Nothing here is taken from another implementation; workbench/lx_wpa_test.c checks it
  * against the standards' own examples and against an access point played with Python's
  * hashlib and "cryptography". Nothing here is written for speed, and nothing here says a key
  * in a message.
@@ -14,11 +14,15 @@
 #include <sys/param.h>
 #include <sys/systm.h>
 #else
+#include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
 #endif
 
 #include "lx_wpa.h"
+#ifdef LX_HAVE_SAE
+#include "sae.h"
+#endif
 
 /*
  * Zeros over what held a key or a step of making one, through a volatile pointer: a memset() of a
@@ -372,9 +376,32 @@ aes_unwrap(const uint8_t kek[16], const uint8_t *wrapped, unsigned length, uint8
 #define INFO_SECURE	0x0200
 #define INFO_ENCRYPTED	0x1000
 
-static void
-mic_of(const uint8_t kck[16], const uint8_t *message, unsigned length, uint8_t mic[16])
+static int
+mic_of(const struct lx_wpa *wpa, const uint8_t kck[16], const uint8_t *message, unsigned length, uint8_t mic[16])
 {
+#ifdef LX_HAVE_SAE
+	if (wpa->sae) {
+		uint8_t copy[MESSAGE_MOST], digest[16];
+		int error;
+
+		if (length < AT_MIC + 16 || length > sizeof(copy)) {
+			return (-1);
+		}
+		memcpy(copy, message, length);
+		memset(copy + AT_MIC, 0, 16);
+		error = lx_sae_cmac(kck, copy, length, digest);
+		if (error == 0) {
+			memcpy(mic, digest, 16);
+		}
+		wipe(copy, sizeof(copy));
+		wipe(digest, sizeof(digest));
+		return (error == 0 ? 0 : -1);
+	}
+#else
+	if (wpa->sae) {
+		return (-1);
+	}
+#endif
 	const uint8_t zeros[16] = { 0 };
 	const uint8_t *pieces[3] = { message, zeros, message + AT_MIC + 16 };
 	const unsigned lengths[3] = { AT_MIC, 16, length - AT_MIC - 16 };
@@ -383,13 +410,14 @@ mic_of(const uint8_t kck[16], const uint8_t *message, unsigned length, uint8_t m
 	hmac_sha1(kck, 16, pieces, lengths, 3, digest);
 	memcpy(mic, digest, 16);
 	wipe(digest, sizeof(digest));
+	return (0);
 }
 
 /*
  * The keys of the handshake and the pairwise key, from the PMK, both addresses, our nonce and the access point's
  * `peer_nonce`, into `keys`: the KCK (0-15), the KEK (16-31) and the TK (32-47).
  */
-static void
+static int
 derive(const struct lx_wpa *wpa, const uint8_t peer_nonce[32], uint8_t keys[48])
 {
 	uint8_t data[76];
@@ -399,13 +427,28 @@ derive(const struct lx_wpa *wpa, const uint8_t peer_nonce[32], uint8_t keys[48])
 	memcpy(data + 6, own_first ? wpa->peer : wpa->own, 6);
 	memcpy(data + 12, own_nonce_first ? wpa->own_nonce : peer_nonce, 32);
 	memcpy(data + 44, own_nonce_first ? peer_nonce : wpa->own_nonce, 32);
+#ifdef LX_HAVE_SAE
+	if (wpa->sae) {
+		if (lx_sae_prf(wpa->pmk, data, sizeof(data), keys) != 0) {
+			wipe(data, sizeof(data));
+			return (-1);
+		}
+	} else
+#else
+	if (wpa->sae) {
+		wipe(data, sizeof(data));
+		return (-1);
+	} else
+#endif
 	prf(wpa->pmk, 32, "Pairwise key expansion", data, sizeof(data), keys, 48);
+	wipe(data, sizeof(data));
+	return (0);
 }
 
 /* Our message in answer to `message`: the same counter, our bits, our nonce and key data if any, signed with `kck`. */
-static void
-answer(const uint8_t kck[16], const uint8_t *message, unsigned info, const uint8_t *nonce, const uint8_t *data,
-    unsigned data_length, uint8_t *reply, unsigned *reply_length)
+static int
+answer(const struct lx_wpa *wpa, const uint8_t kck[16], const uint8_t *message, unsigned info, const uint8_t *nonce,
+    const uint8_t *data, unsigned data_length, uint8_t *reply, unsigned *reply_length)
 {
 	unsigned length = AT_DATA + data_length;
 
@@ -426,8 +469,12 @@ answer(const uint8_t kck[16], const uint8_t *message, unsigned info, const uint8
 	if (data_length != 0) {
 		memcpy(reply + AT_DATA, data, data_length);
 	}
-	mic_of(kck, reply, length, reply + AT_MIC);
+	if (mic_of(wpa, kck, reply, length, reply + AT_MIC) != 0) {
+		*reply_length = 0;
+		return (-1);
+	}
 	*reply_length = length;
+	return (0);
 }
 
 /* The first element of the key data that `wanted` takes, or NULL; the key data ends where its padding (0xdd 0) begins. */
@@ -454,28 +501,72 @@ is_rsn(const struct lx_wpa *wpa, const uint8_t *e)
 }
 
 /*
- * The group key: an element 0xdd of the suite 00-0f-ac, kind 1. A CCMP group key is 16 bytes, a TKIP one 32 (protection()
- * in lx_80211.c joins those two; group_cipher says which), and its number is 1 to 3 (IEEE 802.11-2020, 12.7.2: number 0 is
- * the pairwise key's): a KDE of another length or number is not taken.
+ * The keys among what message 3 (or a group message) carries: a GTK KDE (suite 00-0f-ac kind 1: a CCMP key of 16 bytes
+ * or a TKIP one of 32, numbered 1 to 3) and, for SAE's PMF, an IGTK KDE (kind 9: 16 bytes, numbered 4 or 5, with its
+ * IPN). Anything of another length or number is refused; the group's key is required.
  */
 static int
-is_group_key(const struct lx_wpa *wpa, const uint8_t *e)
+key_data_keys(const struct lx_wpa *wpa, const uint8_t *data, unsigned length, uint8_t *group, unsigned *group_length,
+    unsigned *group_index, uint8_t *igtk, unsigned *igtk_index, unsigned char *igtk_counter, int *igtk_valid)
 {
-	const unsigned want = wpa->group_cipher == 2 ? 32 : 16;
+	bool found_group = false, found_igtk = false;
 
-	return (e[0] == 0xdd && e[1] >= 6 + 5 && e[2] == 0x00 && e[3] == 0x0f && e[4] == 0xac && e[5] == 1 && e[1] - 6u == want &&
-	       (e[6] & 3) != 0);
+	for (unsigned at = 0; at < length; at += 2 + data[at + 1]) {
+		const uint8_t *e = data + at;
+
+		if (length - at < 2) {
+			if (length - at == 1 && data[at] == 0xdd) {
+				break;			/* (padding of one byte) */
+			}
+			return (-1);
+		}
+		if (e[0] == 0xdd && e[1] == 0) {
+			break;				/* (padding from here on) */
+		}
+		if (e[1] > length - at - 2) {
+			return (-1);
+		}
+		if (e[0] == 0xdd && e[1] >= 6 + 5 && e[2] == 0x00 && e[3] == 0x0f && e[4] == 0xac && e[5] == 1) {
+			const unsigned want = wpa->sae ? 16 : wpa->group_cipher == 2 ? 32 : 16;
+			const unsigned glen = e[1] - 6u;
+
+			if (glen != want || (e[6] & 3) == 0) {
+				return (-1);
+			}
+			*group_length = glen;
+			*group_index = e[6] & 3;
+			memcpy(group, e + 8, 16);
+			if (glen == 32) {
+				/* (TKIP: the AP's key is followed by Michael's send key then receive key; swap to the station's order) */
+				memcpy(group + 16, e + 8 + 24, 8);
+				memcpy(group + 24, e + 8 + 16, 8);
+			}
+			found_group = true;
+		}
+		if (e[0] == 0xdd && e[1] == 28 && e[2] == 0x00 && e[3] == 0x0f && e[4] == 0xac && e[5] == 9) {
+			if (e[7] != 0 || (e[6] != 4 && e[6] != 5)) {
+				return (-1);
+			}
+			*igtk_index = e[6];
+			memcpy(igtk_counter, e + 8, 6);
+			memcpy(igtk, e + 14, 16);
+			found_igtk = true;
+		}
+	}
+	*igtk_valid = found_igtk;
+	return (found_group ? 0 : -1);
 }
 
 int
 lx_wpa_message(struct lx_wpa *wpa, const unsigned char *message, unsigned length, unsigned char *reply, unsigned *reply_length,
     const char **why)
 {
-	uint8_t mic[16], data[MESSAGE_MOST], made[48], group[32] = { 0 };
-	const uint8_t *kck = wpa->kck, *kek = wpa->kek, *rsn, *e;
-	unsigned info, body, data_length, difference = 0, changed = 0, group_length, group_index;
-	int first, fresh, said = LX_WPA_BAD;
+	uint8_t mic[16], data[MESSAGE_MOST], made[48], group[32] = { 0 }, igtk[16] = { 0 }, igtk_counter[6] = { 0 };
+	const uint8_t *kck = wpa->kck, *kek = wpa->kek, *rsn;
+	unsigned info, body, data_length, difference = 0, changed = 0, group_length, group_index, igtk_index = 0;
+	int first, fresh, said = LX_WPA_BAD, igtk_valid = 0, igtk_changed = 0;
 	const char *nothing;
+	unsigned version = wpa->sae ? 0 : 2;
 
 	why = why != NULL ? why : &nothing;
 	*why = "";
@@ -495,7 +586,13 @@ lx_wpa_message(struct lx_wpa *wpa, const unsigned char *message, unsigned length
 		*why = "it is not an RSN key message (WPA of the first kind?)";
 		return (LX_WPA_BAD);
 	}
-	if ((info & INFO_VERSION) != 2) {
+#ifndef LX_HAVE_SAE
+	if (wpa->sae) {
+		*why = "SAE support is not built";
+		return (LX_WPA_BAD);
+	}
+#endif
+	if ((info & INFO_VERSION) != version) {
 		*why = "its key descriptor is not version 2 (the network wants another kind of key management)";
 		return (LX_WPA_BAD);
 	}
@@ -522,8 +619,13 @@ lx_wpa_message(struct lx_wpa *wpa, const unsigned char *message, unsigned length
 			*why = "it is a message 1 after the keys were proven (an unsigned frame does not change them)";
 			return (LX_WPA_NOTHING);
 		}
-		derive(wpa, message + AT_NONCE, made);
-		answer(made, message, 2 | INFO_PAIRWISE | INFO_MIC, wpa->own_nonce, wpa->rsn, wpa->rsn_length, reply, reply_length);
+		if (derive(wpa, message + AT_NONCE, made) != 0 ||
+		    answer(wpa, made, message, version | INFO_PAIRWISE | INFO_MIC, wpa->own_nonce, wpa->rsn, wpa->rsn_length,
+		    reply, reply_length) != 0) {
+			wipe(made, sizeof(made));
+			*why = "key derivation or MIC failed";
+			return (LX_WPA_BAD);
+		}
 		wipe(made, sizeof(made));
 		wpa->answered = 1;
 		return (LX_WPA_ANSWER);
@@ -543,11 +645,17 @@ lx_wpa_message(struct lx_wpa *wpa, const unsigned char *message, unsigned length
 		return (LX_WPA_BAD);
 	}
 	if (first) {
-		derive(wpa, message + AT_NONCE, made);
+		if (derive(wpa, message + AT_NONCE, made) != 0) {
+			*why = "key derivation failed";
+			goto done;
+		}
 		kck = made;
 		kek = made + 16;
 	}
-	mic_of(kck, message, length, mic);
+	if (mic_of(wpa, kck, message, length, mic) != 0) {
+		*why = "MIC calculation failed";
+		goto done;
+	}
 	for (unsigned i = 0; i < 16; i++) {
 		difference |= mic[i] ^ message[AT_MIC + i];
 	}
@@ -581,21 +689,14 @@ lx_wpa_message(struct lx_wpa *wpa, const unsigned char *message, unsigned length
 			goto done;
 		}
 	}
-	if ((e = key_data_element(wpa, data, data_length - 8, is_group_key)) == NULL) {
+	if (key_data_keys(wpa, data, data_length - 8, group, &group_length, &group_index, igtk, &igtk_index, igtk_counter,
+	    &igtk_valid) != 0) {
 		*why = "there is no group key in it";
 		goto done;
 	}
-	/*
-	 * A TKIP key is the access point's way round, its Michael key to send with (bytes 16-23) before the one to receive
-	 * with: the station receives with the first, and the driver takes the key to receive with at 24 -- the two swapped, as
-	 * wpa_supplicant installs a TKIP GTK.
-	 */
-	group_length = e[1] - 6u;
-	group_index = e[6] & 3;
-	memcpy(group, e + 8, 16);
-	if (group_length == 32) {
-		memcpy(group + 16, e + 8 + 24, 8);
-		memcpy(group + 24, e + 8 + 16, 8);
+	if (wpa->sae && !igtk_valid) {
+		*why = "PMF requires an IGTK";
+		goto done;
 	}
 
 	/* every check passed: what the message brings is taken */
@@ -616,6 +717,19 @@ lx_wpa_message(struct lx_wpa *wpa, const unsigned char *message, unsigned length
 		changed |= group[i] ^ wpa->group[i];
 	}
 	fresh = changed != 0 || group_length != wpa->group_length || group_index != wpa->group_index;
+	if (wpa->sae) {
+		for (unsigned i = 0; i < sizeof(igtk); i++) {
+			igtk_changed |= igtk[i] ^ wpa->igtk[i];
+		}
+		igtk_changed |= !wpa->igtk_valid || igtk_index != wpa->igtk_index;
+		if (igtk_valid && igtk_changed) {
+			memcpy(wpa->igtk, igtk, sizeof(igtk));
+			memcpy(wpa->igtk_counter, igtk_counter, sizeof(igtk_counter));
+			wpa->igtk_index = igtk_index;
+			wpa->igtk_valid = 1;
+			fresh = 1;
+		}
+	}
 	if (fresh) {
 		memcpy(wpa->group, group, sizeof(group));
 		wpa->group_length = group_length;
@@ -627,16 +741,90 @@ lx_wpa_message(struct lx_wpa *wpa, const unsigned char *message, unsigned length
 
 	/* message 3 of the four, or message 1 of a new group key */
 	if (info & INFO_PAIRWISE) {
-		answer(wpa->kck, message, 2 | INFO_PAIRWISE | INFO_MIC | INFO_SECURE, NULL, NULL, 0, reply, reply_length);
-		said = first ? LX_WPA_KEYS : fresh ? LX_WPA_GROUP : LX_WPA_AGAIN;
+		if (answer(wpa, wpa->kck, message, version | INFO_PAIRWISE | INFO_MIC | INFO_SECURE, NULL, NULL, 0, reply,
+		    reply_length) != 0) {
+			said = LX_WPA_BAD;
+			*why = "MIC calculation failed";
+		} else {
+			said = first ? LX_WPA_KEYS : fresh ? LX_WPA_GROUP : LX_WPA_AGAIN;
+		}
 	} else {
-		answer(wpa->kck, message, 2 | INFO_MIC | INFO_SECURE, NULL, NULL, 0, reply, reply_length);
-		said = fresh ? LX_WPA_GROUP : LX_WPA_AGAIN;
+		if (answer(wpa, wpa->kck, message, version | INFO_MIC | INFO_SECURE, NULL, NULL, 0, reply, reply_length) != 0) {
+			said = LX_WPA_BAD;
+			*why = "MIC calculation failed";
+		} else {
+			said = fresh ? LX_WPA_GROUP : LX_WPA_AGAIN;
+		}
 	}
 done:
 	/* (a failed unwrap leaves partial plaintext of the key data in `data`) */
 	wipe(data, sizeof(data));
 	wipe(made, sizeof(made));
 	wipe(group, sizeof(group));
+	wipe(igtk, sizeof(igtk));
 	return (said);
+}
+
+/*
+ * BIP-CMAC-128 for broadcast robust management frames (PMF, IEEE 802.11-2020 12.5.5): the MMIE is the last 18 bytes,
+ * the MIC the last 8, with the IPN in the MMIE. Unicast robust management frames are protected by CCMP and the driver
+ * reports whether it decrypted them. Returns 1 on failure (drop the frame), 0 when accepted.
+ */
+int
+lx_wpa_mgmt(struct lx_wpa *wpa, const unsigned char *f, unsigned n, int decrypted)
+{
+	if (!wpa->sae) {
+		return (0);
+	}
+	if (n < 26) {
+		return (1);
+	}
+	if (!(f[4] & 1)) {
+		return (decrypted ? 0 : 1);
+	}
+#ifdef LX_HAVE_SAE
+	{
+		const uint8_t *mmie;
+		uint8_t aad[MESSAGE_MOST], mic[16];
+		unsigned diff = 0;
+		int newer = 0;
+
+		if (!wpa->igtk_valid || n < 44 || n > MESSAGE_MOST) {
+			return (1);
+		}
+		mmie = f + n - 18;
+		if (mmie[0] != 76 || mmie[1] != 16 || mmie[2] != wpa->igtk_index || mmie[3] != 0) {
+			return (1);
+		}
+		for (int i = 5; i >= 0 && !newer; i--) {
+			if (mmie[4 + i] < wpa->igtk_counter[i]) {
+				return (1);
+			}
+			if (mmie[4 + i] > wpa->igtk_counter[i]) {
+				newer = 1;
+			}
+		}
+		if (!newer) {
+			return (1);
+		}
+		aad[0] = f[0];
+		aad[1] = f[1] & (uint8_t)~0x38;
+		memcpy(aad + 2, f + 4, 18);
+		memcpy(aad + 20, f + 24, n - 24);
+		memset(aad + n - 12, 0, 8);
+		if (lx_sae_cmac(wpa->igtk, aad, n - 4, mic) != 0) {
+			return (1);
+		}
+		for (unsigned i = 0; i < 8; i++) {
+			diff |= mic[i] ^ f[n - 8 + i];
+		}
+		if (diff != 0) {
+			return (1);
+		}
+		memcpy(wpa->igtk_counter, mmie + 4, 6);
+		return (0);
+	}
+#else
+	return (1);
+#endif
 }

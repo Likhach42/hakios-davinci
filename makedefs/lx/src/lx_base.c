@@ -3,7 +3,7 @@
  * ask it: locks, sleeping and waking, work queues, timers, memory, memory the radio reads and
  * writes, socket buffers, firmware files. The headers that declare all this are FreeBSD's
  * LinuxKPI; FreeBSD's own implementations stand on FreeBSD's kernel and are not used. These
- * stand on the few calls of lx_os.h, which the XNU side gives (bsd/dev/board/net/lx.c), and are
+ * stand on the few calls of lx_os.h, which the XNU side gives (drivers/wifi/darwin_lx.c), and are
  * written for a driver that runs on threads only: nothing here is called from an interrupt.
  *
  * Everything that sleeps does so with lx_os_sleep() under the one lock of lx_os.h, and wakes
@@ -190,7 +190,10 @@ int (*lkpi_alloc_current)(struct thread *, int) = alloc_current;
 u_char kdb_active;
 bool scheduler_stopped;
 _Bool lse_supported;				/* (atomics the plain way) */
-uintptr_t *__start_set_pcpu, *__stop_set_pcpu;	/* (the bounds of a section of per-processor data: there is none) */
+/* The Mach-O symbols the driver's code refers to are __start_set_pcpu/__stop_set_pcpu: give the
+ * definitions those exact assembler names (a C name with two underscores would get a third). */
+uintptr_t *__start_set_pcpu __asm__("__start_set_pcpu"), *__stop_set_pcpu __asm__("__stop_set_pcpu");
+						/* (the bounds of a section of per-processor data: there is none) */
 
 void
 local_bh_disable(void)

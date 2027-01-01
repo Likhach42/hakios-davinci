@@ -1,6 +1,6 @@
 /*
  * QMI, the protocol in which the driver talks to the radio's firmware before the radio's own
- * registers exist. The helpers are the kernel's (bsd/sys/board/qmi.h, bsd/dev/board/soc/qmi.c),
+ * registers exist. The helpers are the kernel's (bsd/sys/board/qmi.h, drivers/modem/darwin_qmi.c),
  * under Linux's names; a kernel tree that does not have them yet gets LinuxKPI's header, in
  * which every call fails.
  */
@@ -10,7 +10,16 @@
 #ifdef LX_DARWIN_QMI_H
 #include <linux/jiffies.h>
 #define DARWIN_QMI_JIFFIES_TO_MS(j)	jiffies_to_msecs(j)
+/* FreeBSD's linux/socket.h declares kernel_connect(int sd, ...); the QMI handle's sock is the
+ * kernel's own port (include/board/qmi.h), so use its connect through a macro instead. */
+#define DARWIN_QMI_NO_KERNEL_CONNECT	1
 #include LX_DARWIN_QMI_H
+#ifndef LX_QMI_AS_IT_IS
+#undef kernel_connect
+#define kernel_connect(sock, addr, len, flags) \
+	({ const struct sockaddr_qrtr *_lx_sq = (const void *)(addr); \
+	   (void)(len); (void)(flags); darwin_qmi_connect((sock), _lx_sq->sq_node, _lx_sq->sq_port); })
+#endif
 /*
  * What the driver sends goes past the radio's bus first (src/lx_bus.c), which has to know of one
  * request: the mode the firmware is asked for. The radio's registers answer in mission mode only.

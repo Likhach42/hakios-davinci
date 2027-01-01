@@ -1,10 +1,10 @@
 /*
  * The whole of what the Wi-Fi driver's object asks of the kernel it is linked into. That object
- * (makedefs/lx/build.sh in the repository: Linux's ath11k on FreeBSD's LinuxKPI headers and our
- * makedefs/lx) is compiled as FreeBSD kernel code, bsd/dev/board/net/lx.c on this side as XNU's;
+ * (kernel/lx/build.sh in the repository: Linux's ath11k on FreeBSD's LinuxKPI headers and our
+ * kernel/lx) is compiled as FreeBSD kernel code, bsd/dev/board/lx.c on this side as XNU's;
  * neither sees the other's headers, so nothing but C's own types crosses (and the station
  * boundary's, board/sta.h, which is written for both). Everything the
- * driver's side knows of locks, timers, work queues and buffers is built in makedefs/lx/src on the
+ * driver's side knows of locks, timers, work queues and buffers is built in kernel/lx/src on the
  * few calls here.
  *
  * Threads: the driver's code runs on threads made by lx_os_thread() and on the kernel's own
@@ -79,14 +79,28 @@ void	 lx_os_net_input(const unsigned char *frame, unsigned long length);	/* an E
  * lx_os_irq_enable(). Nothing of the driver runs in an interrupt.
  */
 int	 lx_os_irq_msi(unsigned long long *address, unsigned *data);	/* where and what: 1, or 0 (no interrupts) */
+/*
+ * A platform's own interrupt lines: vector v is GIC SPI first_spi + v (0: level-high,
+ * 1: edge).  The WCN3990's twelve copy engines have GIC SPIs 414..425, level high.
+ */
+int	 lx_os_irq_platform(unsigned first_spi, int edge);		/* 0, or an errno */
 int	 lx_os_irq_attach(unsigned vector, void (*function)(void *), void *argument);	/* masked to begin with; 0 or an errno */
 void	 lx_os_irq_enable(unsigned vector);
+void	 lx_os_irq_disable(unsigned vector);			/* returns when its function is not running */
 void	 lx_os_irq_detach_all(void);				/* returns when no function is running */
 unsigned long long lx_os_irq_count(unsigned vector);		/* how many have arrived */
+
+/* ---- AWDL raw 802.11 access, provided by the Wi-Fi object (board/awdl.c) ---- */
+int	 lx_awdl_mgmt_tx(const unsigned char *frame, unsigned long length);
+int	 lx_awdl_data_tx(const unsigned char *frame, unsigned long length);
+int	 lx_awdl_dwell_start(unsigned int freq_mhz, unsigned int duration_ms, const uint8_t *awdl_mac);
+void	 lx_awdl_dwell_stop(void);
+unsigned lx_awdl_sta_freq(void);
 
 /* ---- the station: scanning and joining, for whoever asks the kernel (board/sta.h) ---- */
 void	 lx_os_station(const struct darwin_sta_ops *ops);	/* here it is, to be asked; NULL: no longer (returns when no call is under way) */
 void	 lx_os_station_lost(int error);				/* the network joined is gone by itself */
+bool	 lx_os_join_wanted(void);				/* a join or leave is waiting: a scan gives way */
 
 /*
  * ---- the names the object shows the kernel. lx_start(): bring the driver up on the radio and

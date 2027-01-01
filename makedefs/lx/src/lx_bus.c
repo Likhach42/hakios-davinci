@@ -22,7 +22,7 @@
  *
  * What the phone said, 13 October: all of that happens, 270 ms from the start of the bus to
  * "unified ready", with the copy engines looked at once a millisecond, and the scan hears the
- * networks around (bsd/dev/board/net/wifi.c, step_driver(), has the account).
+ * networks around (drivers/wifi/darwin_wifi.c, step_driver(), has the account).
  */
 #define LX_QMI_AS_IT_IS				/* (this file is where the driver's requests go past) */
 #include <linux/kernel.h>
@@ -175,7 +175,7 @@ window(struct ath11k_base *ab, u32 offset)
 
 /*
  * The registers answer while the firmware is in mission mode and at no other time: an access
- * outside it ends the kernel (bsd/dev/board/net/wifi.c, step 16). The driver asks for that mode
+ * outside it ends the kernel (drivers/wifi/darwin_wifi.c, step 16). The driver asks for that mode
  * before it first touches them; once it has stopped the bus, on its way to asking for the mode
  * "off", nothing is let through any more.
  */
@@ -669,26 +669,6 @@ static const struct ath11k_hif_ops bus_ops_irq = {
 	.get_ce_msi_idx = bus_get_ce_msi_idx,
 };
 
-/* ---- the device tree, of which there is none ------------------------------------------------------ */
-
-int
-of_property_read_string(const struct device_node *np, const char *name, const char **out)
-{
-	return (-EINVAL);
-}
-
-bool
-of_machine_is_compatible(const char *compatible)
-{
-	return (false);
-}
-
-int
-of_reserved_mem_region_to_resource(const struct device_node *np, unsigned int index, struct resource *res)
-{
-	return (-ENODEV);
-}
-
 /*
  * The radio's own address, which the driver asks its device for before it falls back on what the
  * firmware says (mac.c: ath11k_mac_register()); this radio's firmware says none. The kernel has
@@ -744,7 +724,7 @@ say_radio(struct ath11k_base *ab)
 static struct ath11k_base *volatile driver;	/* the driver, while it is up: between lx_start() and lx_stop() */
 
 /*
- * lx_start() runs on the steps' thread and lx_stop() on whoever ends the run (bsd/dev/board/net/wifi.c), so a stop can come while a
+ * lx_start() runs on the steps' thread and lx_stop() on whoever ends the run (board/wifi.c), so a stop can come while a
  * start is on its way. Under lx_os_lock(): that a start is, and that a stop has come meanwhile. The start then goes no
  * further and takes down what it has brought up, and the stop waits for it to have done so. The frames lx_transmit()
  * has in the driver are counted, so that the driver is not taken down under one.
@@ -848,7 +828,7 @@ bring_up(void)
 	 * The rest happens on the driver's own threads, until core.c has been through its start (it
 	 * says so with the flag below, whether that went well or not) or the exchange has failed.
 	 * It went well if the bus is still up: core.c stops it where it gives up. A run that ends
-	 * meanwhile ("wifi_ending", bsd/dev/board/net/wifi.c), or an lx_stop() that comes, does not wait for it:
+	 * meanwhile ("wifi_ending", board/wifi.c), or an lx_stop() that comes, does not wait for it:
 	 * what was started is wound down below, before the DSP under it is shut down.
 	 */
 	began = lx_os_nanoseconds();
@@ -911,6 +891,10 @@ lx_start(void)
 	bool stop;
 	int ret;
 
+	if (lx_os_radio_model() == 2) {
+		return lx_ath10k_start();
+	}
+
 	lx_os_lock();
 	if (life.starting || driver != NULL) {
 		lx_os_unlock();
@@ -940,6 +924,9 @@ lx_start(void)
 int
 lx_prepare(void)
 {
+	if (lx_os_radio_model() == 2) {
+		return lx_ath10k_prepare();
+	}
 	return (lx_base_init() != 0 || lx_pool_init() != 0 ? ENOMEM : 0);
 }
 
@@ -987,6 +974,10 @@ lx_stop(void)
 {
 	bool starting;
 
+	if (lx_os_radio_model() == 2) {
+		lx_ath10k_stop();
+		return;
+	}
 	lx_os_lock();
 	if (life.starting) {
 		life.stop = true;
@@ -1011,6 +1002,9 @@ lx_transmit(const unsigned char *frame, unsigned long length)
 {
 	int ret = ENETDOWN;
 
+	if (lx_os_radio_model() == 2) {
+		return lx_ath10k_transmit(frame, length);
+	}
 	__sync_fetch_and_add(&life.sending, 1);
 	if (driver != NULL) {
 		ret = lx_station_send(frame, length);
