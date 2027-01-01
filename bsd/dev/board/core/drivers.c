@@ -48,6 +48,12 @@ touch_controller_init(void)
 		} else {
 			darwin_say("touch: this board's FocalTech FT5x06-family touch screen has no driver in this kernel (CONFIG_TOUCH_FT5X06)\n");
 		}
+	} else if (darwin_board_has(DARWIN_HAS_TOUCH_GOODIX_I2C)) {
+		if (CONFIG_TOUCH_GOODIX_I2C) {
+			darwin_goodix_i2c_init();
+		} else {
+			darwin_say("touch: this board's Goodix I2C touch screen has no driver in this kernel (CONFIG_TOUCH_GOODIX_I2C)\n");
+		}
 	} else if (darwin_board_has(DARWIN_HAS_TOUCH_GOODIX)) {
 		if (CONFIG_TOUCH_GOODIX) {
 			darwin_goodix_init();
@@ -257,6 +263,7 @@ static const struct {
 	PUT_AWAY(fts),
 	PUT_AWAY(synaptics),
 	PUT_AWAY(ft5x06),              /* ... this one's bus's pins given back as they were found */
+	PUT_AWAY(goodix_i2c),          /* ... the Goodix I2C touch screen's bus and supplies put away */
 	PUT_AWAY(touch_spi),
 	PUT_AWAY(torch),               /* the flashlight off, if it was lit */
 	PUT_AWAY(backlight),           /* the panel's light back where the loader expects it */

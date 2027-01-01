@@ -320,7 +320,7 @@ table(void)
 		}
 		CHECK(!(b->features & DARWIN_HAS_VIRTIO) || !(b->features & ~DARWIN_HAS_VIRTIO), "%s: virtio beside a phone's parts",
 		    b->name);
-		CHECK(__builtin_popcount(b->features & (DARWIN_HAS_TOUCH_GOODIX | DARWIN_HAS_TOUCH_FT3658U | DARWIN_HAS_TOUCH_FT5X06 |
+		CHECK(__builtin_popcount(b->features & (DARWIN_HAS_TOUCH_GOODIX | DARWIN_HAS_TOUCH_GOODIX_I2C | DARWIN_HAS_TOUCH_FT3658U | DARWIN_HAS_TOUCH_FT5X06 |
 		    DARWIN_HAS_TOUCH_SPI)) <= 1,
 		    "%s lists two touch controllers", b->name);
 		for (unsigned j = 0; j < i; j++) {

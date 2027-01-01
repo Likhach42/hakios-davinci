@@ -9,7 +9,7 @@
 	soc = "sm7150";
 
 	// Boot features that the new tree already provides for this board.
-	features = "adsp", "battery-uefi", "buttons-pmic", "cpufreq-epss", "display-scan";
+	features = "adsp", "battery-uefi", "buttons-pmic", "cpufreq-epss", "display-scan", "touch-goodix-i2c";
 
 	uefi {
 		fd-base = <0x9FC00000>;

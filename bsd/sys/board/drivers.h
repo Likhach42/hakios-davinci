@@ -36,6 +36,7 @@ void darwin_virtio_input_init(void);   /* virtio_input=1: QEMU's virtio pointer 
 void darwin_fts_init(void);            /* touchscreen=1: FocalTech FT3658U (feature touch-ft3658u) */
 void darwin_synaptics_init(void);      /* touchscreen=1: Synaptics TCM (feature touch-synaptics); -1 logs, posts nothing */
 void darwin_ft5x06_init(void);         /* touchscreen=1: a FocalTech FT5x06-family controller on I2C (feature touch-ft5x06) */
+void darwin_goodix_i2c_init(void);     /* touchscreen=1: a Goodix GT9886-family controller on I2C (feature touch-goodix-i2c) */
 void darwin_goodix_init(void);         /* touchscreen=1: the phone's Goodix or FocalTech touch screen (feature touch-goodix) */
 void darwin_touch_spi_init(void);      /* touchscreen=1: a Synaptics or a Novatek, whichever answers (feature touch-spi) */
 void darwin_prof_start(void);          /* darwin_prof=NAME: a sampling profiler (osfmk/arm64/prof.c) */
@@ -104,6 +105,7 @@ void darwin_goodix_quiesce(void);
 void darwin_fts_quiesce(void);
 void darwin_synaptics_quiesce(void);
 void darwin_ft5x06_quiesce(void);
+void darwin_goodix_i2c_quiesce(void);
 void darwin_touch_spi_quiesce(void);
 void darwin_torch_quiesce(void);
 void darwin_backlight_quiesce(void);
