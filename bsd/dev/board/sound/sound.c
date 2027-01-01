@@ -1,13 +1,13 @@
 /*
  * The sound, step 3: what the audio DSP's services are told so that the speakers play. Which TDM
  * interface and pins the amplifiers are on is the board's speaker { }; nothing here happens
- * unless boot-arg sound=N asks for it, with adsp=1 (bsd/dev/board/soc/adsp.c), which starts the DSP and
+ * unless boot-arg sound=N asks for it, with adsp=1 (board/adsp.c), which starts the DSP and
  * calls darwin_sound_dsp_up() once its audio services are up.
  *
  * Under Android the speakers' sound goes from the audio server through three of the DSP's
  * services: ASM, a stream the samples are written into; ADM, the matrix that routes a stream to
  * a device path ("COPP"); and AFE, the port at the SoC's interface. The amplifiers
- * (bsd/dev/board/sound/speaker.c) sit on one of the SoC's TDM interfaces, which the DSP runs; the board's
+ * (board/speaker.c) sit on one of the SoC's TDM interfaces, which the DSP runs; the board's
  * speaker { } tdm says which (the primary is Android's PRI_TDM_RX_0, AFE port 0x9000 in group
  * 0x9100). The samples themselves lie in memory of ours that the DSP reads through the
  * application processors' SMMU, as the SoC file's smmu { } audio-stream (Android:
@@ -26,16 +26,16 @@
  *            up, started once the clock runs, faded in to sound_below eighths of a dB under
  *            Android's own level (default 240: 30 dB under, the least it may be is 0, the most 960), faded
  *            out and powered down at the end. Audible.
- *   sound=4  what Darwin plays (/dev/darwin-audio, bsd/dev/board/sound/audio.c), until the run ends: the port
+ *   sound=4  what Darwin plays (/dev/darwin-audio, board/audio.c), until the run ends: the port
  *            and the stream as above, kept running (silence when Darwin writes nothing); the
  *            amplifiers set up once and powered down, started and faded in (the driver's quick
  *            fade) whenever a write is not silence, stopped after three seconds of silence; their
  *            level is what is set on the plug-in's volume control (ioctl DARWIN_AUDIO_SET_VOLUME):
  *            so far under sound_below, which stays the loudest, and at 0 they stay off. (Darwin sets
  *            that control only once, to the top, and applies its volume to the samples itself --
- *            see audio_plugin.c --; at its volume 0 it writes silence, and the
+ *            see components/audio/audio_plugin.c --; at its volume 0 it writes silence, and the
  *            amplifiers stay off for that too.) On their way the samples go through the speakers'
- *            guard (bsd/dev/board/sound/guard.c), in place of the DSP's speaker protection that Android has:
+ *            guard (board/guard.c), in place of the DSP's speaker protection that Android has:
  *            sound_gain eighths of a dB of gain (default and most 96, 12 dB: Darwin's own processing
  *            keeps its top that far under full scale), a high-pass filter, three averages of the
  *            power at the speakers and a peak limiter. sound_guard_as=N, for a test: the guard
@@ -43,7 +43,7 @@
  *            and holds back as it would there -- with sound_below=720 (the amplifiers at -90 dB)
  *            what it does at the loudest can be seen in the log and the recording without a sound.
  *            Amplifiers given up on (one would not start, or reported a fault, or did not answer)
- *            may not have been seen to power down (bsd/dev/board/sound/speaker.c tries again, every 200 ms): from
+ *            may not have been seen to power down (board/speaker.c tries again, every 200 ms): from
  *            then on until the run ends the DSP is sent silence in place of what Darwin plays.
  *
  * The numbers are Android's own, from the phone's live device tree (qcom,msm-dai-tdm-pri-rx and
@@ -71,7 +71,7 @@
  * The amplifiers are powered down on a panic's way out (darwin_sound_quiesce()).
  *
  * Message layouts: the files above, and Linux's sound/soc/qcom/qdsp6/ (q6afe.c, q6adm.c,
- * q6asm.c); the SMMU: bsd/dev/board/net/wifi.c, which does the same for the Wi-Fi's stream.
+ * q6asm.c); the SMMU: board/wifi.c, which does the same for the Wi-Fi's stream.
  */
 #include <kern/clock.h>
 #include <kern/locks.h>
@@ -83,22 +83,32 @@
 #include <pexpert/pexpert.h>
 #include <sys/systm.h>
 #include <sys/board/audio.h>
+#include <sys/board/umi_voice_audio.h>
 #include <vm/vm_kern.h>
 #include <vm/vm_kern_xnu.h>  /* xnu-12377: the KMA flags and kmem_alloc moved to the internal header */
 
 #include "kernel.h"
-#include "smmu_space.h"
+#include "smmu.h"
 #include "cache.h"
 #include "board.h"
 #include "log.h"
-#include "firmware.h"
 #include "time.h"
 
+/* The SMMU's match registers and contexts are found free and taken by the Wi-Fi's start as well (board/wifi.c). */
+extern lck_mtx_t darwin_smmu_lock;
 
 static LCK_GRP_DECLARE(sound_lock_group, "darwin-sound");
 static LCK_MTX_DECLARE(sound_lock, &sound_lock_group);  /* the path being set up or taken down */
 
+#define TFA_AMP                 (darwin_board_has(DARWIN_HAS_SPEAKER_TFA9874))
+#define AW_AMP                  (darwin_board_has(DARWIN_HAS_SPEAKER_AW88261))
 static uint32_t level, seconds = 3, below = 240, pause_ms = 1000, gain = DARWIN_GUARD_MAX_GAIN;
+static bool command_quiet;      /* tfadsp.h: its routine answers are not logged */
+/* sound_rx=1 test: the tone goes to the WCD937x receiver (AFE port 0xb030) instead of TFA9874. */
+extern bool darwin_mic_control_up(void);
+extern void darwin_mic_control_down(void);
+static bool rx_test, rx_taken, mic_ctrl_taken;
+static uint32_t play_port = 0x1000, play_channels = 2, play_open_bits = 24, play_format_bits = 16, play_period_bytes = 960 * 4;
 static uint32_t guard_as = UINT32_MAX;  /* boot-arg sound_guard_as=N: the guard reckons the amplifiers at most N under (a test) */
 static char last_write[96] = "nothing written";
 
@@ -193,6 +203,13 @@ static bool pins_taken;
 static void
 pins_on(void)
 {
+	if (TFA_AMP) {
+		/* the TFA9874's primary MI2S, as stock's active state has it: gpio51 (data out) output-high, gpio52 input */
+		tdm_pins[2].cfg = CFG_8MA;
+		tdm_pins[2].io = 0;
+		tdm_pins[3].cfg = CFG_8MA | CFG_OUTPUT;
+		tdm_pins[3].io = 2;
+	}
 	for (unsigned i = 0; i < TDM_PINS; i++) {
 		tdm_pins[i].pin = darwin_board()->speaker.sound_pin[i];
 		snprintf(tdm_pins[i].name, sizeof(tdm_pins[i].name), "gpio%u (%s)", tdm_pins[i].pin, tdm_pins[i].what);
@@ -273,11 +290,17 @@ command(const char *what, uint8_t service, uint16_t port, uint32_t opcode, const
 		answer = &local;
 	}
 	snprintf(last_write, sizeof(last_write), "sent %s (opcode %#x)", what, opcode);
-	if (!darwin_adsp_apr(service, port, 0, opcode, payload, length, APR_WAIT_MS, answer)) {
-		say("sound: %s (opcode %#x to service %u, port %#x): NO ANSWER\n", what, opcode, service, port);
+	if (!(wanted != 0 ? darwin_adsp_apr_expect(service, port, 0, opcode, payload, length, APR_WAIT_MS, wanted, answer) :
+	    darwin_adsp_apr(service, port, 0, opcode, payload, length, APR_WAIT_MS, answer))) {
+		if (!command_quiet) {
+			say("sound: %s (opcode %#x to service %u, port %#x): NO ANSWER\n", what, opcode, service, port);
+		}
 		return false;
 	}
 	if (answer->opcode == APR_BASIC_RSP_RESULT && answer->words[0] == opcode) {
+		if (answer->words[1] == 0 && command_quiet) {
+			return wanted == 0;
+		}
 		say("sound: %s: %s%s\n", what, answer->words[1] == 0 ? "done" : "REFUSED: ", answer->words[1] == 0 ? "" :
 		    darwin_apr_status_name(answer->words[1]));
 		return answer->words[1] == 0 && wanted == 0;
@@ -297,6 +320,7 @@ command(const char *what, uint8_t service, uint16_t port, uint32_t opcode, const
 #define AFE_PORT_CMD_SET_PARAM_V2               0x000100efu
 #define AFE_SVC_CMD_SET_PARAM                   0x000100f3u
 #define AFE_MODULE_AUDIO_DEV_INTERFACE          0x0001020cu
+#define AFE_PARAM_ID_I2S_CONFIG                 0x0001020du
 #define AFE_PARAM_ID_TDM_CONFIG                 0x0001029du
 #define AFE_MODULE_TDM                          0x0001028au
 #define AFE_PARAM_ID_PORT_SLOT_MAPPING_CONFIG   0x00010297u
@@ -313,16 +337,34 @@ command(const char *what, uint8_t service, uint16_t port, uint32_t opcode, const
  * vendor's kernel has it, the port's number + 0x100).
  */
 #define TDM                     ((uint32_t)darwin_board()->speaker.tdm)
-#define PORT                    ((uint16_t)(0x9000u + 0x10u * TDM))     /* *_TDM_RX_0 */
-#define GROUP                   ((uint16_t)(PORT + 0x100u))     /* *_TDM_RX */
-#define GROUP_OTHER_PORT        ((uint16_t)(PORT + 2u))         /* *_TDM_RX_1 */
+#define MI2S_PORT               0x1000u         /* AFE_PORT_ID_PRIMARY_MI2S_RX */
+#define PORT                    (TFA_AMP ? MI2S_PORT : (0x9000u + 0x10u * TDM))     /* PRIMARY_MI2S_RX or *_TDM_RX_0 */
+#define GROUP                   (PORT + 0x100u)                 /* *_TDM_RX */
+#define GROUP_OTHER_PORT        (PORT + 2u)                     /* *_TDM_RX_1 */
 #define PORT_INVALID            0xffff
-#define CLOCK_TDM_IBIT          (0x200u + 2u * TDM)             /* Q6AFE_LPASS_CLK_ID_*_TDM_IBIT */
+#define CLOCK_IBIT              (TFA_AMP ? 0x100u : (0x200u + 2u * TDM))        /* PRI_MI2S_IBIT or *_TDM_IBIT */
+#define CLOCK_COUPLE_NO         1
 #define CLOCK_INVERT_COUPLE_NO  4
 #define RATE                    48000
 #define SLOTS                   2
 #define SLOT_BITS               32
 #define PORT_BITS               32              /* the mixer path's S32_LE */
+#define MI2S_BITS               16
+#define MI2S_BCLK               (RATE * MI2S_BITS * SLOTS)
+
+struct afe_i2s {
+	uint32_t version;
+	uint16_t bit_width, channel_mode, mono_stereo, ws_src;
+	uint32_t rate;
+	uint16_t data_format, reserved;
+} __attribute__((packed));
+
+struct afe_i2s_cfg {
+	uint32_t version;
+	uint16_t bits, channel_mode, mono_stereo, ws_source;
+	uint32_t rate;
+	uint16_t data_format, reserved;
+} __attribute__((packed));
 
 struct afe_param {
 	uint32_t module, param;
@@ -380,13 +422,13 @@ afe_service_param(const char *what, uint32_t module, uint32_t param, const void 
 
 /* A parameter of the port. */
 static bool
-afe_port_param(const char *what, uint32_t module, uint32_t param, const void *data, uint16_t size)
+afe_port_param(const char *what, uint16_t port, uint32_t module, uint32_t param, const void *data, uint16_t size)
 {
 	uint8_t packet[16 + sizeof(struct afe_param) + 64];
 	struct afe_param *p = (struct afe_param *)(packet + 16);
 
 	bzero(packet, sizeof(packet));
-	*(uint16_t *)packet = PORT;
+	*(uint16_t *)packet = port;
 	*(uint16_t *)(packet + 2) = (uint16_t)(sizeof(*p) + size);
 	p->module = module;
 	p->param = param;
@@ -396,19 +438,43 @@ afe_port_param(const char *what, uint32_t module, uint32_t param, const void *da
 }
 
 static bool clock_on, group_on, port_on;
+static void tfadsp_start(void);         /* (drivers/board/tfadsp.h, included below) */
+static void tfadsp_off(void);
 
 static bool
 afe_clock(bool on)
 {
-	struct afe_clock_set clock = { 1, CLOCK_TDM_IBIT, RATE * SLOT_BITS * SLOTS, CLOCK_INVERT_COUPLE_NO, 0, on };
+	struct afe_clock_set clock = { 1, CLOCK_IBIT, TFA_AMP ? MI2S_BCLK : RATE * SLOT_BITS * SLOTS,
+		                       TFA_AMP ? CLOCK_COUPLE_NO : CLOCK_INVERT_COUPLE_NO, 0, on };
 
-	return afe_service_param(on ? "the TDM bit clock at 3.072 MHz, on" : "the TDM bit clock, off", AFE_MODULE_CLOCK_SET,
+	return afe_service_param(TFA_AMP ? (on ? "the MI2S bit clock at 1.536 MHz, on" : "the MI2S bit clock, off") :
+	           (on ? "the TDM bit clock at 3.072 MHz, on" : "the TDM bit clock, off"), AFE_MODULE_CLOCK_SET,
 	           AFE_PARAM_ID_CLOCK_SET, &clock, sizeof(clock));
 }
 
 static bool
 afe_on(void)
 {
+	uint16_t start[2] = { PORT, 0 };
+
+	if (TFA_AMP) {
+		struct afe_i2s i2s = { 1, MI2S_BITS, 1 /* AFE_PORT_I2S_SD0 */, 1 /* stereo */, 1 /* internal WS */, RATE, 0, 0 };
+
+		say("sound: the amplifier's MI2S interface: PRIMARY_MI2S_RX, port %#x, bit clock %#x at %u Hz, SD0, 16-bit stereo\n",
+		    PORT, CLOCK_IBIT, MI2S_BCLK);
+		announce("the DSP is asked for the MI2S bit clock, the I2S config of the port and its start (AFE)");
+		clock_on = afe_clock(true);
+		if (!clock_on) {
+			return false;
+		}
+		tfadsp_start();         /* speaker protection on the ADSP; off unless tfadsp=1 (sound=4) */
+		if (!afe_port_param("the MI2S port: 2 channels of 16 bits at 48 kHz, SD0, internal WS, linear PCM", PORT,
+		    AFE_MODULE_AUDIO_DEV_INTERFACE, AFE_PARAM_ID_I2S_CONFIG, &i2s, sizeof(i2s))) {
+			return false;
+		}
+		port_on = command("the MI2S port, started", APR_SVC_AFE, 0, AFE_PORT_CMD_DEVICE_START, start, sizeof(start), 0, NULL);
+		return port_on;
+	}
 	struct afe_group_tdm group = {
 		.version = 1, .group = GROUP, .ports = { PORT, GROUP_OTHER_PORT, PORT_INVALID, PORT_INVALID, PORT_INVALID,
 		                                         PORT_INVALID, PORT_INVALID, PORT_INVALID },
@@ -421,10 +487,9 @@ afe_on(void)
 	};
 	struct afe_slot_mapping mapping = { .version = 1, .channels = 2, .bits = PORT_BITS, .align = 0,
 		                            .offsets = { 0, 4, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff } };
-	uint16_t start[2] = { PORT, 0 };
 
 	say("sound: the amplifiers' TDM interface: %u (speaker { } tdm), its port %#x in group %#x (with %#x), its bit clock %#x\n", TDM,
-	    PORT, GROUP, GROUP_OTHER_PORT, CLOCK_TDM_IBIT);
+	    PORT, GROUP, GROUP_OTHER_PORT, CLOCK_IBIT);
 	announce("the DSP is asked for the TDM interface's bit clock, the group, the port and its start (AFE)");
 	clock_on = afe_clock(true);
 	if (!clock_on) {
@@ -438,8 +503,8 @@ afe_on(void)
 		return false;
 	}
 	if (!afe_port_param("the port: 2 channels of 32 bits at 48 kHz in 2 slots, sync 0 1, inverted, delay 1",
-	    AFE_MODULE_AUDIO_DEV_INTERFACE, AFE_PARAM_ID_TDM_CONFIG, &tdm, sizeof(tdm)) ||
-	    !afe_port_param("the port's slots: channels at bytes 0 and 4", AFE_MODULE_TDM, AFE_PARAM_ID_PORT_SLOT_MAPPING_CONFIG,
+	    PORT, AFE_MODULE_AUDIO_DEV_INTERFACE, AFE_PARAM_ID_TDM_CONFIG, &tdm, sizeof(tdm)) ||
+	    !afe_port_param("the port's slots: channels at bytes 0 and 4", PORT, AFE_MODULE_TDM, AFE_PARAM_ID_PORT_SLOT_MAPPING_CONFIG,
 	    &mapping, sizeof(mapping))) {
 		return false;
 	}
@@ -457,6 +522,7 @@ afe_off(void)
 		command("the port, stopped", APR_SVC_AFE, 0, AFE_PORT_CMD_DEVICE_STOP, stop, sizeof(stop), 0, NULL);
 		port_on = false;
 	}
+	tfadsp_off();
 	if (group_on) {
 		afe_service_param("the group, off", AFE_MODULE_GROUP_DEVICE, AFE_PARAM_ID_GROUP_DEVICE_ENABLE, &disable,
 		    sizeof(disable));
@@ -470,6 +536,13 @@ afe_off(void)
 
 /* ---- the DSP's view of our memory: stream 0x1801 of the SMMU ------------------------------------------- */
 
+static struct block apps_smmu = { "apps smmu", 0, 0x2000 };     /* where: the SoC file's smmu { }, at the start */
+static struct block apps_smmu_second = { "apps smmu", 0, 0x1000 };              /* the second page: a word per context */
+static struct block apps_smmu_context = { "apps smmu, the audio context", 0, 0x1000 };
+#define SMMU_SCTLR_ON           (1u << 0 | 1u << 1 | 1u << 2 | 1u << 5 | 1u << 8 | 1u << 12)
+#define PTE_ADDRESS             0x0000fffffffff000ull
+#define AUDIO_PTE               (3ull | 1ull << 6 | 2ull << 8 | 1ull << 10 | 1ull << 11)       /* as board/wifi.c's */
+
 #define AUDIO_STREAM            (darwin_board()->smmu.audio_stream[0])     /* the SoC file's smmu { } */
 #define AUDIO_STREAM_MASK       (darwin_board()->smmu.audio_stream[1])
 #define AUDIO_ADDRESSES         0x10000000ull   /* dt: qcom,iommu-dma-addr-pool of qcom,msm-audio-ion */
@@ -479,36 +552,200 @@ afe_off(void)
 #define PERIOD_FRAMES           960             /* 20 ms */
 #define PERIOD_BYTES            (PERIOD_FRAMES * 4)
 #define BUFFER_BYTES            (PERIODS * 4096)        /* a page each */
-#define MIC_BYTES               (16 * 4096)             /* the microphones' (bsd/dev/board/sound/mic.c), behind the periods */
-#define SHARED_BYTES            (BUFFER_BYTES + MIC_BYTES)
+#define MIC_BYTES               (16 * 4096)             /* the microphones' (board/mic.c), behind the periods */
+#define TFADSP_BYTES            4096                    /* the speaker protection's page (tfadsp.h), behind the microphones' */
+#define TFADSP_AT               (BUFFER_BYTES + MIC_BYTES)
+#define SHARED_BYTES            (TFADSP_AT + TFADSP_BYTES)
 
-/* (passed: the boot chain lets the stream through untranslated, and the DSP is given the memory's own addresses) */
-static struct darwin_smmu_space space = { .who = "sound", .say = say, .streams = 1, .pass_will_do = true };
+static struct {
+	bool found, on, passed;         /* passed: the boot chain lets the stream through untranslated */
+	uint32_t page, pages, match, context, old_smr, old_s2cr, old_sctlr;
+	vm_offset_t tables;             /* three of 4K: the root, one of the second level, one of the third */
+} space;
 static vm_offset_t buffer;              /* BUFFER_BYTES of ours, the periods (and MIC_BYTES behind them: the microphones') */
 static uint64_t buffer_address;         /* as the DSP is to know it */
 
-/* Our buffer behind the DSP's addresses from AUDIO_ADDRESSES on, through a context of ours. With darwin_smmu_lock held. */
+static bool
+space_find(void)
+{
+	bool used[256] = { false };
+	uint32_t scr0 = get(&apps_smmu, "scr0", SMMU_SCR0), idr0 = get(&apps_smmu, "idr0", SMMU_IDR0);
+	uint32_t idr1 = get(&apps_smmu, "idr1", SMMU_IDR1), matches = idr0 & 0xff, contexts = idr1 & 0xff;
+
+	if (scr0 & 1u << 3) {
+		say("sound: this SMMU numbers its streams with 16 bits, which nothing here is written for\n");
+		return false;
+	}
+	space.page = idr1 >> 31 ? 0x10000 : 0x1000;
+	space.pages = 2u << (idr1 >> 28 & 7);
+	if (2 * space.pages * space.page != 0x100000) {
+		say("sound: the SMMU says it has 2 x %u pages of %#x bytes, not a megabyte: its contexts are not looked for\n",
+		    space.pages, space.page);
+		return false;
+	}
+	space.match = ~0u;
+	for (uint32_t n = 0; n < matches && SMMU_SMR(n) < 0xc00; n++) {
+		uint32_t smr = rd(apps_smmu.base + SMMU_SMR(n)), s2cr = rd(apps_smmu.base + SMMU_S2CR(n));
+		uint32_t stream = smr & 0x7fff, mask = smr >> 16 & 0x7fff;
+
+		if (smr >> 31) {
+			used[s2cr & 0xff] = true;
+			if (((stream ^ AUDIO_STREAM) & ~mask) == 0) {
+				say("sound: match register %u covers the audio stream already: stream %#x mask %#x, s2cr %#x\n", n,
+				    stream, mask, s2cr);
+				if ((s2cr >> 16 & 3) == 1) {
+					space.passed = true;
+					return true;
+				}
+				say("sound: ... and does not let it through untranslated: it is somebody's, and is left alone\n");
+				return false;
+			}
+		} else if (space.match == ~0u) {
+			space.match = n;
+			space.old_smr = smr;
+			space.old_s2cr = s2cr;
+		}
+	}
+	for (space.context = 0; space.context < contexts && used[space.context]; space.context++) {
+	}
+	if (space.match == ~0u || space.context >= contexts) {
+		say("sound: the SMMU has no match register or no context left\n");
+		return false;
+	}
+	apps_smmu_second.phys = apps_smmu.phys + space.page;
+	if (apps_smmu_context.phys != apps_smmu.phys + (space.pages + space.context) * space.page) {
+		/*
+		 * A context other than the one an earlier look found (that look came to nothing, or the one it found was
+		 * given back and taken by somebody else since): mapped where it is. The mapping of the old one would have
+		 * this one's registers written into that one -- which may be the Wi-Fi's or the modem's by now.
+		 */
+		apps_smmu_context.phys = apps_smmu.phys + (space.pages + space.context) * space.page;
+		apps_smmu_context.base = 0;
+	}
+	say("sound: the boot chain has set nothing up for stream %#x; free: match register %u (smr %#x, s2cr %#x) and context %u, at "
+	    "%#x\n", AUDIO_STREAM, space.match, space.old_smr, space.old_s2cr, space.context, apps_smmu_context.phys);
+	space.old_sctlr = get(&apps_smmu_context, "sctlr", SMMU_CB_SCTLR);
+	if (space.old_sctlr & 1) {
+		say("sound: CONTEXT %u IS SWITCHED ON although no stream is sent through it: it is somebody's, and is left alone\n",
+		    space.context);
+		return false;
+	}
+	space.found = true;
+	return true;
+}
+
+static void
+space_faults(void)
+{
+	uint32_t status, global;
+
+	if (!space.on) {
+		return;
+	}
+	status = rd(apps_smmu_context.base + SMMU_CB_FSR);
+	global = rd(apps_smmu.base + SMMU_SGFSR);
+	if ((status & SMMU_FSR_ALL) == 0 && global == 0) {
+		say("sound: the SMMU has refused the DSP nothing (context %u: fsr %#x; sgfsr 0)\n", space.context, status);
+		return;
+	}
+	say("sound: THE SMMU HAS REFUSED A REQUEST: context %u: status %#x, address %#llx, syndrome %#x; the SMMU as a whole: status "
+	    "%#x, stream %#x\n", space.context, status, (uint64_t)rd(apps_smmu_context.base + SMMU_CB_FAR + 4) << 32 |
+	    rd(apps_smmu_context.base + SMMU_CB_FAR), rd(apps_smmu_context.base + SMMU_CB_FSYNR0), global,
+	    rd(apps_smmu.base + SMMU_SGFSYNR1));
+}
+
+static void space_off(void);
+
+/* Our buffer behind the DSP's addresses from AUDIO_ADDRESSES on, through a context of ours. */
 static bool
 space_on(void)
 {
-	space.stream[0].id = AUDIO_STREAM;
-	space.stream[0].mask = AUDIO_STREAM_MASK;
-	if (!darwin_smmu_find(&space)) {
+	uint64_t *root, *second, *third, table_root;
+	uint32_t smr = SMMU_SMR(space.match), s2cr = SMMU_S2CR(space.match), sees = 1u << 31 | (uint32_t)AUDIO_STREAM_MASK << 16 | AUDIO_STREAM;
+
+	/* (made once and kept: the next user after the last has left finds them as they were, the same buffer behind them) */
+	if (space.tables == 0 &&
+	    kmem_alloc(kernel_map, &space.tables, 3 * 4096, KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+		space.tables = 0;
 		return false;
 	}
-	if (space.passed) {
-		return true;
+	root = (uint64_t *)space.tables;
+	second = (uint64_t *)(space.tables + 4096);
+	third = (uint64_t *)(space.tables + 8192);
+	root[AUDIO_ADDRESSES >> 30 & 0x1ff] = kvtophys((vm_offset_t)second) | 3;
+	second[AUDIO_ADDRESSES >> 21 & 0x1ff] = kvtophys((vm_offset_t)third) | 3;
+	for (unsigned page = 0; page < SHARED_BYTES / 4096; page++) {
+		third[(AUDIO_ADDRESSES >> 12 & 0x1ff) + page] = kvtophys(buffer + 4096 * page) | AUDIO_PTE;
 	}
+	darwin_cache_flush(space.tables, space.tables + 3 * 4096);
+	table_root = kvtophys(space.tables) | (uint64_t)space.context << 48;
+	say("sound: THE SMMU IS ABOUT TO BE WRITTEN: context %u gets page tables of ours (root %#llx) for the %u KB of the periods and the microphones' "
+	    "at %#llx, and match register %u sends stream %#x through it\n", space.context, table_root & PTE_ADDRESS,
+	    SHARED_BYTES / 1024, AUDIO_ADDRESSES, space.match, AUDIO_STREAM);
 	if (pause_ms) {
 		sleep_ms(pause_ms);
 	}
-	/* (entered once and kept: the next user after the last has left finds the tables as they were, the same buffer behind them) */
-	return darwin_smmu_map_kernel(&space, AUDIO_ADDRESSES, buffer, SHARED_BYTES, SMMU_MEMORY) && darwin_smmu_on(&space);
+	put(&apps_smmu_context, "sctlr", SMMU_CB_SCTLR, 0);
+	put(&apps_smmu_second, "cba2r", SMMU_CBA2R(space.context), SMMU_CBA2R_64_BIT);
+	put(&apps_smmu_second, "cbar", SMMU_CBAR(space.context), SMMU_CBAR_STAGE_1);
+	put(&apps_smmu_context, "tcr2", SMMU_CB_TCR2, SMMU_TCR2);
+	put(&apps_smmu_context, "tcr", SMMU_CB_TCR, SMMU_TCR_39_BITS);
+	put(&apps_smmu_context, "ttbr0, low", SMMU_CB_TTBR0, (uint32_t)table_root);
+	put(&apps_smmu_context, "ttbr0, high", SMMU_CB_TTBR0 + 4, (uint32_t)(table_root >> 32));
+	put(&apps_smmu_context, "ttbr1, low", SMMU_CB_TTBR1, 0);
+	put(&apps_smmu_context, "ttbr1, high", SMMU_CB_TTBR1 + 4, 0);
+	put(&apps_smmu_context, "mair0", SMMU_CB_MAIR0, SMMU_MAIR0);
+	put(&apps_smmu_context, "mair1", SMMU_CB_MAIR1, 0);
+	put(&apps_smmu_context, "fsr", SMMU_CB_FSR, SMMU_FSR_ALL);
+	put(&apps_smmu_context, "tlbiasid", SMMU_CB_TLBIASID, space.context);
+	put(&apps_smmu_context, "tlbsync", SMMU_CB_TLBSYNC, 1);
+	for (unsigned ms = 0; rd(apps_smmu_context.base + SMMU_CB_TLBSTATUS) & 1; ms++) {
+		if (ms == 100) {
+			say("sound: the SMMU does not finish forgetting old translations\n");
+			return false;
+		}
+		sleep_ms(1);
+	}
+	put(&apps_smmu_context, "sctlr", SMMU_CB_SCTLR, SMMU_SCTLR_ON);
+	space.on = true;
+	put(&apps_smmu, "s2cr", s2cr, space.context);
+	put(&apps_smmu, "smr", smr, sees);
+	if (get(&apps_smmu, "smr", smr) != sees || (get(&apps_smmu, "s2cr", s2cr) & 0x300ff) != space.context ||
+	    !(get(&apps_smmu_context, "sctlr", SMMU_CB_SCTLR) & 1) ||
+	    get(&apps_smmu_context, "ttbr0, low", SMMU_CB_TTBR0) != (uint32_t)table_root) {
+		say("sound: THE SMMU DID NOT TAKE WHAT WAS WRITTEN: stream %#x is not going through context %u\n", AUDIO_STREAM,
+		    space.context);
+		space_off();            /* (nobody uses it now: what was written is put back, not left behind) */
+		return false;
+	}
+	say("sound: THE AUDIO STREAM GOES THROUGH CONTEXT %u of the SMMU, with our page tables\n", space.context);
+	return true;
+}
+
+static void
+space_off(void)
+{
+	if (!space.on) {
+		return;
+	}
+	space_faults();
+	say("sound: the audio stream and context %u of the SMMU are put back as they were found\n", space.context);
+	put(&apps_smmu, "smr", SMMU_SMR(space.match), space.old_smr);
+	put(&apps_smmu, "s2cr", SMMU_S2CR(space.match), space.old_s2cr);
+	put(&apps_smmu_context, "sctlr", SMMU_CB_SCTLR, space.old_sctlr);
+	get(&apps_smmu, "smr", SMMU_SMR(space.match));
+	space.on = false;
+	/*
+	 * The match register and the context are free again, and the Wi-Fi's start or the modem's (board/wifi.c,
+	 * board/mpss.c) may take them before the next user of ours comes: that one looks for free ones again, and does
+	 * not write its stream over somebody's.
+	 */
+	space.found = false;
 }
 
 /*
  * The DSP's view of our memory is one: the sound's periods and the microphones' buffers behind them
- * (bsd/dev/board/sound/mic.c), through the same stream and context. Whoever comes first sets it up, whoever
+ * (board/mic.c), through the same stream and context. Whoever comes first sets it up, whoever
  * leaves last takes it down. user: 0 the sound, 1 the microphones. With darwin_smmu_lock held.
  */
 static uint32_t space_users;
@@ -523,7 +760,11 @@ shared_get(unsigned user)
 			say("sound: no memory for the DSP's buffers\n");
 			return false;
 		}
-		if (!space_on()) {
+		if (!space.found && !space.passed && !space_find()) {
+			return false;
+		}
+		if (!space.passed && !space.on && !space_on()) {
+			space.found = false;    /* (the next try looks for free ones again, as after space_off()) */
 			return false;
 		}
 		buffer_address = space.passed ? (kvtophys(buffer) | AUDIO_STREAM_BITS) : (AUDIO_ADDRESSES | AUDIO_STREAM_BITS);
@@ -548,7 +789,7 @@ shared_put(unsigned user)
 	}
 	space_users &= ~(1u << user);
 	if (space_users == 0) {
-		darwin_smmu_off(&space);
+		space_off();
 	}
 }
 
@@ -557,6 +798,17 @@ darwin_audio_dsp_memory(uintptr_t *memory, uint64_t *dsp_address, uint32_t *byte
 {
 	bool ok;
 
+	/*
+	 * The sound's own start sets this; the microphones may start without it (sound=0), and the SMMU
+	 * block must be known before shared_get() looks at its registers.
+	 */
+	if (apps_smmu.phys == 0) {
+		apps_smmu.phys = darwin_board()->smmu.apps;
+	}
+	if (apps_smmu.phys == 0 || darwin_board()->smmu.audio_stream[0] == 0) {
+		say("sound: no SMMU or audio stream for the DSP's memory (smmu { })\n");
+		return false;
+	}
 	lck_mtx_lock(&darwin_smmu_lock);
 	ok = shared_get(1);
 	lck_mtx_unlock(&darwin_smmu_lock);
@@ -605,6 +857,7 @@ darwin_audio_dsp_memory_put(void)
 #define WRITE_TOKEN                             0x80000000u     /* | the period: what a write's "done" carries back */
 #define PCM_CHANNEL_FL                          1
 #define PCM_CHANNEL_FR                          2
+#define PCM_CHANNEL_FC                          3
 
 static volatile bool stopping;          /* the run is ending: whatever plays stops */
 static bool mapped, copp_open, stream_open;
@@ -656,8 +909,9 @@ stream_on(void)
 		uint16_t channels, bits;
 		uint32_t rate;
 		uint8_t map[8];
-	} __attribute__((packed)) open = { 0, ADM_PATH_PLAYBACK, PORT, 0xffff, ADM_TOPOLOGY_NONE, 2, ADM_BITS, RATE,
-		                           { PCM_CHANNEL_FL, PCM_CHANNEL_FR } };
+	} __attribute__((packed)) open = { 0, ADM_PATH_PLAYBACK, (uint16_t)play_port, 0xffff, ADM_TOPOLOGY_NONE,
+	                                   (uint16_t)play_channels, (uint16_t)play_open_bits, RATE,
+		                           { PCM_CHANNEL_FL, PCM_CHANNEL_FR, 0, 0, 0, 0, 0, 0 } };
 	struct {
 		uint32_t matrix, sessions;
 		uint16_t session, copps;
@@ -667,17 +921,25 @@ stream_on(void)
 		uint32_t flags;
 		uint16_t sink, bits;
 		uint32_t topology, format;
-	} __attribute__((packed)) write = { 0, 0, 16, ASM_TOPOLOGY_NONE, ASM_MEDIA_FMT_MULTI_CHANNEL_PCM_V2 };
+	} __attribute__((packed)) write = { 0, 0, (uint16_t)play_format_bits, ASM_TOPOLOGY_NONE, ASM_MEDIA_FMT_MULTI_CHANNEL_PCM_V2 };
 	struct {
 		uint32_t size;
 		uint16_t channels, bits;
 		uint32_t rate;
 		uint16_t is_signed, reserved;
 		uint8_t map[8];
-	} __attribute__((packed)) format = { 20, 2, 16, RATE, 1, 0, { PCM_CHANNEL_FL, PCM_CHANNEL_FR } };
+	} __attribute__((packed)) format = { 20, (uint16_t)play_channels, (uint16_t)play_format_bits, RATE, 1, 0,
+	                                      { PCM_CHANNEL_FL, PCM_CHANNEL_FR, 0, 0, 0, 0, 0, 0 } };
 	uint32_t run[3] = { 0, 0, 0 };
 	struct darwin_apr_answer answer;
 
+	/* QDSP6 mono streams use PCM_CHANNEL_FC; FL/FR are for stereo. */
+	if (play_channels == 1) {
+		open.map[0] = PCM_CHANNEL_FC;
+		open.map[1] = 0;
+		format.map[0] = PCM_CHANNEL_FC;
+		format.map[1] = 0;
+	}
 	announce("the DSP is given our periods (ASM), a device path to the port (ADM) and a stream routed to it (ASM)");
 	if (!command("our periods, mapped for the DSP", APR_SVC_ASM, 0, ASM_CMD_SHARED_MEM_MAP_REGIONS, &map, sizeof(map),
 	    ASM_CMDRSP_SHARED_MEM_MAP_REGIONS, &answer)) {
@@ -686,7 +948,7 @@ stream_on(void)
 	mapped = true;
 	map_handle = answer.words[0];
 	say("sound: our %u KB at %#llx are the DSP's handle %#x\n", BUFFER_BYTES / 1024, buffer_address, map_handle);
-	if (!command("a device path to the port: playback, no processing, 2 channels of 24 bits at 48 kHz", APR_SVC_ADM, PORT,
+	if (!command("a device path to the port: playback, no processing, 16 bits at 48 kHz", APR_SVC_ADM, (uint16_t)play_port,
 	    ADM_CMD_DEVICE_OPEN_V5, &open, sizeof(open), ADM_CMDRSP_DEVICE_OPEN_V5, &answer)) {
 		return false;
 	}
@@ -729,6 +991,8 @@ stream_off(void)
 	}
 }
 
+#include "tfadsp.h"
+
 /* ---- the test tone ----------------------------------------------------------------------------------- */
 
 /* 1 kHz at 48 kHz, -20 dBFS (a peak of 3277): one cycle */
@@ -748,18 +1012,19 @@ period_fill(unsigned period, bool silent)
 	for (unsigned frame = 0; frame < PERIOD_FRAMES; frame++) {
 		int16_t sample = silent ? 0 : tone[tone_at++ % 48];
 
-		samples[2 * frame] = sample;
-		samples[2 * frame + 1] = sample;
+		for (unsigned ch = 0; ch < play_channels; ch++) {
+			samples[frame * play_channels + ch] = sample;
+		}
 	}
 	/* the DSP reads memory, not our caches */
-	darwin_cache_clean((uintptr_t)samples, (uintptr_t)samples + PERIOD_BYTES);
+	darwin_cache_clean((uintptr_t)samples, (uintptr_t)samples + play_period_bytes);
 }
 
 static bool
 period_write(unsigned period)
 {
 	uint32_t write[8] = { (uint32_t)(buffer_address + 4096 * period), (uint32_t)((buffer_address + 4096 * period) >> 32),
-		              map_handle, PERIOD_BYTES, period, 0, 0, 0 };
+		              map_handle, play_period_bytes, period, 0, 0, 0 };
 
 	return darwin_adsp_apr(APR_SVC_ASM, STREAM_PORT, WRITE_TOKEN | period, ASM_DATA_CMD_WRITE_V2, write, sizeof(write), 0, NULL);
 }
@@ -825,6 +1090,9 @@ play(uint32_t ms, bool amplifiers)
 			ok = false;
 			break;
 		}
+		if (tfadsp.on) {
+			tfadsp_tick(now, began);
+		}
 		if (amplifiers && now - last_look >= 200000) {
 			last_look = now;
 			healthy_looks++;
@@ -853,7 +1121,7 @@ play(uint32_t ms, bool amplifiers)
 /* ---- sound=4: what Darwin plays ------------------------------------------------------------------------------ */
 
 /*
- * /dev/darwin-audio's writer (the audio server's real-time thread, bsd/dev/board/sound/audio.c) puts frames
+ * /dev/darwin-audio's writer (the audio server's real-time thread, board/audio.c) puts frames
  * into a ring and does not wait; the feeder, a thread of ours, takes them from there into each
  * period the DSP gives back (and silence when there is nothing), so the stream never stops
  * while the run lasts. The amplifiers are only on while there is sound: the watcher starts them
@@ -861,21 +1129,26 @@ play(uint32_t ms, bool amplifiers)
  * seconds of silence or no writes.
  */
 #define RING_FRAMES             32768           /* 0.68 s; a power of two, the indices run on and wrap */
-#define SILENCE                 8               /* samples no larger than this are silence (as bsd/dev/board/sound/audio.c's) */
+#define SILENCE                 8               /* samples no larger than this are silence (as board/audio.c's) */
 #define QUIET_BEFORE_OFF_US     3000000ull
 
 static int16_t ring[RING_FRAMES * 2];
 static volatile uint32_t ring_head, ring_tail;  /* frames: written by the sink, taken by the feeder */
 static volatile uint64_t last_sound_us;         /* when the latest write that was not silence came */
 static volatile bool feeder_runs, watcher_runs;
+static volatile bool voice_claimed;             /* umi_voice_route.h: a call owns the AFE port and amplifier */
+static bool voice_feeder_parked, voice_watcher_parked;
 static uint64_t fed_frames, silent_frames, darwin_frames, dropped_frames;
 static volatile bool cut_off;                   /* the amplifiers given up on: none of Darwin's sound goes to the DSP */
 static volatile uint32_t darwin_peak;              /* the largest sample since the amplifiers last started */
 
-/* From the writer's thread, under bsd/dev/board/sound/audio.c's lock: never waits. */
+/* From the writer's thread, under board/audio.c's lock: never waits. */
 static uint32_t
 darwin_sink(const int16_t *frames, uint32_t count)
 {
+	if (__atomic_load_n(&voice_claimed, __ATOMIC_ACQUIRE)) {
+		return count;            /* a call owns the port: Darwin's samples are taken and let go */
+	}
 	uint32_t head = ring_head, room = RING_FRAMES - (head - ring_tail), taken = count < room ? count : room;
 	bool sound = false;
 
@@ -910,7 +1183,9 @@ db_text(char *text, int tenths)
 	return text;
 }
 
-/* What the guard has done since it was last said (bsd/dev/board/sound/guard.c), as one line; nothing if `quiet'. */
+static void guard_refresh(void);
+
+/* What the guard has done since it was last said (board/guard.c), as one line; nothing if `quiet'. */
 static void
 guard_say(const char *when, bool quiet)
 {
@@ -950,8 +1225,12 @@ period_fill_darwin(unsigned period)
 	bzero(samples + 2 * kept, (PERIOD_FRAMES - kept) * 4);
 	OSMemoryBarrier();
 	ring_tail = tail + n;
-	/* the guard, on every period, silence too: its filter and its averages go on (bsd/dev/board/sound/guard.c) */
+	/* the guard, on every period, silence too: its filter and its averages go on (board/guard.c) */
+	guard_refresh();
 	darwin_guard_process(samples, PERIOD_FRAMES);
+	if (tfadsp.on) {
+		tfadsp_sent(samples, PERIOD_FRAMES);
+	}
 	/*
 	 * (and looked at again after it: the amplifiers given up on while this period was in the guard, it may have gone
 	 * through as nothing that reaches the speakers -- DARWIN_GUARD_SILENT, no limit -- and is not sent)
@@ -997,6 +1276,27 @@ feeder_thread(__unused void *parameter, __unused wait_result_t result)
 		uint32_t back = returned, due;
 		static bool was_on;
 
+		if (__atomic_load_n(&voice_claimed, __ATOMIC_ACQUIRE)) {
+			__atomic_store_n(&voice_feeder_parked, true, __ATOMIC_RELEASE);
+			while (__atomic_load_n(&voice_claimed, __ATOMIC_ACQUIRE) && !stopping) {
+				sleep_ms(2);
+			}
+			__atomic_store_n(&voice_feeder_parked, false, __ATOMIC_RELEASE);
+			if (stopping) {
+				break;
+			}
+			returned = 0;
+			for (unsigned p = 0; p < PERIODS; p++) {
+				period_fill_darwin(p);
+				if (period_write(p)) {
+					sent++;
+				} else {
+					failed++;
+					unsent |= 1u << p;
+				}
+			}
+		}
+
 		if (guard_on && !was_on) {
 			guard_say("", true);    /* (what it did to the silence meanwhile is of no interest) */
 			guard_periods = 0;
@@ -1024,6 +1324,9 @@ feeder_thread(__unused void *parameter, __unused wait_result_t result)
 				}
 			}
 		}
+		if (guard_on) {
+			tfadsp_tick(now_us(), 0);
+		}
 		sleep_ms(2);
 	}
 	say("sound: the feeder stops: %u periods written (%u could not be sent), %u given back (%u with an error), %u underflows; "
@@ -1034,10 +1337,45 @@ feeder_thread(__unused void *parameter, __unused wait_result_t result)
 }
 
 /* The amplifiers' level as the guard is to reckon with it (sound_guard_as: louder than it is, for a test). */
+static volatile uint32_t guard_request = DARWIN_GUARD_SILENT;
+
+static uint32_t
+guard_effective(uint32_t level_below)
+{
+	uint32_t eff = level_below;
+
+	if (eff != DARWIN_GUARD_SILENT) {
+		/* the TFA9874 has no volume of ours: the samples are turned down by the guard, and the speaker
+		 * protection's measured coil lets them be up to tfadsp.louder eighths of a dB louder */
+		if (TFA_AMP && tfadsp.on && eff > tfadsp.lift) {
+			eff -= tfadsp.lift;
+		} else if (TFA_AMP && tfadsp.on) {
+			eff = 0;
+		}
+		if (eff > guard_as) {
+			eff = guard_as;
+		}
+	}
+	return eff;
+}
+
 static void
 guard_level(uint32_t level_below)
 {
-	darwin_guard_attenuation(level_below < guard_as ? level_below : guard_as);
+	guard_request = level_below;
+	darwin_guard_attenuation(guard_effective(level_below));
+}
+
+/* once a period: tfadsp_lift() moves one dB toward the measured coil's level */
+static void
+guard_refresh(void)
+{
+	if (guard_request != DARWIN_GUARD_SILENT) {
+		if (TFA_AMP && tfadsp.on) {
+			(void)tfadsp_lift();
+		}
+		darwin_guard_attenuation(guard_effective(guard_request));
+	}
 }
 
 /*
@@ -1053,12 +1391,13 @@ guard_off(bool unheard)
 {
 	guard_on = false;
 	if (unheard) {
+		guard_request = DARWIN_GUARD_SILENT;
 		darwin_guard_attenuation(DARWIN_GUARD_SILENT);
 	}
 }
 
 /*
- * The amplifiers given up on, for the rest of the run: their power-down may not have read back (bsd/dev/board/sound/speaker.c
+ * The amplifiers given up on, for the rest of the run: their power-down may not have read back (board/speaker.c
  * tries it again, here every 200 ms), so from now on none of Darwin's sound goes to the DSP -- silence in its
  * place -- and only then is the guard told that nothing reaches the speakers.
  */
@@ -1088,6 +1427,23 @@ watch(void)
 	guard_level(below);                     /* (from the first sample on: see guard_off()) */
 
 	while (!stopping) {
+		if (__atomic_load_n(&voice_claimed, __ATOMIC_ACQUIRE)) {
+			guard_off(true);
+			if (on) {
+				darwin_speaker_stop();
+				on = false;
+			}
+			__atomic_store_n(&voice_watcher_parked, true, __ATOMIC_RELEASE);
+			while (__atomic_load_n(&voice_claimed, __ATOMIC_ACQUIRE) && !stopping) {
+				sleep_ms(2);
+			}
+			__atomic_store_n(&voice_watcher_parked, false, __ATOMIC_RELEASE);
+			generation = 0;
+			if (stopping) {
+				break;
+			}
+			continue;
+		}
 		/*
 		 * When the latest sound came, then the time: in that order. The other way round, a write that came between
 		 * the two looks (on the writer's thread, at any moment) would be one from after `now', and `now - sounded'
@@ -1222,10 +1578,20 @@ take_down(void)
 	}
 	if (running && !taken_down) {
 		taken_down = true;
-		darwin_speaker_stop();
+		if (rx_taken) {
+			(void)umi_voice_rx_release();
+			rx_taken = false;
+		} else {
+			darwin_speaker_stop();
+			afe_off();
+			tfadsp_unload();
+			pins_off();
+		}
+		if (mic_ctrl_taken) {
+			darwin_mic_control_down();
+			mic_ctrl_taken = false;
+		}
 		stream_off();
-		afe_off();
-		pins_off();
 		lck_mtx_lock(&darwin_smmu_lock);
 		shared_put(0);
 		lck_mtx_unlock(&darwin_smmu_lock);
@@ -1235,12 +1601,11 @@ take_down(void)
 	lck_mtx_unlock(&sound_lock);
 }
 
-#define ACF_MOST        (4u << 20)      /* the POCO X5 Pro's has 60 KB */
-
 static void
 sound_thread(__unused void *parameter, __unused wait_result_t result)
 {
-	struct darwin_firmware acf = { 0 };     /* the amplifiers' registers and profiles */
+	const uint8_t *acf = NULL;
+	uint64_t acf_size = 0;
 	bool ok = false;
 
 	lck_mtx_lock(&sound_lock);
@@ -1255,12 +1620,15 @@ sound_thread(__unused void *parameter, __unused wait_result_t result)
 		    "the port and a stream with a test tone, the amplifiers off" :
 		    "the port, a stream with a test tone, and the amplifiers", seconds);
 	}
-	if (level >= 3) {
-		if (!darwin_firmware_read(&acf, darwin_board()->adsp.firmware, "aw882xx_acf.bin", ACF_MOST)) {
-			say("sound: no aw882xx_acf.bin: neither on the phone's partitions (/vendor/firmware), nor in fw/ of the small "
-			    "image, nor in /fw of the root\n");
+	if (level >= 3 && AW_AMP) {
+		acf = darwin_adsp_fw_file("aw882xx_acf.bin", &acf_size);
+		if (acf == NULL) {
+			say("sound: no aw882xx_acf.bin in fw/ of the small image nor /fw of the root: put the phone's "
+			    "/vendor/firmware/aw882xx_acf.bin into firmware/BOARD/fw/ (iOS 26/27) or fw-audio/ (16.5)\n");
 			goto out;
 		}
+	} else if (level >= 3 && TFA_AMP) {
+		say("sound: the TFA9874 needs no ACF profile: its registers are set up by board/speaker.c\n");
 	}
 	if (level >= 2) {
 		lck_mtx_lock(&darwin_smmu_lock);
@@ -1272,14 +1640,32 @@ sound_thread(__unused void *parameter, __unused wait_result_t result)
 		ok = false;
 		darwin_adsp_apr_events(events);
 	}
-	announce("the TDM pins (the board's speaker { } sound-pins) to the interface, as Android's active state has them");
-	pins_on();
-	if (!afe_on()) {
-		goto out;
+	if (rx_test) {
+		say("sound: receiver test tone: WCD937x EAR via RX_CDC_DMA_RX_0 (0xb030)\n");
+		if (!umi_voice_rx_available()) {
+			say("sound: receiver test refused: voice_rx is not enabled\n");
+			goto out;
+		}
+		if (!darwin_mic_control_up()) {
+			say("sound: receiver test refused: the microphone's SoundWire/codec was not set up\n");
+			goto out;
+		}
+		mic_ctrl_taken = true;
+		if (umi_voice_rx_take() != 0) {
+			say("sound: receiver test refused: the receiver path did not come up\n");
+			goto out;
+		}
+		rx_taken = true;
+	} else {
+		announce("the TDM pins (the board's speaker { } sound-pins) to the interface, as Android's active state has them");
+		pins_on();
+		if (!afe_on()) {
+			goto out;
+		}
+		sleep_ms(20);
+		say("sound: %s\n", tdm_clock_runs() ? "THE TDM CLOCK AND FRAME SYNC RUN at the pins" :
+		    "THE PINS DO NOT SHOW A RUNNING TDM CLOCK");
 	}
-	sleep_ms(20);
-	say("sound: %s\n", tdm_clock_runs() ? "THE TDM CLOCK AND FRAME SYNC RUN at the pins" :
-	    "THE PINS DO NOT SHOW A RUNNING TDM CLOCK");
 	if (level == 1) {
 		/* (the run's end waits for this under sound_lock: it is not held past it) */
 		for (uint64_t ms = 0; ms < seconds * 1000ull && !stopping; ms += 10) {
@@ -1295,10 +1681,11 @@ sound_thread(__unused void *parameter, __unused wait_result_t result)
 		thread_t feeder;
 
 		announce("the amplifiers, set up from Android's Music profile, powered down until Darwin plays");
-		if (!darwin_speaker_prepare(acf.data, acf.size)) {
+		if (!darwin_speaker_prepare(acf, acf_size)) {
 			goto out;
 		}
-		darwin_firmware_release(&acf);
+		darwin_adsp_fw_free(acf, acf_size);
+		acf = NULL;
 		if (stopping) {
 			/* (the run ended while this was being set up: take_down() waits for the lock, and puts it all back) */
 			say("sound: the run has ended: Darwin's sound is not started\n");
@@ -1312,10 +1699,10 @@ sound_thread(__unused void *parameter, __unused wait_result_t result)
 		}
 		thread_deallocate(feeder);
 		watcher_runs = true;
-		darwin_audio_set_sink("the speakers (the audio DSP, bsd/dev/board/sound/sound.c)", darwin_sink);
+		darwin_audio_set_sink("the speakers (the audio DSP, board/sound.c)", darwin_sink);
 		say("sound: WHAT DARWIN PLAYS GOES TO THE SPEAKERS from here on, %u.%03u dB under Android's level, until the run ends\n",
 		    below / 8, below % 8 * 125);
-		say("sound: through the guard (bsd/dev/board/sound/guard.c): %u.%03u dB of gain first (sound_gain), then high-pass at 200 Hz; peaks "
+		say("sound: through the guard (board/guard.c): %u.%03u dB of gain first (sound_gain), then high-pass at 200 Hz; peaks "
 		    "3 dB, the 0.2 s/3 s/60 s power 6/9/12 dB under full scale at Android's level\n", gain / 8, gain % 8 * 125);
 		if (guard_as < below) {
 			say("sound: sound_guard_as=%u: FOR A TEST the guard reckons the amplifiers %u.%03u dB under Android's level, louder "
@@ -1325,27 +1712,31 @@ sound_thread(__unused void *parameter, __unused wait_result_t result)
 		watch();
 		thread_terminate(current_thread());
 	}
-	if (level >= 3) {
+	if (level >= 3 && !rx_test) {
 		/* the clock runs (the port is started, the stream as well): the amplifiers can lock to it */
 		announce("the amplifiers, set up from Android's Music profile, then started at the lowest volume");
-		if (!darwin_speaker_prepare(acf.data, acf.size) || !darwin_speaker_start()) {
+		if (!darwin_speaker_prepare(acf, acf_size) || !darwin_speaker_start()) {
 			goto out;
 		}
 	}
 	/* (the amplifiers are faded in before the tone begins: they fade in on silence, and the tone starts at that level) */
-	if (level >= 3 && !darwin_speaker_volume(below, 50)) {
+	if (level >= 3 && !rx_test && !darwin_speaker_volume(below, 50)) {
 		goto out;
 	}
-	if (level >= 3) {
+	if (level >= 3 && !rx_test) {
 		say("sound: THE TONE PLAYS NOW for %u s: 1 kHz at -20 dBFS, both speakers, %u.%03u dB under Android's level\n",
 		    seconds, below / 8, below % 8 * 125);
+	} else if (rx_test) {
+		say("sound: THE RECEIVER TONE PLAYS NOW for %u s: 1 kHz at -20 dBFS into AFE port 0xb030\n", seconds);
 	}
 	say_when("the tone begins");
-	ok = play(seconds * 1000, level >= 3);
+	ok = play(seconds * 1000, level >= 3 && !rx_test);
 	say_when("the tone has ended");
-	(void)darwin_smmu_faults(&space, "so far");
+	space_faults();
 out:
-	darwin_firmware_release(&acf);
+	if (acf != NULL) {
+		darwin_adsp_fw_free(acf, acf_size);
+	}
 	lck_mtx_unlock(&sound_lock);
 	take_down();
 	say("sound: %s; last: %s\n", ok ? "LEVEL DONE" : "STOPPED SHORT", last_write);
@@ -1360,23 +1751,59 @@ darwin_sound_dsp_up(void)
 	if (!PE_parse_boot_argn("sound", &level, sizeof(level)) || level == 0) {
 		return;
 	}
-	if (!darwin_board_has(DARWIN_HAS_SPEAKER_AW88261)) {
+	if (!AW_AMP && !TFA_AMP) {
 		/* what the DSP is told here is for those amplifiers and their wiring */
-		say("sound: disabled: this board's board.dts lists no \"speaker-aw88261\"\n");
+		say("sound: disabled: this board's board.dts lists no \"speaker-aw88261\" or \"speaker-tfa9874\"\n");
 		level = 0;
 		return;
 	}
-	if (darwin_board()->pins.tlmm == 0 || darwin_board()->smmu.apps == 0) {
-		say("sound: disabled: the SoC file does not say where the pins and the SMMU are (pins { }, smmu { })\n");
+	if (darwin_board()->pins.tlmm == 0 || darwin_board()->smmu.apps == 0 || darwin_board()->smmu.audio_stream[0] == 0) {
+		say("sound: disabled: the SoC file does not say where the pins, the SMMU and its audio stream are (pins { }, smmu { })\n");
 		level = 0;
 		return;
 	}
-	tlmm.phys = darwin_board()->pins.tlmm;
+	tlmm.phys = TFA_AMP && darwin_board()->pins.tlmm_west != 0 ? darwin_board()->pins.tlmm_west : darwin_board()->pins.tlmm;
+	apps_smmu.phys = darwin_board()->smmu.apps;
 	if (level > 4) {
 		level = 4;
 	}
 	PE_parse_boot_argn("sound_secs", &seconds, sizeof(seconds));
+	if (TFA_AMP) {
+		below = DARWIN_TFA_LEAST_BELOW;
+		gain = DARWIN_TFA_GAIN;
+	}
 	PE_parse_boot_argn("sound_below", &below, sizeof(below));
+	{
+		uint32_t rx = 0;
+		rx_test = PE_parse_boot_argn("sound_rx", &rx, sizeof(rx)) && rx != 0;
+		if (rx_test) {
+			play_port = 0xb030u;
+			play_channels = rx_test == 2 ? 2 : 1;
+			play_open_bits = 16;
+			play_format_bits = 16;
+			play_period_bytes = PERIOD_FRAMES * 2 * play_channels;
+			if (level == 4) level = 2;
+			if (level == 1) level = 2;
+		} else {
+			play_port = PORT;
+			play_channels = 2;
+			play_open_bits = ADM_BITS;
+			play_format_bits = 16;
+			play_period_bytes = PERIOD_BYTES;
+		}
+	}
+	bzero(&tfadsp, sizeof(tfadsp));
+	tfadsp.wanted = level == 4;
+	PE_parse_boot_argn("tfadsp", &tfadsp.wanted, sizeof(tfadsp.wanted));
+	PE_parse_boot_argn("tfadsp_fault", &tfadsp.fault, sizeof(tfadsp.fault));
+	if (TFA_AMP) {
+		/* boot-arg tfadsp_below=N (72 to 144, default 96: 12 dB), with tfadsp: eighths of a dB under full scale while the coil is measured */
+		uint32_t least = DARWIN_TFA_PROTECTED_BELOW;
+
+		PE_parse_boot_argn("tfadsp_below", &least, sizeof(least));
+		least = least < DARWIN_TFA_GUARD_LOWER ? DARWIN_TFA_GUARD_LOWER : least;
+		tfadsp.louder = tfadsp.wanted != 0 && least < DARWIN_TFA_LEAST_BELOW ? DARWIN_TFA_LEAST_BELOW - least : 0;
+	}
 	if (below > DARWIN_AUDIO_BELOW_MOST) {
 		/*
 		 * Further under than the amplifiers go is as far as they go. Not left as it was: sound=4 adds Darwin's own
@@ -1419,3 +1846,5 @@ darwin_sound_quiesce(void)
 {
 	darwin_speaker_quiesce();
 }
+
+#include <sys/board/umi_voice_route.h>

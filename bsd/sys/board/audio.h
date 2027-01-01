@@ -49,6 +49,10 @@ struct darwin_guard_report {
 	uint64_t rms, fast, slow;       /* the averages now, the louder speaker's: Q30 of a full-scale square wave at Android's level */
 };
 #define DARWIN_GUARD_MAX_GAIN  (12 * 8)        /* the most gain before the guard: 12 dB */
+#define DARWIN_TFA_LEAST_BELOW   144             /* eighths of a dB: 18 dB under full scale */
+#define DARWIN_TFA_GUARD_LOWER   72
+#define DARWIN_TFA_PROTECTED_BELOW 96
+#define DARWIN_TFA_GAIN          48
 void darwin_guard_configure(bool hpf, uint32_t gain);         /* the high-pass filter; `gain' before everything */
 void darwin_guard_attenuation(uint32_t below);                 /* the amplifiers' level under Android's (or DARWIN_GUARD_SILENT):
                                                                  * what the limits are reckoned from */
@@ -88,6 +92,11 @@ darwin_apr_status_name(uint32_t status)
 
 	return status < sizeof(names) / sizeof(names[0]) ? names[status] : "an error this does not know";
 }
+bool darwin_adsp_apr_expect(uint8_t service, uint16_t port, uint32_t token, uint32_t opcode, const void *payload, uint32_t length,
+    uint32_t wait_ms, uint32_t wanted_opcode, struct darwin_apr_answer *answer);
+const uint8_t *darwin_adsp_fw_file(const char *name, uint64_t *size);
+void darwin_adsp_fw_free(const uint8_t *data, uint64_t size);
+bool darwin_speaker_call_volume(uint32_t percent);
 void darwin_adsp_apr_events(darwin_apr_events_t handler);
 
 void darwin_sound_dsp_up(void);        /* the DSP's audio services are up (adsp=1): boot-arg sound=N begins */

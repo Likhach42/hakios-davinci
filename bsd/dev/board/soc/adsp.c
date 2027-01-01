@@ -102,6 +102,7 @@
 #include "time.h"
 #include "text.h"
 #include "mdt_loader.h"
+#include "firmware.h"
 
 /* What the Wi-Fi's DSP and this one both use (bsd/dev/board/net/wifi.c). */
 
@@ -447,6 +448,7 @@ static struct {
 static uint32_t apr_in, apr_out, apr_next_token = 1;
 static bool audio_up;                   /* the core service has said that the audio services are up (step 11) */
 static uint32_t apr_waited_for;         /* the token a question waits for the answer to; 0: none */
+static uint32_t apr_wanted_opcode;      /* when set, a basic success before this opcode is skipped */
 static darwin_apr_events_t apr_events; /* the sound's (bsd/dev/board/sound/sound.c): what nobody waits for */
 static darwin_apr_events_t apr_events_second;  /* the microphones' (bsd/dev/board/sound/mic.c) */
 static LCK_MTX_DECLARE(apr_lock, &adsp_lock_group);     /* one question at a time */
@@ -502,6 +504,16 @@ apr_input(const uint8_t *data, uint32_t length)
 	if (header.token == 0 || header.token != __atomic_load_n(&apr_waited_for, __ATOMIC_ACQUIRE)) {
 		return;
 	}
+	if (apr_wanted_opcode != 0 && header.opcode != apr_wanted_opcode) {
+		uint32_t status = 0;
+
+		if (header.opcode == APR_BASIC_RSP_RESULT && payload >= 8) {
+			memcpy(&status, data + header_length + 4, 4);
+		}
+		if (header.opcode != APR_BASIC_RSP_RESULT || status == 0) {
+			return;
+		}
+	}
 	if (__atomic_load_n(&apr_answer.there, __ATOMIC_ACQUIRE)) {
 		/* the first answer to the question stands: a second packet with the same token (a basic result after the
 		 * command's own) would be written over it while the asker on another core is copying it out */
@@ -521,9 +533,9 @@ apr_input(const uint8_t *data, uint32_t length)
  * sent and, if waited for, answered; the answer is in apr_answer and, if asked for, in *answer.
  * The port is the service's own numbering of what the command is for (ASM: session << 8 | stream).
  */
-bool
-darwin_adsp_apr(uint8_t service, uint16_t port, uint32_t token, uint32_t opcode, const void *payload, uint32_t length,
-    uint32_t ms, struct darwin_apr_answer *answer)
+static bool
+apr_exchange(uint8_t service, uint16_t port, uint32_t token, uint32_t opcode, const void *payload, uint32_t length,
+    uint32_t ms, uint32_t wanted_opcode, struct darwin_apr_answer *answer)
 {
 	uint8_t packet[sizeof(struct apr_header) + 256];
 	struct apr_header *header = (struct apr_header *)packet;
@@ -562,6 +574,7 @@ darwin_adsp_apr(uint8_t service, uint16_t port, uint32_t token, uint32_t opcode,
 	}
 	header->token = token;
 	apr_answer.there = false;
+	apr_wanted_opcode = wanted_opcode;
 	__atomic_store_n(&apr_waited_for, token, __ATOMIC_RELEASE);
 	error = darwin_glink_send(&glink, CHANNEL_APR, packet, (uint32_t)sizeof(*header) + length);
 	if (error != 0) {
@@ -583,8 +596,55 @@ darwin_adsp_apr(uint8_t service, uint16_t port, uint32_t token, uint32_t opcode,
 		}
 	}
 	__atomic_store_n(&apr_waited_for, 0, __ATOMIC_RELEASE);
+	apr_wanted_opcode = 0;
 	lck_mtx_unlock(&apr_lock);
 	return answered;
+}
+
+bool
+darwin_adsp_apr(uint8_t service, uint16_t port, uint32_t token, uint32_t opcode, const void *payload, uint32_t length,
+    uint32_t ms, struct darwin_apr_answer *answer)
+{
+	return apr_exchange(service, port, token, opcode, payload, length, ms, 0, answer);
+}
+
+bool
+darwin_adsp_apr_expect(uint8_t service, uint16_t port, uint32_t token, uint32_t opcode, const void *payload, uint32_t length,
+    uint32_t ms, uint32_t wanted_opcode, struct darwin_apr_answer *answer)
+{
+	return apr_exchange(service, port, token, opcode, payload, length, ms, wanted_opcode, answer);
+}
+
+const uint8_t *
+darwin_adsp_fw_file(const char *name, uint64_t *size)
+{
+	struct darwin_firmware file;
+	uint8_t *copy;
+
+	if (!darwin_firmware_read(&file, "fw", name, 32u << 20)) {
+		*size = 0;
+		return NULL;
+	}
+	copy = kalloc_data(file.size, Z_WAITOK);
+	if (copy == NULL) {
+		darwin_firmware_release(&file);
+		*size = 0;
+		return NULL;
+	}
+	memcpy(copy, file.data, file.size);
+	*size = file.size;
+	darwin_firmware_release(&file);
+	return copy;
+}
+
+void
+darwin_adsp_fw_free(const uint8_t *data, uint64_t size)
+{
+	uint8_t *ours = __DECONST(uint8_t *, data);
+
+	if (ours != NULL) {
+		kfree_data(ours, (vm_size_t)size);
+	}
 }
 
 void
