@@ -241,4 +241,13 @@
 			// cam_v_custom1 (module power kind 6) = ldoc9 2856 mV mode 7; pop-up motor opened via weak hakios_cammotor_* before power_up.
 		};
 	};
+
+	// How tools/bench starts the phone: its own bootloader answers "davinci", the timer PPI is 19 on SM7150,
+	// and the root is the Darwin volume on the flash.
+	boot {
+		fastboot-product = "davinci";
+		cpus = <8>;
+		bootargs = "gic_timer_irq=19", "root_apfs=ufs_darwin";
+	};
+
 };
