@@ -44,6 +44,7 @@
 #include <sys/conf.h>
 #include <sys/errno.h>
 #include <sys/proc.h>
+#include <sys/sysctl.h>
 #include <sys/board/loader.h>
 #include <sys/board/drivers.h>
 #include <sys/board/audio.h>
@@ -264,6 +265,41 @@ audio_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 /* the speakers' volume, as Darwin sets it (sys/board/audio.h): kept for the sink's driver to look at */
 static uint32_t volume_below, volume_generation;
 static bool volume_muted;
+static uint32_t call_percent = 70, call_generation;
+static bool call_muted;
+__attribute__((weak)) void darwin_voice_call_volume_changed(void) { }
+
+/*
+ * boot-arg audio_routes=1 (0, default, is the speaker alone, as before): the Codec device of the audio server's plug-in gets a stereo
+ * output (consumed as silence), an output data source control with a receiver and a headphones item, and a headphone jack that
+ * reads unplugged, and the plug-in tells this driver where the audio server routes it (ioctl DARWIN_AUDIO_SET_ROUTE: 0 speaker,
+ * 1 receiver, 2 headphones). Here: sysctl hw.audio.routes (read by the plug-in), the ioctl (ENOTTY without the boot-arg, as
+ * every unknown ioctl is) and a line in the log for every change of the route. While the route is not the speaker nothing of the
+ * Codec output goes to the speakers' sink: the plug-in writes none of it (the earpiece and the headphones have no driver yet), and
+ * the Speaker device's writes are not touched.
+ */
+static int audio_routes_enabled;
+static uint32_t audio_route_now;        /* DARWIN_AUDIO_ROUTE_*, with audio_lock held */
+SYSCTL_NODE(_hw, OID_AUTO, audio, CTLFLAG_RW | CTLFLAG_LOCKED, 0, "audio");
+SYSCTL_INT(_hw_audio, OID_AUTO, routes, CTLFLAG_RD | CTLFLAG_LOCKED, &audio_routes_enabled, 0,
+    "audio_routes boot-arg: the Codec device has an output, a receiver and headphone data sources");
+
+static const char *
+audio_route_name(uint32_t route)
+{
+	return route == DARWIN_AUDIO_ROUTE_SPEAKER ? "speaker" : route == DARWIN_AUDIO_ROUTE_RECEIVER ? "receiver" : "headphones";
+}
+
+uint32_t
+darwin_audio_route(void)
+{
+	uint32_t route;
+
+	lck_mtx_lock(&audio_lock);
+	route = audio_route_now;
+	lck_mtx_unlock(&audio_lock);
+	return route;
+}
 
 static int
 audio_ioctl(__unused dev_t dev, u_long command, caddr_t data, __unused int flags, __unused struct proc *p)
@@ -271,6 +307,30 @@ audio_ioctl(__unused dev_t dev, u_long command, caddr_t data, __unused int flags
 	const struct darwin_audio_volume *volume = (const struct darwin_audio_volume *)data;
 	bool same;
 
+	if (command == DARWIN_AUDIO_SET_ROUTE && audio_routes_enabled) {
+		uint32_t route = *(const uint32_t *)data, before;
+
+		if (route > DARWIN_AUDIO_ROUTE_HEADPHONES) {
+			return EINVAL;
+		}
+		lck_mtx_lock(&audio_lock);
+		before = audio_route_now;
+		audio_route_now = route;
+		lck_mtx_unlock(&audio_lock);
+		if (before != route) {
+			printf("darwin-audio: route %s -> %s\n", audio_route_name(before), audio_route_name(route));
+		}
+		return 0;
+	}
+	if (command == DARWIN_AUDIO_SET_CALL_VOLUME) {
+		const struct darwin_audio_call_volume *call = (const struct darwin_audio_call_volume *)data;
+
+		if (call->percent > 100) {
+			return EINVAL;
+		}
+		darwin_audio_set_call_volume(call->percent, call->muted != 0);
+		return 0;
+	}
 	if (command != DARWIN_AUDIO_SET_VOLUME) {
 		return ENOTTY;
 	}
@@ -299,6 +359,37 @@ darwin_audio_volume(uint32_t *below, bool *muted, uint32_t *generation)
 	*below = volume_below;
 	*muted = volume_muted;
 	*generation = volume_generation;
+	lck_mtx_unlock(&audio_lock);
+	return *generation != 0;
+}
+
+void
+darwin_audio_set_call_volume(uint32_t percent, bool muted)
+{
+	bool same;
+
+	if (percent > 100) {
+		percent = 100;
+	}
+	lck_mtx_lock(&audio_lock);
+	same = call_generation != 0 && call_percent == percent && call_muted == muted;
+	call_percent = percent;
+	call_muted = muted;
+	call_generation++;
+	lck_mtx_unlock(&audio_lock);
+	if (!same) {
+		printf("darwin-audio: the call volume: %s%u%%\n", call_muted ? "muted, " : "", call_percent);
+		darwin_voice_call_volume_changed();
+	}
+}
+
+bool
+darwin_audio_call_volume(uint32_t *percent, bool *muted, uint32_t *generation)
+{
+	lck_mtx_lock(&audio_lock);
+	*percent = call_percent;
+	*muted = call_muted;
+	*generation = call_generation;
 	lck_mtx_unlock(&audio_lock);
 	return *generation != 0;
 }
@@ -446,4 +537,12 @@ darwin_audio_init(void)
 	report_call = thread_call_allocate(audio_report, NULL);
 	audio_recording_init();
 	out_init();
+	{
+		uint32_t routes = 0;
+
+		audio_routes_enabled = PE_parse_boot_argn("audio_routes", &routes, sizeof(routes)) && routes != 0;
+		if (audio_routes_enabled) {
+			printf("darwin-audio: audio_routes=1: the Codec device gets an output, a receiver and headphones (route: ioctl DARWIN_AUDIO_SET_ROUTE)\n");
+		}
+	}
 }

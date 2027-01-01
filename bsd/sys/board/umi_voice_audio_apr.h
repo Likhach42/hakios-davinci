@@ -115,7 +115,7 @@ umi_voice_apr(uint8_t service, uint16_t local_port, uint16_t dsp_port, uint32_t 
  uva_apr.done = false;
  __atomic_store_n(&uva_apr.waiting, true, __ATOMIC_RELEASE);
  tell("voice-audio: apr send svc=%u op=0x%x bytes=%u src=0x%x dst=0x%x\n", service, opcode, bytes, local_port, dsp_port);
- error = glink_send(&glink.channel[CHANNEL_APR], &packet, packet.h.size);
+ error = darwin_glink_send(&glink, CHANNEL_APR, &packet, packet.h.size);
  if (!error) {
   error = ETIMEDOUT;
   for (unsigned ms = 0; ms < 500; ms++) {
