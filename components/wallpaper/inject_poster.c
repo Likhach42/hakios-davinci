@@ -77,6 +77,7 @@ same(id object, CFTypeRef value)
  * bookkeeping still sees the installed extensions.
  */
 static bool extension_refused_said;
+static bool allow_mercury;       /* metal=1 hero poster: Mercury may run; Aegir and the gallery's others are refused */
 static id (*original_provider_acquire)(id, SEL, id, id, id *);
 static id (*original_instance_acquire)(id, SEL, id, id, id *);
 
@@ -91,7 +92,8 @@ extension_is_collections(id extension)
 	id identifier = ((id (*)(id, SEL))objc_msgSend)(extension, bundle_sel);
 
 	return identifier == nil || CFGetTypeID((CFTypeRef)identifier) != CFStringGetTypeID() ||
-	    CFEqual((CFTypeRef)identifier, COLLECTIONS);
+	    CFEqual((CFTypeRef)identifier, COLLECTIONS) ||
+	    (allow_mercury && CFEqual((CFTypeRef)identifier, MERCURY));
 }
 
 static bool
@@ -103,7 +105,8 @@ identifier_is_collections(id identifier)
 		return true;
 	}
 	CFStringGetCString((CFStringRef)identifier, name, sizeof(name), kCFStringEncodingUTF8);
-	if (CFEqual((CFTypeRef)identifier, COLLECTIONS)) {
+	if (CFEqual((CFTypeRef)identifier, COLLECTIONS) ||
+	    (allow_mercury && CFEqual((CFTypeRef)identifier, MERCURY))) {
 		return true;
 	}
 	if (!extension_refused_said) {
@@ -748,10 +751,14 @@ poster_init(void)
 	/*
 	 * With the GPU's Metal (metal=1) Mercury draws: the hero poster stays what iOS 27 gives this device, its own
 	 * first wallpaper. poster_collections=1 keeps the collections poster with the default wallpaper instead.
+	 * PosterBoard still launches AegirPoster (ClockUI's starfield) and the other gallery providers for snapshots:
+	 * on this GPU AegirPoster aborts in a loop (40 times in 20 s, CPU/GPU heat and stutter), so only Mercury and
+	 * the collections extension are allowed to start in either mode.
 	 */
-	if (boot_arg_given("metal=1") && !boot_arg_given("poster_collections=1")) {
-		say("hakios: PosterBoard: Metal is here: the hero poster left as iOS 27 has it (poster_collections=1: not)\n");
-		return;
+	bool hero = boot_arg_given("metal=1") && !boot_arg_given("poster_collections=1");
+	if (hero) {
+		allow_mercury = true;
+		say("hakios: PosterBoard: Metal is here: the hero poster left as iOS 27 has it; other poster extensions refused (poster_collections=1: not)\n");
 	}
 
 	{
@@ -763,13 +770,16 @@ poster_init(void)
 		if (provider != NULL) {
 			original_provider_acquire = (id (*)(id, SEL, id, id, id *))method_setImplementation(provider,
 			    (IMP)provider_acquire);
-			say("hakios: PosterBoard: only the collections poster extension may start (provider)\n");
+			say("hakios: PosterBoard: only allowed poster extensions may start (provider)\n");
 		}
 		if (instance != NULL) {
 			original_instance_acquire = (id (*)(id, SEL, id, id, id *))method_setImplementation(instance,
 			    (IMP)instance_provider_acquire);
-			say("hakios: PosterBoard: only the collections poster extension may start (instance)\n");
+			say("hakios: PosterBoard: only allowed poster extensions may start (instance)\n");
 		}
+	}
+	if (hero) {
+		return;
 	}
 	Method initial = method_of("PBFInitialPosterHelper", true, "initialPosterConfigurationsWithModelCoordinatorProvider:role:", "@@:@@");
 	Method incoming = method_of("PBFInitialPosterHelper", true, "incomingPosterConfigurationForRole:templatePath:userInfo:", "@@:@@@");
