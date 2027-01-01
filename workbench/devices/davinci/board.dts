@@ -204,7 +204,7 @@
 		model = "Adreno 618";
 		chip-id = <0x06010800>;
 		firmware = "fw";
-		gmu-firmware = "a618_gmu.bin";
+		gmu-firmware = "a630_gmu.bin";
 		sqe-firmware = "a630_sqe.fw";
 		zap-mdt = "a615_zap.mdt";
 		zap-b02 = "a615_zap.b02";
@@ -224,7 +224,7 @@
 		smmu-stream-mask = <0>;
 		speeds-khz = <180000 267000 355000 430000 565000 610000 650000 700000 800000 825000>;
 		speed-levels = <48 64 128 192 256 320 320 384 384 416>;
-		default-speed = <5>;
+		default-speed = <6>;
 	};
 
 	// Cameras (vendor davinci-sdmmagpie-camera-sensor.dtsi, CamX V1.3.1 modules of the stock ROM).
