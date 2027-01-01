@@ -82,7 +82,7 @@ diff --git a/bsd/conf/Makefile.arm64 b/bsd/conf/Makefile.arm64
 diff --git a/bsd/conf/files b/bsd/conf/files
 --- a/bsd/conf/files
 +++ b/bsd/conf/files
-@@ -108,6 +108,125 @@ bsd/dev/munge.c 			optional config_requires_u32_munging
+@@ -108,6 +108,120 @@ bsd/dev/munge.c 			optional config_requires_u32_munging
  bsd/dev/unix_startup.c			standard
  
  bsd/dev/monotonic.c         optional config_cpu_counters
@@ -147,12 +147,7 @@ diff --git a/bsd/conf/files b/bsd/conf/files
 +bsd/dev/board/bus_watch.c	standard
 +bsd/dev/board/thermal.c	standard
 +bsd/dev/board/camera.c	standard
-+bsd/dev/board/camera_capture.c	standard
-+bsd/dev/board/camera_sensor.c	standard
-+bsd/dev/board/camera_csiphy.c	standard
-+bsd/dev/board/camera_darwin.c	standard
-+bsd/dev/board/camera_power.c	standard
-+bsd/dev/board/camera_clock.c	standard
++bsd/dev/board/cammotor.c	standard
 +bsd/dev/board/mic.c	standard
 +bsd/dev/gsi/gsi_disk.c	optional arch_gsi
 +bsd/dev/gsi/gsi_input.c	optional arch_gsi

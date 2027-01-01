@@ -174,4 +174,71 @@
 		memory = <0x95700000>;
 		memory-size = <0x02600000>;
 	};
+	// Cameras (vendor davinci-sdmmagpie-camera-sensor.dtsi, CamX V1.3.1 modules of the stock ROM).
+	// Not listed in `features` as "camera-sm7325": camera.c's SM7150 path starts only with a non-zero
+	// `cam` boot-arg, leaves torch=3 alone, and uses SPMI/RPMh VRM + TLMM instead of a PM8008's I2C.
+	// Rails here are "rpmh(<VRM resource> <mV>mV <VRM mode>)": 7 = PMIC5 LDO HPM / SMPS PWM, 6 = BOB AUTO.
+	camera {
+		pmic-pins = <0 1>;               // no PM8008 I2C bus on davinci; unused by the SM7150 path (schema requires two pins)
+		pmic-reset = <0x4c7>;            // tele CAMT_VDIG_EN: PM6150L GPIO8 (USID 4, periph 0xc7); other sensors' VDIG_EN are in camera.c
+		test-sensor = "wide";            // cam=1/cam=2 default target is the main wide IMX582; cam_sensor=tele/ultra/front selects another
+		darwin-sensor = "wide";          // iOS's back camera (cam=5's .darwin_sensor): the main wide IMX582, not tele
+		darwin-front = "front";          // iOS's front camera (.darwin_front): the pop-up S5K3T2
+		sensor@0 {
+			name = "tele";               // telephoto 8 MP: ov8856 module (slave 0x6c -> 7-bit 0x36, chip ID 0x885a at 0x300b; also OV8865 0x8865)
+			chip = "OV8856";
+			cci = <0 1>;                 // cam_cci0 (0xac4a000), master 1; module uses bit-banged I2C on DATA1/CLK1
+			pins = <19 20>;              // SDA = GPIO19 (CCI_I2C_DATA1), SCL = GPIO20 (CCI_I2C_CLK1), SOUTH TLMM tile
+			reset = <24>;                // CAMT_RESET = TLMM 24 (SOUTH tile, active high run / XCLR)
+			mclk = <3>;                  // MCLK3: camcc RCG 0x5064, branch 0x507c, 19.2 MHz from crystal
+			mclk-pin = <16>;             // GPIO16 cam_mclk (SOUTH tile, function 1)
+			csiphy = <3>;                // csiphy-sd-index 3 (CSIPHY3 at 0xace6000), 2 D-PHY lanes
+			vana = "rpmh(bobc1 3008mV 6)";   // cam_vana = pm6150l_bob (vendor VRM name "bobc1", AUTO mode 6)
+			vdig = "rpmh(smpc8 1352mV 7)";   // cam_vdig = pm6150l_s8 (VRM "smpc8", 1352 mV) + CAMT_VDIG_EN = PMIC GPIO8 (0x4c7)
+			vio = "rpmh(ldoa16 1800mV 7)";   // cam_vio = pm6150_l16 (VRM "ldoa16", 1.8 V HPM mode 7)
+			// cam_v_custom1 (module power kind 6 CUSTOM1) = pm6150l_l9 = RPMh "ldoc9" at 2856 mV, mode 7.
+		};
+		sensor@1 {
+			name = "ultra";              // ultra-wide 13 MP S5K3L6 (module slave 0x20 -> 7-bit 0x10, chip ID 0x30c6 at 0x0000)
+			chip = "S5K3L6";
+			cci = <1 0>;                 // cam_cci1 (0xac4b000), master 0 (cam-sensor@3 under &cam_cci1, cci-master 0)
+			pins = <27 28>;              // SDA = GPIO27 (CCI_I2C_DATA2), SCL = GPIO28 (CCI_I2C_CLK2), SOUTH TLMM tile
+			reset = <25>;                // CAMU_RESET = TLMM 25 (SOUTH tile); CAMU_VDIG_EN = TLMM 29 (NORTH) driven by camera.c on VDIG
+			mclk = <1>;                  // MCLK1: camcc RCG 0x5024, branch 0x503c
+			mclk-pin = <14>;             // GPIO14 cam_mclk
+			csiphy = <2>;                // csiphy-sd-index 2 (CSIPHY2 at 0xace4000)
+			vana = "rpmh(bobc1 3008mV 6)";
+			vdig = "rpmh(smpc8 1352mV 7)";   // + CAMU_VDIG_EN = TLMM GPIO29 (camera.c switches and restores it on VDIG)
+			vio = "rpmh(ldoa16 1800mV 7)";
+			// cam_v_custom1 (module power kind 6 CUSTOM1) = pm6150l_l9 = ldoc9 at 2856 mV, mode 7.
+		};
+		sensor@2 {
+			name = "wide";               // main wide 48 MP IMX582 (module slave 0x34 -> 7-bit 0x1a, chip ID 0x0582 at 0x0016)
+			chip = "IMX582";
+			cci = <0 0>;                 // cam_cci0, master 0 (cam-sensor@0 under &cam_cci0, cci-device 0, cci-master 0); bit-banged I2C
+			pins = <17 18>;              // SDA = GPIO17 (CCI_I2C_DATA0), SCL = GPIO18 (CCI_I2C_CLK0) per cam_cci0 gpio-req-tbl-label
+			reset = <26>;                // CAMW_RESET = TLMM 26 (SOUTH tile)
+			mclk = <2>;                  // MCLK2: camcc RCG 0x5044, branch 0x505c, 19.2 MHz from crystal
+			mclk-pin = <15>;             // GPIO15 cam_mclk (SOUTH tile)
+			csiphy = <0>;                // csiphy-sd-index 0 (CSIPHY0 at 0xace0000), 4 D-PHY lanes
+			vana = "rpmh(bobc1 3008mV 6)";   // cam_vana = pm6150l_bob ("bobc1", 3008 mV asked, mode 6; VRM step rounds to 3032 mV)
+			vdig = "rpmh(smpc8 1352mV 7)";   // cam_vdig = pm6150l_s8 + CAMW_VDIG_EN = PM6150L GPIO3 (PPID 0x4c2, camera.c)
+			vio = "rpmh(ldoa16 1800mV 7)";   // cam_vio = pm6150_l16 ("ldoa16", 1800 mV, mode 7)
+			// cam_v_custom2 (module power kind 7 CUSTOM2, first in pwrup) = pm6150l_l9 = ldoc9 at 2856 mV, mode 7.
+		};
+		sensor@3 {
+			name = "front";              // front pop-up 20 MP S5K3T2 (module slave 0xac -> 7-bit 0x56, chip ID 0x3142 at 0x0000)
+			chip = "S5K3T2";
+			cci = <0 0>;                 // cam_cci0, master 0 (cam-sensor@2 under &cam_cci0); shares pins 17/18 with wide, never both powered
+			pins = <17 18>;              // SDA = GPIO17 (CCI_I2C_DATA0), SCL = GPIO18 (CCI_I2C_CLK0), SOUTH TLMM tile
+			reset = <23>;                // CAMF_RESET = TLMM 23 (SOUTH tile)
+			mclk = <0>;                  // MCLK0: camcc RCG 0x5004, branch 0x501c, 19.2 MHz from crystal
+			mclk-pin = <13>;             // GPIO13 cam_mclk (SOUTH tile)
+			csiphy = <1>;                // csiphy-sd-index 1 (CSIPHY1 at 0xace2000), 4 D-PHY lanes
+			vana = "rpmh(bobc1 3008mV 6)";
+			vdig = "rpmh(smpc8 1352mV 7)";   // cam_vdig = pm6150l_s8 + CAMF_VDIG_EN = TLMM GPIO57 (camera.c drives and restores it)
+			vio = "rpmh(ldoa16 1800mV 7)";
+			// cam_v_custom1 (module power kind 6) = ldoc9 2856 mV mode 7; pop-up motor opened via weak hakios_cammotor_* before power_up.
+		};
+	};
 };

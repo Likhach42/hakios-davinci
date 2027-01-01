@@ -123,11 +123,15 @@ SOC_SCHEMA = {
 }
 # a camera sensor's supply: a regulator of the sensors' PMIC at a set point (a PM8008's LDO1 to LDO7: it has no more), or one
 # that a pin of the SoC switches
-SUPPLY = re.compile(r'ldo([1-7]) (\d{3,4})mV|gpio(\d{1,3}) (\d{3,4})mV (\d{1,4})us')
+SUPPLY = re.compile(r'ldo([1-7]) (\d{3,4})mV|gpio(\d{1,3}) (\d{3,4})mV (\d{1,4})us|'
+                    r'rpmh\((ldoa16|ldoc9|smpc8|bobc1) (\d{3,4})mV ([0-7])\)')
+# kind 3 ("rpmh(...)") is an RPMh VRM regulator on SM7150/davinci: supply_of gives (3, rail ID, mV, 0, VRM mode);
+# rail IDs match SM7150's sm_vrm[] in drivers/board/camera.c (the ldo field carries the rail ID, not a PM8008 LDO).
+RPMH_CAMERA_RAIL_IDS = {'ldoa16': 1, 'ldoc9': 2, 'smpc8': 3, 'bobc1': 4}
 # the supply a lens motor may need switched on: an RPMh regulator by its name in the command database, at a voltage
 FOCUS_SUPPLY = re.compile(r'([a-z]{3,4}[a-z]?[0-9]{1,2}) (\d{3,4})mV')
-# the sensor chips the camera driver knows (bsd/dev/board/media/camera_power.c, chips[]: their registers, colour order and gains)
-CAMERA_CHIPS = ('OV02B10', 'S5KHM2SD', 'OV16A1Q', 'S5K4H7')
+# the sensor chips the camera driver knows (board/camera.c, chips[]: their registers, colour order and gains)
+CAMERA_CHIPS = ('OV02B10', 'S5KHM2SD', 'OV16A1Q', 'S5K4H7', 'OV8856', 'S5K3L6', 'IMX582', 'S5K3T2')
 CAMERA_SENSOR = {'name': (str, True), 'chip': (CAMERA_CHIPS, True), 'cci': ([int], True), 'pins': ([int], True),
                  'reset': (int, True), 'mclk': (int, True), 'mclk_pin': (int, True), 'csiphy': (int, True),
                  'vana': (SUPPLY, False), 'vdig': (SUPPLY, False), 'vio': (SUPPLY, False),
@@ -562,12 +566,15 @@ def check_file(path, data, schema, problems):
 
 
 def supply_of(text):
-    """A sensor's supply as the board says it: (kind, ldo, mV, gpio, ramp in us); kind 0 none, 1 an LDO, 2 a pin."""
+    """A sensor's supply as the board says it: (kind, ldo, mV, gpio, ramp in us); kind 0 none, 1 an LDO, 2 a pin,
+    3 an SM7150 RPMh VRM rail (ldo = rail ID, gpio = 0, last field = VRM mode)."""
     if text is None:
         return (0, 0, 0, 0, 0)
     found = SUPPLY.fullmatch(text)
     if found[1]:
         return (1, int(found[1]), int(found[2]), 0, 0)
+    if found[6]:
+        return (3, RPMH_CAMERA_RAIL_IDS[found[6]], int(found[7]), 0, int(found[8]))
     return (2, 0, int(found[4]), int(found[3]), int(found[5]))
 
 
