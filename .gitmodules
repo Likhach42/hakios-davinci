@@ -1,6 +1,6 @@
 [submodule "userland"]
 	path = userland
-	url = https://github.com/oosexgang/xnu-hackios-userland.git
+	url = https://github.com/Likhach42/xnu-hackios-userland.git
 	branch = main
 [submodule "modem-engine"]
 	path = modem-engine
