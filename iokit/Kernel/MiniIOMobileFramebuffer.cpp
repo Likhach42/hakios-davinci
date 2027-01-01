@@ -285,6 +285,7 @@ static TUNABLE(uint32_t, gPlanes, "fb_planes", 1);
 #define CTL_INTF_FLUSH          0x110
 #define CTL_FLUSH_INTF          (1u << 31)              /* (dpu_hw_ctl.c: INTF_IDX, with CTL_INTF_FLUSH's bit for the interface) */
 static IOMobileFramebuffer * gFlipping;         /* the one that flips, for darwin_display_quiesce() */
+static volatile bool gDisplayDark;              /* the panel is asleep: no flushes, frames accepted */
 
 uint64_t
 micros(uint64_t absolute)
@@ -964,6 +965,10 @@ IOMobileFramebuffer::flipStart(void)
 	fCtlRegs = (volatile uint32_t *) mapPhysical(board->display.ctl0, 0x1000, kIOMapInhibitCache);
 	fPipePhys = board->display.scanout_pipe;
 	fCtlPhys = board->display.ctl0;
+	fDsppRegs = (volatile uint32_t *) mapPhysical(fPipePhys + 0x50000, 0x1800, kIOMapInhibitCache);
+	if (fDsppRegs == NULL) {
+		IOLog("MiniIOMobileFramebuffer: Night Shift: DSPP0's registers not mapped\n");
+	}
 	fIntfPhys = board->display.intf;
 	/* (the interface's number in CTL_INTF_FLUSH: DPU 7's interfaces 0x1000 apart from 0x34000 in the display block) */
 	fIntfIndex = (board->display.intf & 0xfffff) >= 0x34000 ? ((board->display.intf & 0xfffff) - 0x34000) >> 12 : 1;
@@ -1280,6 +1285,9 @@ IOMobileFramebuffer::pipeUnscaled(void)
 bool
 IOMobileFramebuffer::flipTaken(void)
 {
+	if (gDisplayDark) {
+		return true;
+	}
 #if DARWIN_GSI
 	return (int32_t) (gsi_display_taken() - fUmPendingSeq) >= 0;
 #else
@@ -1378,9 +1386,9 @@ IOMobileFramebuffer::flipSettle(void)
 		/* (gsi: a frame drawn into the framebuffer, no surface on the panel or on its way there -- nothing hangs on
 		 * the launcher's flip, which copies the framebuffer as it is: not waited for, as before scanout) */
 #if DARWIN_GSI
-		bool taken = fPendingSurface == NULL && fFrontSurface == NULL;
+		bool taken = gDisplayDark || (fPendingSurface == NULL && fFrontSurface == NULL);
 #else
-		bool taken = false;
+		bool taken = gDisplayDark;
 #endif
 
 		const uint64_t until = mach_absolute_time() + usToAbs(25000);           /* (three refreshes) */
@@ -1389,7 +1397,7 @@ IOMobileFramebuffer::flipSettle(void)
 
 			delay_for_interval(MAX(due, 100u), NSEC_PER_USEC);
 		}
-		fStatFlushLate += !taken;
+		fStatFlushLate += !taken && !gDisplayDark;
 		MiniIOSurface * drop = NULL;
 		if (!fFlipQuiescing && fFlipLock != NULL) {
 			IOLockLock(fFlipLock);
@@ -1414,6 +1422,9 @@ IOMobileFramebuffer::flipSettle(void)
 	}
 	/* the interface starved since the last look (its underrun): counted, and in the first frames after the first flips the
 	 * sign that the controller cannot fetch this kernel's memory -- flipping undone */
+	if (gDisplayDark) {
+		return;
+	}
 	if (fIntfRegs == NULL) {
 		fFlipChecks++;
 		return;
@@ -1498,9 +1509,13 @@ IOMobileFramebuffer::flipShow(unsigned buffer)
 #endif
 	planesDown();
 	pipeUnscaled();
-	fFlushMask = 1u << fFlipBit | (fFlushExtra & planeFlush(~0u));
-	flushAddress(fPipeRegs, fCtlRegs, fPipePhys, fCtlPhys, fFlipPhys[buffer], 1u << fFlipBit | fFlushExtra, fIntfIndex);
+	const uint32_t pcc = fPccFlush ? 1u << 13 : 0;
+	fFlushMask = 1u << fFlipBit | (fFlushExtra & planeFlush(~0u)) | pcc;
+	if (!gDisplayDark) {
+		flushAddress(fPipeRegs, fCtlRegs, fPipePhys, fCtlPhys, fFlipPhys[buffer], 1u << fFlipBit | fFlushExtra | pcc, fIntfIndex);
+	}
 	fFlushExtra = 0;
+	fPccFlush = false;
 	if (!fFlipQuiescing && fFlipLock != NULL) {
 		IOLockLock(fFlipLock);
 	}
@@ -1545,9 +1560,13 @@ IOMobileFramebuffer::flipShowSurface(MiniIOSurface * s, uint64_t address)
 	return;
 #endif
 	pipeScaled(held);
-	fFlushMask = 1u << fFlipBit | (fFlushExtra & planeFlush(~0u));
-	flushAddress(fPipeRegs, fCtlRegs, fPipePhys, fCtlPhys, address, 1u << fFlipBit | fFlushExtra, fIntfIndex);
+	const uint32_t pcc = fPccFlush ? 1u << 13 : 0;
+	fFlushMask = 1u << fFlipBit | (fFlushExtra & planeFlush(~0u)) | pcc;
+	if (!gDisplayDark) {
+		flushAddress(fPipeRegs, fCtlRegs, fPipePhys, fCtlPhys, address, 1u << fFlipBit | fFlushExtra | pcc, fIntfIndex);
+	}
 	fFlushExtra = 0;
+	fPccFlush = false;
 	if (!fFlipQuiescing && fFlipLock != NULL) {
 		IOLockLock(fFlipLock);
 	}
@@ -1657,6 +1676,78 @@ IOMobileFramebuffer::flipQuiesce(void)
 	loader_screen_shown(0);
 }
 
+/*
+ * Night Shift in the display hardware: DSPP0's picture colour correction (PCC v4, DSPP offset 0x1700 on
+ * SM7150, DPU 5.2) takes a 3x3 matrix before the frame goes to the interface; the vendor's
+ * sde_hw_color_proc_v4.c puts the diagonal linear terms at 0x10 (R<-R), 0x20 (G<-G), 0x30 (B<-B),
+ * Q2.16. The constant, quadratic and off-diagonal terms are zero here.
+ */
+void
+IOMobileFramebuffer::setNightShift(bool on, uint16_t r, uint16_t g, uint16_t b)
+{
+	const uint32_t pcc = 0x1700;
+
+	if (fDsppRegs == NULL) {
+		return;
+	}
+	if (on) {
+		for (uint32_t offset = 0x4; offset <= 0x84; offset += 4) {
+			fDsppRegs[(pcc + offset) / 4] = 0;
+		}
+		fDsppRegs[(pcc + 0x10) / 4] = (uint32_t) r << 8;
+		fDsppRegs[(pcc + 0x20) / 4] = (uint32_t) g << 8;
+		fDsppRegs[(pcc + 0x30) / 4] = (uint32_t) b << 8;
+		fDsppRegs[pcc / 4] = 1;                 /* PCC_EN */
+	} else {
+		fDsppRegs[pcc / 4] = 0;                 /* PCC_DIS */
+	}
+	__builtin_arm_dsb(0xf);
+	fNightOn = on;
+	fNightR = r;
+	fNightG = g;
+	fNightB = b;
+	fPccFlush = true;
+}
+
+/*
+ * The panel is asleep (DCS display-off/sleep-in sent): flips are held without writing the pipe, and the
+ * frames are accepted so the window server keeps running. On waking the latest frame is flushed at once.
+ */
+void
+IOMobileFramebuffer::flipDark(bool dark)
+{
+	if (dark) {
+		if (!gDisplayDark) {
+			gDisplayDark = true;
+			IOLog("MiniIOMobileFramebuffer: display dark: flips gated (panel asleep)\n");
+		}
+		return;
+	}
+	if (!gDisplayDark) {
+		return;
+	}
+	gDisplayDark = false;
+	IOLog("MiniIOMobileFramebuffer: display lit: flips resumed, latest frame flushed\n");
+	if (fFlipLock == NULL || fCtlRegs == NULL || fPipeRegs == NULL || fFlipCount == 0) {
+		return;
+	}
+	uint64_t addr = 0;
+	IOLockLock(fFlipLock);
+	if (fPendingSurface != NULL) {
+		addr = MiniIOSurfaceScanoutAddress(fPendingSurface);
+	} else if (fPending != FLIP_NONE && fPending != 0) {
+		addr = fFlipPhys[fPending];
+	} else if (fFrontSurface != NULL) {
+		addr = MiniIOSurfaceScanoutAddress(fFrontSurface);
+	} else if (fFront != FLIP_NONE && fFront != 0) {
+		addr = fFlipPhys[fFront];
+	}
+	IOLockUnlock(fFlipLock);
+	if (addr != 0) {
+		flushAddress(fPipeRegs, fCtlRegs, fPipePhys, fCtlPhys, addr, fFlushMask, fIntfIndex);
+	}
+}
+
 extern "C" void
 darwin_display_poll_settle(void)
 {
@@ -1676,6 +1767,14 @@ darwin_display_quiesce(void)
 {
 	if (gFlipping != NULL) {
 		gFlipping->flipQuiesce();
+	}
+}
+
+extern "C" void
+darwin_display_dark(bool dark)
+{
+	if (gFlipping != NULL) {
+		gFlipping->flipDark(dark);
 	}
 }
 
@@ -2969,6 +3068,12 @@ IOMobileFramebuffer::paceWait(uint32_t spacing, bool waited, uint64_t ready)
 void
 IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 {
+	uint16_t night_r = 256, night_g = 256, night_b = 256;
+	bool night = darwin_night_shift(&night_r, &night_g, &night_b);
+
+	if (fDsppRegs != NULL && (night != fNightOn || (night && (night_r != fNightR || night_g != fNightG || night_b != fNightB)))) {
+		setNightShift(night, night_r, night_g, night_b);
+	}
 	darwin_cpufreq_frame();                 /* (a frame shown -- bsd/dev/board/cpufreq/cpufreq.c GOV_FRAME_MS) */
 	uint32_t set = swapWord(swap, SWAP_LAYERS_SET);
 	uint64_t began = mach_absolute_time(), nanos, ready, shown, composed, drawn;

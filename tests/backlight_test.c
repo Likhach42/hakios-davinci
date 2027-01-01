@@ -163,6 +163,28 @@ test_dcs(void)
 	CHECK(bl_dcs_brightness_words(1, 3, false, 0, w, &length) == 0, "three bytes are not a thing");
 }
 
+static void
+test_night(void)
+{
+	uint16_t r, g, b;
+
+	bl_night_gains(6500, &r, &g, &b);
+	CHECK(r == 256 && g == 256 && b == 256, "6500 K is neutral: %u %u %u", r, g, b);
+	/* the warm end is the vendor's eyeCare minCCT (4200 K), not 2300 K: 2700 K maps to ~4420 K */
+	bl_night_gains(2700, &r, &g, &b);
+	CHECK(r == 256 && g == 217 && b == 188, "2700 K mapped to the vendor range: %u %u %u", r, g, b);
+	bl_night_gains(2300, &r, &g, &b);
+	CHECK(r == 256 && g == 212 && b == 179, "2300 K at the vendor minimum 4200 K: %u %u %u", r, g, b);
+	bl_night_gains(1000, &r, &g, &b);
+	CHECK(r == 256 && g == 212 && b == 179, "clamped below 2300 K: %u %u %u", r, g, b);
+	bl_night_gains(9000, &r, &g, &b);
+	CHECK(r == 256 && g == 256 && b == 256, "colder than 6500 K is neutral: %u %u %u", r, g, b);
+	for (uint32_t cct = 6500; cct >= 2300; cct -= 50) {
+		bl_night_gains(cct, &r, &g, &b);
+		CHECK(r == 256 && g <= 256 && b <= 256 && g >= b, "at %u K: %u %u %u", cct, r, g, b);
+	}
+}
+
 int
 main(void)
 {
@@ -172,6 +194,7 @@ main(void)
 	test_lux();
 	test_step();
 	test_dcs();
+	test_night();
 	printf("backlight_test: %d checks, %d failed\n", checks, failures);
 	return failures != 0;
 }

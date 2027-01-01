@@ -250,6 +250,9 @@ public:
 	volatile uint32_t * fPipeRegs;
 	volatile uint32_t * fCtlRegs;
 	volatile uint32_t * fIntfRegs;
+	volatile uint32_t * fDsppRegs;          /* DSPP0: its PCC, the hardware colour matrix (Night Shift) */
+	bool            fNightOn, fPccFlush;    /* what is in the PCC now, and a flush owed for it */
+	uint16_t        fNightR, fNightG, fNightB;
 	uint32_t        fPipePhys, fCtlPhys, fIntfPhys, fIntfIndex;
 	IOMemoryDescriptor * fFlipMemory[FLIP_BUFFERS];
 	uint32_t        fFlipBit;
@@ -364,6 +367,7 @@ public:
 	void flipSettle(void);
 	void flipShow(unsigned buffer);
 	void flipShowSurface(MiniIOSurface * s, uint64_t address);
+	void setNightShift(bool on, uint16_t r, uint16_t g, uint16_t b);
 	bool flipTaken(void);
 	void pipeWrite(uint32_t offset, uint32_t value, const char * name);
 	void pipeScaled(MiniIOSurface * s);
@@ -380,6 +384,7 @@ public:
 	unsigned planeBuffer(const struct plane_plan * plan) const;
 public:
 	void flipQuiesce(void);
+	void flipDark(bool dark);
 	virtual IOReturn configureReport(IOReportChannelList * channels, IOReportConfigureAction action, void * result,
 	    void * destination) APPLE_KEXT_OVERRIDE;
 	virtual IOReturn updateReport(IOReportChannelList * channels, IOReportUpdateAction action, void * result,

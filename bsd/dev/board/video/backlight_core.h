@@ -43,6 +43,66 @@ bl_light_q16(uint32_t level)
 }
 
 /*
+ * Night Shift: the screen tinted warm at a colour temperature, in 256ths of the channel's strength
+ * (256: as it is, 6500 K: the panel's own white). The colour temperature slider Darwin reports is
+ * 2300 to 6500 K; Xiaomi's vendor display calibration (`eyeCare` in dsi_ss_fhd_ea_f10_cmd_display_mi.xml)
+ * only warms the panel down to 4200 K (minCCT), so the warm end is mapped onto 4200..6500 K: a 2700 K
+ * target is the panel's 4420 K, not the bright-yellow 2700 K black body. The table is a black body's
+ * sRGB colour at each temperature, divided by 6500 K's, scaled so the strongest channel is 1.
+ */
+#define BL_NIGHT_CCT_MIN        2300
+#define BL_NIGHT_CCT_MAX        6500
+#define BL_NIGHT_EFFECTIVE_MIN  4200
+#define BL_NIGHT_EFFECTIVE_MAX  6500
+#define BL_NIGHT_CURVE_MIN      2300
+struct bl_night_point {
+	uint16_t cct;
+	uint16_t r, g, b;
+};
+static const struct bl_night_point bl_night_curve[] = {
+	{ 6500, 256, 256, 256 }, { 5500, 256, 239, 228 }, { 5000, 256, 230, 211 }, { 4500, 256, 219, 192 },
+	{ 4000, 256, 207, 170 }, { 3600, 256, 197, 150 }, { 3200, 256, 185, 126 }, { 3000, 256, 179, 113 },
+	{ 2700, 256, 168, 89 }, { 2500, 256, 160, 72 }, { 2300, 256, 152, 51 },
+};
+#define BL_NIGHT_POINTS         (sizeof(bl_night_curve) / sizeof(bl_night_curve[0]))
+
+static inline void
+bl_night_gains(uint32_t cct, uint16_t *r, uint16_t *g, uint16_t *b)
+{
+	uint32_t effective;
+
+	if (cct >= BL_NIGHT_CCT_MAX) {
+		*r = 256; *g = 256; *b = 256;
+		return;
+	}
+	if (cct <= BL_NIGHT_CCT_MIN) {
+		effective = BL_NIGHT_EFFECTIVE_MIN;
+	} else {
+		effective = BL_NIGHT_EFFECTIVE_MIN + (uint32_t)(((uint64_t)(cct - BL_NIGHT_CCT_MIN) *
+		    (BL_NIGHT_EFFECTIVE_MAX - BL_NIGHT_EFFECTIVE_MIN) + (BL_NIGHT_CCT_MAX - BL_NIGHT_CCT_MIN) / 2) /
+		    (BL_NIGHT_CCT_MAX - BL_NIGHT_CCT_MIN));
+	}
+	if (effective >= BL_NIGHT_EFFECTIVE_MAX) {
+		*r = 256; *g = 256; *b = 256;
+		return;
+	}
+	for (unsigned i = 0; i + 1 < BL_NIGHT_POINTS; i++) {
+		const struct bl_night_point *lo = &bl_night_curve[i + 1], *hi = &bl_night_curve[i];
+
+		if (effective >= lo->cct) {
+			uint32_t span = (uint32_t) hi->cct - lo->cct;
+			uint32_t part = (effective - lo->cct) * 256 / span;
+
+			*r = (uint16_t) (lo->r + ((uint32_t) (hi->r - lo->r) * part + 128) / 256);
+			*g = (uint16_t) (lo->g + ((uint32_t) (hi->g - lo->g) * part + 128) / 256);
+			*b = (uint16_t) (lo->b + ((uint32_t) (hi->b - lo->b) * part + 128) / 256);
+			return;
+		}
+	}
+	*r = 256; *g = 256; *b = 256;
+}
+
+/*
  * The number for the panel: its least at level 0 (Darwin's lowest brightness is dim, not dark), its most
  * at 1000, and the light in between growing as the eye expects it to.
  */

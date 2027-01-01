@@ -78,6 +78,13 @@
 
 #include "kernel.h"
 #include "backlight_core.h"
+
+/* the GPU's screen-dark hook (bsd/dev/board/gpu/adreno.c once A618 is ported; harmless until then) */
+__attribute__((weak)) void
+darwin_adreno_screen_dark(bool dark)
+{
+	(void)dark;
+}
 #include "board.h"
 #include "log.h"
 
@@ -225,6 +232,15 @@ static uint32_t unsent;                         /* backend dcs: commands not sen
 static bool error_said;                         /* backend dcs: the controller's error said, for the commands since */
 static int poke;                                /* the thread's wait channel */
 static void (*soft_redraw)(void);
+static volatile uint32_t night_on;              /* Night Shift: the screen tinted warm (hw.backlight.night) */
+static volatile uint32_t night_cct = 2700;      /* its colour temperature in kelvin (hw.backlight.night_cct) */
+static volatile uint32_t night_mode;            /* Darwin's BlueReductionMode (0 manual, 1/2 scheduled) */
+static volatile uint32_t night_from = 22 * 60;  /* the scheduled start, minutes into the day */
+static volatile uint32_t night_to = 7 * 60;     /* the scheduled end */
+static bool panel_sleep_wanted;                 /* boot-arg panel_sleep (default on for a DCS command panel) */
+static bool panel_asleep;                       /* display-off + sleep-in sent, display-on not yet */
+static bool screen_gpu_dark;                    /* the GPU told the panel is dark */
+#define DSI_DT_DCS_SHORT_WRITE_0        0x05
 
 static volatile uint32_t pokes;                 /* how many times it was poked: what a turn of the thread read may be older */
 
@@ -397,10 +413,9 @@ static bool found_known, found_cmd_mode;
 static uint32_t found_dma_control;
 
 static bool
-dcs_send(uint32_t raw)
+dcs_send_words(const uint32_t *words, unsigned n, uint32_t length, bool brightness, uint32_t raw)
 {
-	uint32_t words[4], length = 0, control, dma_control;
-	unsigned n = bl_dcs_brightness_words(raw, profile.bytes, profile.little_endian, 0, words, &length);
+	uint32_t control, dma_control;
 	bool sent, error;
 
 	/* (`broken' is the caller's to look at: the run's end tries once more even so) */
@@ -465,18 +480,54 @@ dcs_send(uint32_t raw)
 	if (!sent) {
 		/* (one may be lost to a moment's trouble; more in a row and the controller is not listening) */
 		broken = broken || ++unsent >= DCS_UNSENT_MAX;
-		say("backlight: dcs: brightness %u NOT SENT in 20 ms (int %#x, status %#x)%s\n", raw, rd(dsi + DSI_INT_CTRL),
-		    rd(dsi + DSI_STATUS), broken ? ": no more commands this run" : "");
+		say("backlight: dcs: %s %u NOT SENT in 20 ms (int %#x, status %#x)%s\n", brightness ? "brightness" : "command",
+		    raw, rd(dsi + DSI_INT_CTRL), rd(dsi + DSI_STATUS), broken ? ": no more commands this run" : "");
 		return false;
 	}
 	unsent = 0;
 	/* said once, not again for every command after it while the controller keeps saying it */
 	error = (rd(dsi + DSI_INT_CTRL) & INT_ERROR) != 0;
 	if (error && !error_said) {
-		say("backlight: dcs: the controller reports an error after brightness %u (int %#x)\n", raw, rd(dsi + DSI_INT_CTRL));
+		say("backlight: dcs: the controller reports an error after %s %u (int %#x)\n", brightness ? "brightness" : "command",
+		    raw, rd(dsi + DSI_INT_CTRL));
 	}
 	error_said = error;
 	return true;
+}
+
+static bool
+dcs_send(uint32_t raw)
+{
+	uint32_t words[4], length = 0;
+	unsigned n = bl_dcs_brightness_words(raw, profile.bytes, profile.little_endian, 0, words, &length);
+
+	return dcs_send_words(words, n, length, true, raw);
+}
+
+/* A DCS short write with one parameter (data type 0x15): set_tear_on (0x35 0x00), for panel_autorefresh=2. */
+bool darwin_backlight_dcs_short(uint8_t command, uint8_t parameter);
+bool
+darwin_backlight_dcs_short(uint8_t command, uint8_t parameter)
+{
+	uint32_t words[2] = { (uint32_t)command | (uint32_t)parameter << 8 | (uint32_t)DSI_DT_DCS_SHORT_WRITE_1 << 16 |
+		                  (uint32_t)DSI_CMD_LAST << 24, 0 };
+
+	if (profile.backend != BL_DCS || dsi == 0 || broken) {
+		return false;
+	}
+	return dcs_send_words(words, 2, 4, false, 0x10000u | command);
+}
+
+/* A DCS short write with no parameter: 0x28 display-off, 0x10 sleep-in, 0x11 sleep-out, 0x29 display-on. */
+static bool
+dcs_command0(uint8_t command)
+{
+	uint32_t words[2] = { (uint32_t)command | (uint32_t)DSI_DT_DCS_SHORT_WRITE_0 << 16 | (uint32_t)DSI_CMD_LAST << 24, 0 };
+
+	if (profile.backend != BL_DCS || dsi == 0 || broken) {
+		return false;
+	}
+	return dcs_send_words(words, 2, 4, false, 0x20000u | command);
 }
 
 /* ---- the light, followed ------------------------------------------------------------------------- */
@@ -594,7 +645,31 @@ bl_thread(__unused void *argument, __unused wait_result_t result)
 		if (on == 0) {
 			/* dark once the panel was told; until then tried again every tick (no use once broken) */
 			if (!dark) {
-				dark = apply_dark();
+				if (panel_sleep_wanted && profile.backend == BL_DCS && !profile.video_mode && !panel_asleep) {
+					darwin_display_dark(true);
+					bool off = dcs_command0(0x28);
+					bool sleep = off && dcs_command0(0x10);
+
+					if (sleep) {
+						sleep_ms(120);
+						panel_asleep = true;
+						shown_level = 0;
+						shown_raw = 0;          /* force the brightness to be sent again on wake */
+						dark = true;
+					}
+					say("backlight: dark: panel display-off %s, sleep-in %s%s\n", off ? "sent" : "NOT SENT",
+					    sleep ? "sent" : "NOT SENT", panel_asleep ? "" : "; falling back to brightness 0");
+					if (!panel_asleep) {
+						darwin_display_dark(false);
+					}
+				}
+				if (!dark) {
+					dark = apply_dark();
+				}
+			}
+			if (dark && !screen_gpu_dark) {
+				screen_gpu_dark = true;
+				darwin_adreno_screen_dark(true);
 			}
 			behind = true;                  /* lit again at once, where it was, when it is switched on */
 			if (dark || broken) {
@@ -609,7 +684,29 @@ bl_thread(__unused void *argument, __unused wait_result_t result)
 			thread_block(THREAD_CONTINUE_NULL);
 			continue;
 		}
+		if (panel_asleep) {
+			bool out = dcs_command0(0x11);
+
+			if (out) {
+				sleep_ms(120);
+			}
+			bool on_ok = out && dcs_command0(0x29);
+
+			say("backlight: lit: panel sleep-out %s, display-on %s\n", out ? "sent" : "NOT SENT",
+			    on_ok ? "sent" : "NOT SENT");
+			if (!on_ok) {
+				sleep_ms(50);
+				continue;
+			}
+			panel_asleep = false;
+			darwin_display_dark(false);
+			behind = true;
+		}
 		dark = false;
+		if (screen_gpu_dark) {
+			screen_gpu_dark = false;
+			darwin_adreno_screen_dark(false);
+		}
 
 		if (by_hand) {
 			target = want;
@@ -663,6 +760,26 @@ uint32_t
 darwin_backlight_dim(void)
 {
 	return soft_dim;
+}
+
+/*
+ * Night Shift, for the display driver: true when the frame is to be tinted, with each channel's gain in
+ * 256ths (blue and green lowered, red kept: a warm white). False leaves the frame as it is.
+ */
+bool
+darwin_night_shift(uint16_t *r, uint16_t *g, uint16_t *b)
+{
+	uint16_t gr, gg, gb;
+
+	if (!night_on) {
+		return false;
+	}
+	bl_night_gains(night_cct, &gr, &gg, &gb);
+	if (gr == 256 && gg == 256 && gb == 256) {
+		return false;
+	}
+	*r = gr; *g = gg; *b = gb;
+	return true;
 }
 
 void
@@ -733,6 +850,16 @@ sysctl_level SYSCTL_HANDLER_ARGS
 	} else if (arg1 == &ambient_mlx) {
 		ambient_mlx = value;
 		ambient_source = "virtual";
+	} else if (arg1 == &night_on) {
+		night_on = value != 0;
+	} else if (arg1 == &night_cct) {
+		night_cct = value < BL_NIGHT_CCT_MIN ? BL_NIGHT_CCT_MIN : value > BL_NIGHT_CCT_MAX ? BL_NIGHT_CCT_MAX : value;
+	} else if (arg1 == &night_mode) {
+		night_mode = value > 3 ? 3 : value;
+	} else if (arg1 == &night_from) {
+		night_from = value > 23 * 60 + 59 ? 23 * 60 + 59 : value;
+	} else if (arg1 == &night_to) {
+		night_to = value > 23 * 60 + 59 ? 23 * 60 + 59 : value;
 	}
 	bl_poke();
 	return 0;
@@ -768,8 +895,36 @@ SYSCTL_PROC(_hw_backlight, OID_AUTO, backend, CTLTYPE_STRING | CTLFLAG_RD | CTLF
     "dcs, soft or none");
 SYSCTL_PROC(_hw_backlight, OID_AUTO, als, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 1, sysctl_names, "A",
     "where the light readings come from");
+SYSCTL_PROC(_hw_backlight, OID_AUTO, night, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+    __DEVOLATILE(void *, &night_on), 0, sysctl_level, "IU", "Night Shift: the screen tinted warm, 0 off, 1 on");
+SYSCTL_PROC(_hw_backlight, OID_AUTO, night_cct, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+    __DEVOLATILE(void *, &night_cct), 0, sysctl_level, "IU", "Night Shift colour temperature, kelvin (2300 to 6500)");
+SYSCTL_PROC(_hw_backlight, OID_AUTO, night_mode, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+    __DEVOLATILE(void *, &night_mode), 0, sysctl_level, "IU", "Night Shift mode (0 manual, 1/2 scheduled)");
+SYSCTL_PROC(_hw_backlight, OID_AUTO, night_from, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+    __DEVOLATILE(void *, &night_from), 0, sysctl_level, "IU", "Night Shift schedule start, minutes into the day");
+SYSCTL_PROC(_hw_backlight, OID_AUTO, night_to, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+    __DEVOLATILE(void *, &night_to), 0, sysctl_level, "IU", "Night Shift schedule end, minutes into the day");
 
 /* ---- start and end ------------------------------------------------------------------------------- */
+
+static void
+panel_test_thread(void *argument, wait_result_t result)
+{
+	uint32_t delay_s = (uint32_t)(uintptr_t)argument;
+	uint32_t hold_ms = 4000;
+
+	(void)result;
+	sleep_ms(delay_s * 1000);
+	say("backlight: panel_sleep_test: forcing the display dark for %u ms\n", hold_ms);
+	power = 0;
+	bl_poke();
+	sleep_ms(hold_ms);
+	power = 1;
+	bl_poke();
+	say("backlight: panel_sleep_test: display on again\n");
+	thread_terminate(current_thread());
+}
 
 void
 darwin_backlight_init(void)
@@ -787,6 +942,17 @@ darwin_backlight_init(void)
 	if (PE_parse_boot_argn("bl_floor", &value, sizeof(value))) {
 		soft_floor = value > 256 ? 256 : value;
 	}
+	if (PE_parse_boot_argn("bl_night", &value, sizeof(value))) {
+		night_on = value != 0;
+	}
+	if (PE_parse_boot_argn("bl_cct", &value, sizeof(value))) {
+		night_cct = value < BL_NIGHT_CCT_MIN ? BL_NIGHT_CCT_MIN : value > BL_NIGHT_CCT_MAX ? BL_NIGHT_CCT_MAX : value;
+	}
+	/* default on for a DCS command-mode panel of davinci; panel_sleep=0 turns it off */
+	panel_sleep_wanted = profile.backend == BL_DCS && !profile.video_mode && profile.board != NULL && strcmp(profile.board, "davinci") == 0;
+	if (PE_parse_boot_argn("panel_sleep", &value, sizeof(value))) {
+		panel_sleep_wanted = value != 0;
+	}
 	say("backlight: board %s, backend %s%s, level %u%s\n", profile.board, bl_backend_names[profile.backend],
 	    mode == 1 ? " (backlight=1: looking only)" : "", user_level, automatic ? ", automatic" : "");
 	if (profile.backend == BL_DCS) {
@@ -797,13 +963,33 @@ darwin_backlight_init(void)
 		say("backlight: dcs: the panel's brightness is ours: %u to %u, %u byte%s%s, %s mode\n", profile.raw_min,
 		    profile.raw_max, profile.bytes, profile.bytes == 1 ? "" : "s", profile.bytes == 2 ?
 		    (profile.little_endian ? " LSB first" : " MSB first") : "", profile.video_mode ? "video" : "command");
+		{
+			int autorefresh = 0;
+
+			if (PE_parse_boot_argn("panel_autorefresh", &autorefresh, sizeof(autorefresh)) && autorefresh == 2 &&
+			    !profile.video_mode) {
+				say("backlight: dcs: set_tear_on (0x35 0x00) to the panel, for panel_autorefresh=2: %s\n",
+				    darwin_backlight_dcs_short(0x35, 0x00) ? "sent" : "NOT SENT");
+			}
+		}
 	}
 	if (profile.backend == BL_NONE) {
 		return;
 	}
+	if (panel_sleep_wanted) {
+		say("backlight: panel_sleep=1: DCS display-off/sleep-in when dark, sleep-out/display-on on wake\n");
+	}
 	if (kernel_thread_start(bl_thread, NULL, &thread) == KERN_SUCCESS) {
 		thread_set_thread_name(thread, "backlight");
 		thread_deallocate(thread);
+	}
+	if (PE_parse_boot_argn("panel_sleep_test", &value, sizeof(value)) && value > 0) {
+		thread_t test;
+
+		if (kernel_thread_start(panel_test_thread, (void *)(uintptr_t)value, &test) == KERN_SUCCESS) {
+			thread_set_thread_name(test, "panel-sleep-test");
+			thread_deallocate(test);
+		}
 	}
 }
 
@@ -815,7 +1001,27 @@ darwin_backlight_init(void)
 void
 darwin_backlight_quiesce(void)
 {
-	if (profile.backend != BL_DCS || profile.raw_restore == 0) {
+	if (profile.backend != BL_DCS) {
+		return;
+	}
+	if (panel_asleep) {
+		bool out = dcs_command0(0x11);
+
+		delay(120000);
+		bool on = dcs_command0(0x29);
+
+		say("backlight: at the run's end: panel sleep-out %s, display-on %s\n", out ? "sent" : "NOT SENT",
+		    on ? "sent" : "NOT SENT");
+		if (out && on) {
+			panel_asleep = false;
+			darwin_display_dark(false);
+		}
+	}
+	if (screen_gpu_dark) {
+		screen_gpu_dark = false;
+		darwin_adreno_screen_dark(false);
+	}
+	if (profile.raw_restore == 0) {
 		return;
 	}
 	if (dcs_send(profile.raw_restore)) {

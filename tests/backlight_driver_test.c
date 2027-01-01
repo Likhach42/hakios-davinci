@@ -13,6 +13,9 @@
 
 #include "fakekernel.h"
 
+/* the display driver's half of panel sleep: nothing to do in the host test */
+void darwin_display_dark(bool dark) { (void)dark; }
+
 extern char log_text[];
 
 /* ---- the hardware's model ----------------------------------------------------------------------- */
