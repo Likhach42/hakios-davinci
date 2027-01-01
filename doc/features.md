@@ -39,6 +39,7 @@ the two the same. What each key means is in `pexpert/boards/_template/soc.dtsi` 
 | `touch-goodix-i2c` | `pins { }` | `touch-i2c { }`: `sda`, `scl`, `interrupt`, `reset`, `address`, `contacts`, `coordinates` | `touchscreen=-1 looks; touchscreen=1` |
 | `torch-pm6150l` | `spmi { }` | `torch { }`: `flash`, `alarm` | `torch=1 looks; torch=3 is the light for Darwin` |
 | `haptic-pm6150` | `spmi { }` | `haptic { }` | `haptic=N` |
+| `speaker-tfa9874` | `pins { }` | `speaker { }`: `sda`, `scl`, `addresses`, `interrupts`, `sound-pins`, `sound-function` | `speaker_probe=N looks; sound=N with adsp=1` |
 
 The brightness (`backlight { }`), the thermal floors (`thermal { }`), the PMIC's clock (`rtc { }`, which
 needs `spmi { }` in the SoC file) and the partition that may be written (`storage { }`) are not

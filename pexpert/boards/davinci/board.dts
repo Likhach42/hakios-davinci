@@ -9,7 +9,7 @@
 	soc = "sm7150";
 
 	// Boot features that the new tree already provides for this board.
-	features = "adsp", "battery-uefi", "buttons-pmic", "cpufreq-epss", "display-scan", "touch-goodix-i2c", "torch-pm6150l", "haptic-pm6150";
+	features = "adsp", "battery-uefi", "buttons-pmic", "cpufreq-epss", "display-scan", "touch-goodix-i2c", "torch-pm6150l", "haptic-pm6150", "speaker-tfa9874";
 
 	uefi {
 		fd-base = <0x9FC00000>;
@@ -82,6 +82,17 @@
 		first-lba = <12683259>;
 		last-lba = <15304698>;
 		write-first = <1179648>;
+	};
+
+	// NXP TFA9874 speaker amplifier on I2C4 and the primary MI2S.
+	speaker {
+		sda = <53>;
+		scl = <54>;
+		addresses = <0x34>;
+		interrupts = <56>;
+		reset = <12>;
+		sound-pins = <49 50 52 51>;
+		sound-function = <1>;
 	};
 
 	// PM6150 vibrator LDO on SPMI (ERM).

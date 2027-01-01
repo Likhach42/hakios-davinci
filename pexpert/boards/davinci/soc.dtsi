@@ -44,6 +44,8 @@
 		// NORTH tile (GPIO 6 is 0x03906000), which tlmm is; the Bluetooth UART's gpio38..gpio41
 		// are in the SOUTH tile (pinctrl-sm7150.c's qup03 group).
 		tlmm = <0x3900000>;
+		tlmm-south = <0x3d00000>;
+		tlmm-west = <0x3500000>;
 	};
 
 	// The PMIC arbiter (qcom,spmi-pmic-arb), by its reg-names: for the features "buttons-pmic",

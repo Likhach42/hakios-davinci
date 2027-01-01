@@ -74,6 +74,7 @@ enum {
 	DARWIN_HAS_TOUCH_GOODIX_I2C = 1u << 25, /* a Goodix GT9886-family touch screen on I2C (bsd/dev/board/input/goodix_i2c.c) */
 	DARWIN_HAS_TORCH_PM6150L   = 1u << 26, /* the three-channel flash LED module of a PM6150L (bsd/dev/board/video/torch.c) */
 	DARWIN_HAS_HAPTIC_PM6150   = 1u << 27, /* the PM6150's vibrator LDO on SPMI (bsd/dev/board/input/haptic.c) */
+	DARWIN_HAS_SPEAKER_TFA9874 = 1u << 28, /* an NXP TFA9874 speaker amplifier on the primary MI2S (bsd/dev/board/sound/speaker.c) */
 };
 
 /* how the panel's light is set (bsd/dev/board/video/backlight.c) */
@@ -177,6 +178,8 @@ struct darwin_board {
 	/* the SoC's own pins (soc: pins { }) */
 	struct {
 		uint32_t tlmm;                  /* where GPIO 0's registers are; GPIO n's are 0x1000 n further */
+		uint32_t tlmm_south;            /* separate TLMM tile bases where a SoC has more than one (SM7150) */
+		uint32_t tlmm_west;
 	} pins;
 
 	/* the SMMU that stands between the SoC's devices and memory (soc: smmu { }); the GPU has its own (adreno { }) */
@@ -356,6 +359,7 @@ struct darwin_board {
 		uint8_t sound_pin[4];           /* the sound's own pins: bit clock, frame sync, data in, data out */
 		uint8_t sound_function;         /* which of those pins' functions is the sound's (the SoC's first MI2S: 1) */
 		uint8_t tdm;                    /* which of the SoC's TDM interfaces they are on: 0 the primary ... 4 the quinary */
+		uint8_t reset;                  /* TFA9874: the pin its reset is on (0: none) */
 	} speaker;
 
 	/*

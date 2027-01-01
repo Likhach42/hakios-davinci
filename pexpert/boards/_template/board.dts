@@ -24,7 +24,7 @@
 	// gpu-a660        an Adreno of the A660 family (642, 642L, 643, 660 ...) behind a GMU (gpu=1); needs gpu { }
 	// and these, each a driver of one part wired the way one phone has it -- list one only if your phone
 	// has that part on the same pins and bus (bsd/dev/board/core/board.h, doc/drivers/drivers.md):
-	// touch-goodix, touch-ft3658u, touch-spi, touch-synaptics, touch-ft5x06, touch-goodix-i2c, speaker-aw88261, haptic-aw86927, imu-lsm6dso, imu-bmi160, torch-pm8350c, torch-pm6150l, haptic-pm6150,
+	// touch-goodix, touch-ft3658u, touch-spi, touch-synaptics, touch-ft5x06, touch-goodix-i2c, speaker-aw88261, speaker-tfa9874, haptic-aw86927, imu-lsm6dso, imu-bmi160, torch-pm8350c, torch-pm6150l, haptic-pm6150,
 	// camera-sm7325, wifi-wcn6750, mic-wcd938x, modem-sm7325, bluetooth-wcn-uart, bluetooth-wcn6750
 	// doc/features.md has what each needs written down first; tools/boards.py status NAME says it for
 	// this board.
@@ -145,6 +145,7 @@
 		// sound-pins = <97 100 98 99>; // the pins the sound goes to them on (the MI2S or TDM port's pinctrl nodes):
 		//                              // bit clock, frame sync (word select), data in, data out
 		// sound-function = <1>;        // which of those pins' functions that is (pinctrl-SOC.c: "mi2s0_sck" is function 1)
+		// reset = <12>;                // TFA9874: the pin its reset is on (active high)
 		// tdm = <0>;                   // optional: which TDM interface of the audio DSP that port is: 0 the primary (the
 		//                              // default), 1 the secondary, 2 the tertiary, 3 the quaternary, 4 the quinary
 		//                              // (the sound card's dai-tdm node: qcom,msm-dai-tdm-pri-rx is 0, ...-tert-rx 2)
