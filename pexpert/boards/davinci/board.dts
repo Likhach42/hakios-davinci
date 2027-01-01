@@ -9,7 +9,7 @@
 	soc = "sm7150";
 
 	// Boot features that the new tree already provides for this board.
-	features = "adsp", "battery-uefi", "buttons-pmic", "cpufreq-epss", "display-scan", "touch-goodix-i2c", "torch-pm6150l";
+	features = "adsp", "battery-uefi", "buttons-pmic", "cpufreq-epss", "display-scan", "touch-goodix-i2c", "torch-pm6150l", "haptic-pm6150";
 
 	uefi {
 		fd-base = <0x9FC00000>;
@@ -82,6 +82,13 @@
 		first-lba = <12683259>;
 		last-lba = <15304698>;
 		write-first = <1179648>;
+	};
+
+	// PM6150 vibrator LDO on SPMI (ERM).
+	haptic {
+		peripheral = <0x153>;
+		voltage-uv = <3000000>;
+		disable-overdrive;
 	};
 
 	// ARM/OSM thermal policy (little, big).

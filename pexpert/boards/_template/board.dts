@@ -24,7 +24,7 @@
 	// gpu-a660        an Adreno of the A660 family (642, 642L, 643, 660 ...) behind a GMU (gpu=1); needs gpu { }
 	// and these, each a driver of one part wired the way one phone has it -- list one only if your phone
 	// has that part on the same pins and bus (bsd/dev/board/core/board.h, doc/drivers/drivers.md):
-	// touch-goodix, touch-ft3658u, touch-spi, touch-synaptics, touch-ft5x06, touch-goodix-i2c, speaker-aw88261, haptic-aw86927, imu-lsm6dso, imu-bmi160, torch-pm8350c, torch-pm6150l,
+	// touch-goodix, touch-ft3658u, touch-spi, touch-synaptics, touch-ft5x06, touch-goodix-i2c, speaker-aw88261, haptic-aw86927, imu-lsm6dso, imu-bmi160, torch-pm8350c, torch-pm6150l, haptic-pm6150,
 	// camera-sm7325, wifi-wcn6750, mic-wcd938x, modem-sm7325, bluetooth-wcn-uart, bluetooth-wcn6750
 	// doc/features.md has what each needs written down first; tools/boards.py status NAME says it for
 	// this board.
@@ -190,6 +190,15 @@
 		// reset = <35>;                // the chip's node: reset-gpio
 		// interrupt = <18>;            // ... and irq-gpio
 		// f0-calibration = <0x0d>;     // Android's log at boot: "f0_cali_data = 0x0D" (per motor: read it on your phone)
+	// };
+
+	// The vibration motor, for the feature "haptic-pm6150": the PM6150's vibrator LDO on SPMI, as
+	// SPMI slave << 8 | its high byte, the voltage in microvolts, and disable-overdrive when
+	// qcom,disable-overdrive is set.
+	// haptic {
+		// peripheral = <0x153>;
+		// voltage-uv = <3000000>;
+		// disable-overdrive;
 	// };
 
 	// The motion sensor, for the feature "imu-lsm6dso": an ST LSM6DSO (or LSM6DSOX) accelerometer and gyroscope on

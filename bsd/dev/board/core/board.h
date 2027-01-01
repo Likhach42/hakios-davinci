@@ -73,6 +73,7 @@ enum {
 	DARWIN_HAS_TOUCH_SYNAPTICS = 1u << 23,  /* a Synaptics TCM touch screen on SPI, wired as touch { } says (bsd/dev/board/input/synaptics.c) */
 	DARWIN_HAS_TOUCH_GOODIX_I2C = 1u << 25, /* a Goodix GT9886-family touch screen on I2C (bsd/dev/board/input/goodix_i2c.c) */
 	DARWIN_HAS_TORCH_PM6150L   = 1u << 26, /* the three-channel flash LED module of a PM6150L (bsd/dev/board/video/torch.c) */
+	DARWIN_HAS_HAPTIC_PM6150   = 1u << 27, /* the PM6150's vibrator LDO on SPMI (bsd/dev/board/input/haptic.c) */
 };
 
 /* how the panel's light is set (bsd/dev/board/video/backlight.c) */
@@ -267,6 +268,9 @@ struct darwin_board {
 		uint8_t reset;                  /* high: the chip runs */
 		uint8_t interrupt;              /* low when the chip has something to say (only looked at) */
 		uint8_t f0_calibration;         /* what Android's driver found for this motor's resonance (its trim register) */
+		uint16_t peripheral;            /* PM6150: SPMI slave << 8 | the vibrator LDO's peripheral (0x153) */
+		uint32_t voltage_uv;            /* PM6150: the motor's voltage in microvolts */
+		uint8_t disable_overdrive;      /* PM6150: 1 when qcom,disable-overdrive is set */
 	} haptic;
 
 	/*
