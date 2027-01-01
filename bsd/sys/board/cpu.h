@@ -17,6 +17,9 @@ void darwin_cpufreq_frame(void);       /* a frame was shown */
 /* When the finger was (mach_absolute_time(); 0: not yet), for the display's driver, which refreshes faster under one. */
 uint64_t darwin_touched_at(void);
 
+/* For the GPU's driver: the LLCC slices of the GPU and its SMMU walks, when SM7150's are on and which SCIDs they are. */
+bool darwin_llcc_gpu_scids(uint32_t *gpu, uint32_t *gpuhtw);
+
 /* ---- for the thermal limiter (bsd/dev/board/power/thermal.c) ---- */
 
 /* Whether the governor sets GROUP's row of the frequency table, and then its top row; and the highest it may take from here on. */

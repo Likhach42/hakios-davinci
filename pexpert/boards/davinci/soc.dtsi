@@ -96,6 +96,7 @@
 		audio-stream = <0x1b21 0x0>;    // qcom,msm-audio-ion iommus <&apps_smmu 0x1b21 0> (mainline/stock)
 		wifi-stream = <0x240 0x1>;
 		camera-stream = <0x900 0x460>;  // vendor sdmmagpie-camera.dtsi msm_cam_smmu_ife
+		sensors-stream = <0x1b23 0x0>;  // adsprpc-smd sensor domain (old branch fixed FRPC_STREAM)
 		ipa-stream = <0x520 0x0>;       // SM7150: apps_smmu iommus for IPA 0x520, UC 0x522
 		ipa-uc-stream = <0x522 0x0>;  // vendor sdmmagpie-camera.dtsi msm_cam_smmu_ife: iommus <&apps_smmu 0x900 0x460>
 	};

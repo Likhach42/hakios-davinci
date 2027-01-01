@@ -270,15 +270,26 @@ l3_raise(void)
 #define LLCC_WRSC_CACHEABLE_EN  0x21f2c
 #define LLCC_CHASE_MAX          (6u << 20)
 
-static const struct llcc_slice {
+struct llcc_slice {
 	uint8_t id, priority, fixed, retain, activate;
 	uint16_t kb;
-} llcc_slices[] = {
+};
+static const struct llcc_slice llcc_slices_sc7280[] = {
 	{ 1, 1, 0, 1, 1, 768 },         /* CPUSS: the processors */
 	{ 11, 1, 1, 1, 0, 256 },        /* GPUHTW: the GPU's SMMU table walks */
 	{ 12, 1, 0, 1, 0, 512 },        /* GPU */
 	{ 13, 1, 1, 0, 1, 256 },        /* MMUHWT: the system SMMU's table walks */
 };
+/* SM7150 (davinci): sdmmagpie's slices; cpuss 1 (512 KB), gpuhtw 11 (256 KB, fixed), gpu 12 (256 KB, fixed). */
+static const struct llcc_slice llcc_slices_sm7150[] = {
+	{ 1, 1, 0, 1, 1, 512 },
+	{ 11, 1, 1, 1, 1, 256 },
+	{ 12, 1, 1, 1, 1, 256 },
+};
+static const struct llcc_slice *llcc_slices = llcc_slices_sc7280;
+static unsigned llcc_slice_count = sizeof(llcc_slices_sc7280) / sizeof(llcc_slices_sc7280[0]);
+static bool llcc_sm7150;
+static unsigned llcc_gpu_done;
 static vm_offset_t llcc_bcast;
 static bool llcc_activated;
 
@@ -344,7 +355,11 @@ llcc_setup(void)
 		return;
 	}
 	/* (an SM8250's OSM is where an SM7325's EPSS is, and its slices are not these) */
-	if (darwin_board()->cpufreq.epss != L3_EPSS + 0x1000 || darwin_board()->cpufreq.block != DARWIN_CPUFREQ_EPSS) {
+	if (darwin_board()->cpufreq.block == DARWIN_CPUFREQ_OSM && darwin_board()->cpufreq.epss == 0x18321000u + 0x2000u) {
+		llcc_slices = llcc_slices_sm7150;
+		llcc_slice_count = sizeof(llcc_slices_sm7150) / sizeof(llcc_slices_sm7150[0]);
+		llcc_sm7150 = true;
+	} else if (darwin_board()->cpufreq.epss != L3_EPSS + 0x1000 || darwin_board()->cpufreq.block != DARWIN_CPUFREQ_EPSS) {
 		tell("llcc: not this SoC (the cores' %s at %#x): left alone\n", layout->name, darwin_board()->cpufreq.epss);
 		return;
 	}
@@ -382,7 +397,7 @@ llcc_setup(void)
 	if (buffer != 0) {
 		llcc_chase_all(buffer, perm, "before");
 	}
-	for (unsigned i = 0; i < sizeof(llcc_slices) / sizeof(llcc_slices[0]); i++) {
+	for (unsigned i = 0; i < llcc_slice_count; i++) {
 		const struct llcc_slice *s = &llcc_slices[i];
 		uint32_t lines = s->kb * 1024u / banks / 64, bit = 1u << s->id;
 
@@ -401,6 +416,9 @@ llcc_setup(void)
 			bool done = llcc_act(s->id, true);
 
 			llcc_activated = llcc_activated || done;
+			if (llcc_sm7150 && done && (s->id == 11 || s->id == 12)) {
+				llcc_gpu_done |= s->id == 11 ? 1u : 2u;
+			}
 			tell("llcc: slice %u (%u KB) activated: %s, state %#x\n", s->id, s->kb, done ? "yes" : "NO",
 			    *(volatile uint32_t *)(llcc_bcast + LLCC_ACT_STATUS(s->id)));
 		}
@@ -412,6 +430,18 @@ llcc_setup(void)
 	}
 }
 
+/* For bsd/dev/board/gpu/adreno.c: the GPU's two slices are on (llcc=2 on SM7150), and which SCIDs they are. */
+bool
+darwin_llcc_gpu_scids(uint32_t *gpu, uint32_t *gpuhtw)
+{
+	if (!llcc_sm7150 || llcc_gpu_done != 3) {
+		return false;
+	}
+	*gpu = 12;
+	*gpuhtw = 11;
+	return true;
+}
+
 /* On the way back to the loader (interrupts off): the slices activated above, deactivated. */
 static void
 llcc_quiesce(void)
@@ -420,7 +450,7 @@ llcc_quiesce(void)
 		return;
 	}
 	llcc_activated = false;
-	for (unsigned i = 0; i < sizeof(llcc_slices) / sizeof(llcc_slices[0]); i++) {
+	for (unsigned i = 0; i < llcc_slice_count; i++) {
 		if (llcc_slices[i].activate) {
 			(void)llcc_act(llcc_slices[i].id, false);
 		}
