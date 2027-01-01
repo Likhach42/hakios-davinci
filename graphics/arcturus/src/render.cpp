@@ -3797,6 +3797,7 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
         gmemWhy_ = gmemWhy;
         appendStream(stream_, open_->sysStream);
         open_->sysStream.clear();
+        open_->sysDraws.clear();
         open_->bodies.clear();
         open_->dual = open_->gmem = false;
     }
@@ -3840,6 +3841,7 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
     }
     render::GmemPlan plan;
     bool gmem = false, dual = false, promoted = false, tunedChoice = false;
+    bool simpleSysPass = false;
     uint64_t tuneKey = 0, kind = 0;
     uint32_t ordinal = 0;
     if (joins) {
@@ -3980,7 +3982,14 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
             if (pass.depth != nullptr && pass.depthLoad == LoadAction::kClear) gmemClears_ |= 1u << render::kGmemClearDepthBit;
             if (pass.stencil != nullptr && pass.stencilLoad == LoadAction::kClear) gmemClears_ |= 1u << render::kGmemClearStencilBit;
         }
+        {
+            const auto [tw, th] = render::windowOf(pass);
+            const uint32_t last = kind != 0 ? queue_.lastDraws(kind, ordinal) : 0;
+            simpleSysPass = cullFullscreen_ && pass.color0 != nullptr && tw >= 1000 && th >= 2000 &&
+                            pass.depth == nullptr && pass.stencil == nullptr && last <= 12;
+        }
         render::Options passOpts = options;
+        if (simpleSysPass) passOpts.dedupRegs = false;
         if (hwInited_ && options.gmem) passOpts.batchQuick = true;
         if (ccuSysmem_ && options.gmem) passOpts.ccuCntl = false;
         seedQuick = passOpts.batchQuick;
@@ -3994,6 +4003,7 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
         ccuSysmem_ = true;
     }
     render::Options encodeOptions = options;
+    if (simpleSysPass) encodeOptions.dedupRegs = false;
     encodeOptions.deadMrt = gmem ? uint8_t(plan.dead) : uint8_t(0);
     encodeOptions.staticsExcludeLo = uint8_t(staticsExclude_);
     encodeOptions.staticsExcludeHi = uint8_t(staticsExclude_ >> 8);
@@ -4196,6 +4206,7 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
         open_->pass = pass;
         open_->options = options;
         open_->table = passTable.gpuAddress();
+        open_->simpleSys = simpleSysPass;
         // (what was undefined as the pass opened, before its own writes make it defined: a Load of it loads nothing)
         for (uint32_t i = 0; i < kMaxColorOutputs; i++) {
             const Texture* t = i == 0 ? pass.color0 : pass.more[i - 1].texture;
@@ -4208,13 +4219,19 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
             render::seedBatchStaticRegs(open_->regs, seedOpts);
         }
         if (dual) {
-            appendDeduped(open_->sysStream, headSys, open_->regs);
+            if (simpleSysPass) appendStream(open_->sysStream, headSys);
+            else appendDeduped(open_->sysStream, headSys, open_->regs);
             open_->headGmem = std::move(head);
+            open_->sysDeferred = true;
+        } else if (!gmem && simpleSysPass) {
+            appendStream(open_->sysStream, head);
+            open_->sysDeferred = true;
         } else if (options.dedupRegs) {
             appendDeduped(stream_, head, open_->regs);
         } else {
             appendStream(stream_, head);
         }
+        open_->sysHeadEnd = open_->sysDeferred ? open_->sysStream.size() : 0;
         open_->dual = dual;
         open_->gmem = gmem;
         open_->plan = plan;
@@ -4230,7 +4247,8 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
         // nearly every tile, so few draws are skipped, and a drawn draw's whole groups cost the tiles more than the
         // inline words' differences -- 11.90 ms a frame with groups against 11.51 inline, where the window server's
         // passes took 8.87 against 10.07 (mapsab5, metal_gmem_cycle, 26.11))
-        open_->grouped = gmem && plan.tiles() >= kGroupedFromTiles && plan.samples <= 1 && !(gmemOff_ & kGmemInlineState) && options.dedupRegs;
+        open_->grouped = gmem && plan.tiles() >= kGroupedFromTiles && plan.samples <= 1 && !(gmemOff_ & kGmemInlineState) &&
+                         options.dedupRegs && !simpleSysPass;
         useAttachments(pass);
         counts_.passes++;
     }
@@ -4256,7 +4274,24 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
     // a pass drawn so costs 70-90 ms and says nothing of GMEM against sysmem -- its time is not fed to the tuner)
     if (program.fs.k.numWords > 8192 || program.vs.k.numWords > 8192) open_->fallback = true;
     open_->draws++;
-    pm4::Stream& into = open_->gmem ? open_->bodies : stream_;
+    pm4::Stream& into = open_->gmem ? open_->bodies : (open_->sysDeferred ? open_->sysStream : stream_);
+    const bool recordSys = open_->simpleSys && open_->sysDeferred && (!open_->gmem || open_->dual);
+    const bool recordBody = open_->simpleSys && open_->gmem;
+    const size_t sysDrawStart = recordSys ? open_->sysStream.size() : 0;
+    const size_t bodyDrawStart = recordBody ? open_->bodies.size() : 0;
+    uint32_t sysWritten = 0;
+    bool sysCover = false, sysCullable = false, sysFetches = program.fs.fbRead != 0;
+    if (recordSys || recordBody) {
+        const auto [pw, ph] = render::windowOf(pass);
+        uint32_t a[4] = {};
+        const bool full = render::drawArea(pass, d, a) && a[0] == 0 && a[1] == 0 && a[2] + 1 == pw && a[3] + 1 == ph;
+        sysWritten = render::drawnAttachments(program, pass);
+        const char *nm = program.name != nullptr ? program.name : "";
+        sysCover = cullFullscreen_ && full && d.vertexCount == 6 && !program.blend.enabled && (program.blend.writeMask & 0xf) == 0xf &&
+                   !program.fs.hasKill && (sysWritten & 1u) != 0 && strstr(nm, "TimgA3Xhfp_Ixrg") != NULL;
+        sysCullable = cullFullscreen_ && full && d.vertexCount == 6 && program.ssboWrites == 0 && !program.fs.hasKill &&
+                      !program.fs.fbRead && strstr(nm, "VfxXh+A3Xhf") != NULL;
+    }
     // (each draw listed; a draw of a sysmem pass timed as well, one in tiles not: its tiles' draws interleave)
     const bool listed = profileDraws_ && drawsProfiled_.size() < kMaxProfiledDraws;
     const bool timed = listed && !open_->gmem;
@@ -4292,7 +4327,7 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
         if (forgot) staticKey.clear();
         std::swap(open_->staticKey, staticKey);
         keySpare = std::move(staticKey);
-    } else if (options.dedupRegs && open_->options.dedupRegs) {
+    } else if (!open_->simpleSys && open_->options.dedupRegs) {
         bool forgot = appendDeduped(into, body, open_->gmem ? open_->bodyRegs : open_->regs);
         if (open_->dual) forgot = appendDeduped(open_->sysStream, bodySys, open_->regs) || forgot;
         if (forgot) staticKey.clear();
@@ -4301,6 +4336,23 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
     } else {
         appendStream(into, body);
         if (open_->dual) appendStream(open_->sysStream, bodySys);
+    }
+    if (recordSys || recordBody) {
+        OpenPass::SysDraw sd;
+        sd.written = sysWritten;
+        sd.cover = sysCover;
+        sd.cullable = sysCullable;
+        sd.fetches = sysFetches;
+        if (recordSys) {
+            sd.begin = sysDrawStart;
+            sd.end = open_->sysStream.size();
+            open_->sysDraws.push_back(sd);
+        }
+        if (recordBody) {
+            sd.begin = bodyDrawStart;
+            sd.end = open_->bodies.size();
+            open_->bodyDraws.push_back(sd);
+        }
     }
     if (timed) drawStamp(uint32_t(2 * (timedDraws_ - 1) + 1));
     counts_.draws++;
@@ -4536,12 +4588,51 @@ void CommandBuffer::closePass(bool flushCache) {
                                      ? (open_->plan.tiles() <= 16 ? std::min(gmemMinDraws_, 10u)
                                                                    : open_->plan.tiles() <= 38 ? std::min(gmemMinDraws_, 12u) : gmemMinDraws_)
                                      : gmemMinDraws_;
+    auto cullDrops = [&](OpenPass& p, const std::vector<OpenPass::SysDraw>& draws) {
+        std::vector<bool> drop(draws.size(), false);
+        if (cullFullscreen_ && p.simpleSys && draws.size() >= 2) {
+            for (size_t j = 0; j < draws.size(); j++) {
+                if (!draws[j].cover) continue;
+                for (size_t i = 0; i < j; i++) {
+                    if (drop[i] || !draws[i].cullable) continue;
+                    if ((draws[i].written & ~draws[j].written) != 0) continue;
+                    bool readBetween = false;
+                    for (size_t k = i + 1; k < j; k++) if (draws[k].fetches) { readBetween = true; break; }
+                    if (!readBetween) drop[i] = true;
+                }
+            }
+        }
+        return drop;
+    };
+    auto appendSys = [&](OpenPass& p) {
+        if (!p.sysDeferred) return;
+        p.sysDeferred = false;
+        const std::vector<uint32_t>& w = p.sysStream.words();
+        std::vector<bool> drop = cullDrops(p, p.sysDraws);
+        bool any = false;
+        for (bool d : drop) if (d) { any = true; break; }
+        if (!any) {
+            appendStream(stream_, p.sysStream);
+            return;
+        }
+        auto emitRange = [&](size_t a, size_t b) {
+            if (b <= a) return;
+            pm4::Stream sub;
+            std::vector<uint32_t> v(w.begin() + ptrdiff_t(a), w.begin() + ptrdiff_t(b));
+            sub.appendWords(v);
+            appendStream(stream_, sub);
+        };
+        emitRange(0, p.sysHeadEnd);
+        for (size_t i = 0; i < p.sysDraws.size(); i++) {
+            if (!drop[i]) emitRange(p.sysDraws[i].begin, p.sysDraws[i].end);
+        }
+    };
     if (open_->dual) {
         // recorded both ways: tiles for a pass of enough draws (gmemWeight), else the sysmem words, head and all
         if (weight >= effMinClose || open_->plan.samples > 1 || open_->promoted) {
             appendStream(stream_, open_->headGmem);
         } else {
-            appendStream(stream_, open_->sysStream);
+            appendSys(*open_);
             open_->gmem = false;
             if ((profile_ || tuning_) && !profiled_.empty()) {
                 profiled_.back().sysmemWhy = std::to_string(open_->draws) + " draws" +
@@ -4551,10 +4642,27 @@ void CommandBuffer::closePass(bool flushCache) {
         }
         open_->dual = false;
     }
+    if (!open_->gmem && !open_->dual && open_->sysDeferred) appendSys(*open_);
     if (open_->gmem && open_->bodies.size() != 0) {
         Piece ib;
         std::string why;
-        const std::vector<uint32_t>& w = open_->bodies.words();
+        std::vector<uint32_t> culled;
+        const std::vector<uint32_t>* wp = &open_->bodies.words();
+        if (cullFullscreen_ && open_->simpleSys && !open_->bodyDraws.empty()) {
+            std::vector<bool> drop = cullDrops(*open_, open_->bodyDraws);
+            bool any = false;
+            for (bool d : drop) if (d) { any = true; break; }
+            if (any) {
+                const std::vector<uint32_t>& bw = *wp;
+                for (size_t i = 0; i < open_->bodyDraws.size(); i++) {
+                    if (drop[i]) continue;
+                    const auto& d = open_->bodyDraws[i];
+                    culled.insert(culled.end(), bw.begin() + ptrdiff_t(d.begin), bw.begin() + ptrdiff_t(d.end));
+                }
+                wp = &culled;
+            }
+        }
+        const std::vector<uint32_t>& w = *wp;
         if (!piece(4 * w.size(), &ib, &why)) {
             // (the draws were encoded for tiles: they cannot run in sysmem instead)
             retirePass();
@@ -4625,6 +4733,7 @@ void CommandBuffer::closePass(bool flushCache) {
         }
         pm4::Stream tiles;
         render::Options tileOptions = open_->options;
+        if (!gmemTileWfi_) tileOptions.gmemTileWfi = false;
         if (gmemOff_ & kGmemUncondLoadStore) tileOptions.gmemCondLoadStore = false;
         if (gmemOff_ & kGmemUncondDraws) tileOptions.gmemCondDraws = false;
         tileOptions.gmemGrouped = open_->grouped;

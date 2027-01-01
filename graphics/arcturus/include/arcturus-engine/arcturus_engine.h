@@ -603,6 +603,10 @@ void arcturus_engine_cb_set_gmem_min_draws(arcturus_engine_cb *cb, unsigned draw
 /* GMEM only when a single-sample pass spans at most TILES tiles (CommandBuffer::setGmemMaxTiles); 0: no limit */
 void arcturus_engine_cb_set_gmem_max_tiles(arcturus_engine_cb *cb, unsigned tiles);
 /* CB's GMEM passes binned by the hardware first, each tile drawing only the draws that reach it (CommandBuffer::setGmemBinning) */
+/* no CP_WAIT_FOR_IDLE after each tile's stores (CommandBuffer::setGmemTileWfi; on by default) */
+void arcturus_engine_cb_set_gmem_tile_wfi(arcturus_engine_cb* cb, int on);
+/* drop full-screen solid fills completely overwritten by an opaque full-screen draw in the same pass (setCullFullscreen) */
+void arcturus_engine_cb_set_cull_fullscreen(arcturus_engine_cb* cb, int on);
 void arcturus_engine_cb_set_gmem_binning(arcturus_engine_cb *cb, int on);
 /* every fragment texture of CB's draws the null texture (CommandBuffer::setNullFsTextures): for measuring only */
 void arcturus_engine_cb_set_null_fs_textures(arcturus_engine_cb *cb, int on);

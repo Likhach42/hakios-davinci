@@ -251,6 +251,10 @@ public:
     }
     // render::Options::gmemBinning for this buffer's draws besides each draw's own (either asks for it)
     void setGmemBinning(bool on) { gmemBinning_ = on; }
+    // a CP_WAIT_FOR_IDLE after each tile's stores (render::Options::gmemTileWfi; off for the measurement)
+    void setGmemTileWfi(bool on) { gmemTileWfi_ = on; }
+    // drop full-screen solid fills later overwritten by an opaque full-screen draw in the same pass (culling)
+    void setCullFullscreen(bool on) { cullFullscreen_ = on; }
     // every fragment texture the null texture (1x1, always in the texture cache): wrong pictures, but a draw's time then
     // says what its shader costs without its texture reads -- a measurement switch, as setGmemOff is a bisect's
     void setNullFsTextures(bool on) { nullFsTextures_ = on; }
@@ -285,6 +289,8 @@ private:
     uint32_t gmemMinDraws_ = 0;
     uint32_t gmemMaxTiles_ = 0;
     bool gmemBinning_ = false;
+    bool gmemTileWfi_ = true;
+    bool cullFullscreen_ = false;
     bool nullFsTextures_ = false;
     uint32_t gmemClears_ = 0, gmemClearWords_[kMaxColorOutputs][4] = {};   // (draw's, for the pass it opens)
     std::string gmemWhy_;
@@ -411,6 +417,12 @@ private:
         // one the pass's draws call for, now that they are known
         bool dual = false;
         pm4::Stream sysStream, headGmem;
+        // sysmem draws kept in SYS_STREAM until close (so fully overwritten ones can be left out), and the ranges
+        struct SysDraw { size_t begin = 0, end = 0; uint32_t written = 0; bool cover = false, cullable = false, fetches = false; };
+        std::vector<SysDraw> sysDraws, bodyDraws;
+        size_t sysHeadEnd = 0;
+        bool sysDeferred = false;
+        bool simpleSys = false;   // full-screen small pass: draws without register dedup so culling stays self-contained
         uint32_t clears = 0;        // the attachments a GMEM pass clears in its tiles (render::gmemClearWords), and their words
         uint32_t clearWords[kMaxColorOutputs][4] = {};
         uint64_t kind = 0;          // render::tuneKeyOf the pass and its ordinal in the buffer among passes of that kind

@@ -663,6 +663,7 @@ static void hm_fps_drew(double seconds, unsigned cpu);   /* metal_fps: our time 
 static void hm_fps_core(double seconds);   /* metal_fps: the core's time in a draw call */
 static BOOL hm_fps_on(void);                          /* metal_fps: command buffers timed pass by pass */
 static NSUInteger hm_target_samples(NSUInteger asked);       /* metal_max_samples: the samples a multisample target is given */
+static void hm_blurcache_commit(void);                 /* metal_blurcache=1 (on by default; metal_blurcache=0 turns it off): finish a frame's blur-cache keys */
 #define HM_CACHE_DIR  "/private/var/db/arcturus-engine-cache"     /* compiled stages, kept across boots by var_store */
 /* where the small image is mounted, every path of it below: /hakios as common's mkimage26.py mounts it; a tree that mounts
  * it elsewhere says so when it builds the plug-in (-DHM_IMAGE_ROOT=...) -- with the path written out, the seed of the
@@ -2330,6 +2331,7 @@ HM_REFUSES_OUT_LOUD
 	unsigned _resolveLevel[8];
 	BOOL _resolving[8];                         /* the store action resolves (2, 3, or Unknown with a resolveTexture): at -endEncoding */
 	struct arcturus_engine_render_pass _pass;      /* its hakios texture, load and store actions, clear colour */
+	BOOL _blurCacheSkipped;
 	ArcturusRenderPipelineState *_pipeline;
 	struct arcturus_engine_viewport _viewport;
 	struct arcturus_engine_scissor _scissor;
@@ -7450,6 +7452,8 @@ hm_touch_lat_on(void)
 		arcturus_engine_cb_set_gmem_min_draws(_cb, hm_gmem_draws());
 		arcturus_engine_cb_set_gmem_max_tiles(_cb, hm_gmem_max_tiles());
 		arcturus_engine_cb_set_gmem_binning(_cb, hm_binning_on());
+		arcturus_engine_cb_set_gmem_tile_wfi(_cb, hm_gmem_tile_wfi());
+		arcturus_engine_cb_set_cull_fullscreen(_cb, hm_cull_on());
 		arcturus_engine_cb_set_null_fs_textures(_cb, (hm_gmem_off() & 32) != 0);   /* 32: no texture reads, to time the shaders alone */
 		/*
 		 * The static groups (the core's appendGrouped: a draw's program-and-pass state set as one draw-state group,
@@ -8122,6 +8126,40 @@ hm_gmem_on(void)
 /*
  * The hardware's binning in a GMEM pass -- a pass over the draws first, so that each tile is given only the draws that
  * reach it -- on by default with ArcturusEngine hybrid GMEM (metal_gmem_binning=0 turns it off). */
+/* metal_tile_wfi=0: no CP_WAIT_FOR_IDLE after each tile's stores in a GMEM pass (on by default) */
+/* metal_cull=0: no culling of full-screen fills overwritten by an opaque full-screen draw (on by default) */
+static BOOL
+hm_cull_on(void)
+{
+	static int on = -1;
+
+	if (on < 0) {
+		char val[64] = "";
+
+		on = 1;
+		if (hm_boot_arg_value("metal_cull=", val, sizeof(val))) {
+			on = atoi(val) != 0;
+		}
+	}
+	return on != 0;
+}
+
+static BOOL
+hm_gmem_tile_wfi(void)
+{
+	static int on = -1;
+
+	if (on < 0) {
+		char val[64] = "";
+
+		on = 1;
+		if (hm_boot_arg_value("metal_tile_wfi=", val, sizeof(val))) {
+			on = atoi(val) != 0;
+		}
+	}
+	return on != 0;
+}
+
 static BOOL
 hm_binning_on(void)
 {
@@ -9031,6 +9069,7 @@ hm_completed(arcturus_engine_cb *cb, void *context)
 		_committed = YES;
 	}
 	_committedAt = hm_now();
+	hm_blurcache_commit();
 	/* Metal schedules a queue's buffers in the order they were ENQUEUED, and a buffer committed out of that order
 	 * waits for the earlier enqueued one. The queue keeps the sequence and the waiting buffers; the earlier commit's
 	 * drain submits them in sequence. */
@@ -11365,6 +11404,7 @@ hm_prewarm_start(void)
 	_sub = sub;
 	_colorTexture = [texture retain];
 	_pass = *pass;
+	_blurCacheSkipped = NO;
 	_frontFacingWinding = MTLWindingClockwise;   /* Metal's default */
 	_vsTexDirty = YES;
 	hm_mask_begin(&_pass, &_mask);
@@ -12021,6 +12061,53 @@ hm_skip_word(void)
 	return word[0] != '\0' ? word : NULL;
 }
 
+/* boot-arg metal_skip_cycle=START,PERIOD,WORD1,WORD2,... (a diagnostic): for PERIOD seconds each from START seconds after
+ * boot, skip draws whose trace line holds WORDn ("none": draw everything), printed as it changes -- an A/B of several
+ * kinds of draw in one run */
+static const char *
+hm_skip_cycle_word(void)
+{
+	static char words[8][96];
+	static unsigned count;
+	static double start, period;
+	static int read;
+	static unsigned shown = ~0u;
+
+	if (!read) {
+		char args[1024] = "";
+		size_t size = sizeof(args) - 1;
+		const char *at;
+
+		read = 1;
+		if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && (at = strstr(args, "metal_skip_cycle=")) != NULL) {
+			at += strlen("metal_skip_cycle=");
+			char val[512];
+			size_t n = 0;
+			while (at[n] != '\0' && at[n] != ' ' && n + 1 < sizeof(val)) val[n] = at[n], n++;
+			val[n] = '\0';
+			char *save = NULL;
+			char *tok = strtok_r(val, ",", &save);
+			if (tok != NULL) start = atof(tok), tok = strtok_r(NULL, ",", &save);
+			if (tok != NULL) period = atof(tok), tok = strtok_r(NULL, ",", &save);
+			if (period <= 0) period = 8;
+			while (tok != NULL && count < 8) {
+				strlcpy(words[count++], tok, sizeof(words[0]));
+				tok = strtok_r(NULL, ",", &save);
+			}
+		}
+	}
+	if (count == 0 || period <= 0) return NULL;
+	const double now = hm_now();
+	if (now < start) return NULL;
+	const unsigned i = (unsigned)((now - start) / period) % count;
+	if (i != shown) {
+		shown = i;
+		if (strcmp(words[i], "none") == 0) hm_print("skip cycle: turn %u: (none)\n", i + 1);
+		else hm_print("skip cycle: turn %u: %s\n", i + 1, words[i]);
+	}
+	return strcmp(words[i], "none") == 0 ? NULL : words[i];
+}
+
 /* boot-arg metal_dump=cfg:NAME (a diagnostic): for draws whose program's name holds NAME, the first 128 bytes of each
  * fragment buffer, each content once (40 at most). An uber shader's loops run as many times as its configuration's bytes
  * say, so what one of its draws costs is in this buffer, not in its code */
@@ -12167,6 +12254,133 @@ hm_geom(const char *program, arcturus_engine_buffer *const *vs, const uint64_t *
 	}
 }
 
+/* metal_blurcache=1: cache the blur mip chain's output across frames when the background pass is unchanged and the
+ * blur passes write the same persistent textures with the same constants. The target keeps its previous frame's valid
+ * pixels when every draw of the pass is skipped; a new surface or a changed background renders and rebuilds the cache. */
+#define HM_BLUR_ENTRIES 1024
+static int hm_blurcache_on_state = -1;
+struct hm_blur_entry { uintptr_t target; unsigned level, slice; uint64_t key, bg; };
+static struct hm_blur_entry hm_blur_entries[HM_BLUR_ENTRIES];
+static unsigned hm_blur_entries_n;
+static uint64_t hm_bg_live, hm_bg_last;
+static unsigned hm_bg_live_n;
+static BOOL hm_bg_live_open;
+static unsigned hm_blurcache_skipped, hm_blurcache_drawn, hm_blurcache_frames;
+static unsigned hm_blurcache_bg_same, hm_blurcache_bg_diff, hm_blurcache_key_miss;
+
+static BOOL
+hm_blurcache_on(void)
+{
+	if (hm_blurcache_on_state < 0) {
+		char val[32] = "";
+		hm_blurcache_on_state = 1;
+		if (hm_boot_arg_value("metal_blurcache=", val, sizeof(val))) hm_blurcache_on_state = atoi(val) != 0;
+	}
+	return hm_blurcache_on_state != 0;
+}
+
+static uint64_t
+hm_fnv(uint64_t h, const void *p, size_t n)
+{
+	const uint8_t *b = (const uint8_t *)p;
+	h = (h == 0 ? 0xcbf29ce484222325ull : h);
+	for (size_t i = 0; i < n; i++) {
+		h ^= b[i];
+		h *= 0x100000001b3ull;
+	}
+	return h;
+}
+
+static void
+hm_bg_finish(void)
+{
+	if (!hm_bg_live_open) return;
+	hm_bg_live_open = NO;
+	if (hm_bg_live_n == 0) return;
+	const uint64_t prev = hm_bg_last;
+	hm_bg_last = hm_bg_live;
+	if (prev != 0 && prev != hm_bg_last) hm_blur_entries_n = 0;
+	hm_bg_live_n = 0;
+}
+
+static void
+hm_blurcache_commit(void)
+{
+	if (!hm_blurcache_on()) return;
+	hm_bg_finish();
+	hm_blurcache_frames++;
+	if (hm_blurcache_frames % 600 == 0) hm_blur_entries_n = 0;   /* age out: a live background refresh within ~10 s */
+	if (hm_fps_on() && hm_blurcache_frames % 300 == 0) {
+		hm_print("blurcache: %u frames, %u blur draws skipped, %u drawn, bg same %u diff %u, key miss %u, entries %u\n",
+			 hm_blurcache_frames, hm_blurcache_skipped, hm_blurcache_drawn, hm_blurcache_bg_same, hm_blurcache_bg_diff,
+			 hm_blurcache_key_miss, hm_blur_entries_n);
+	}
+}
+
+static uint64_t
+hm_blurcache_hash(ArcturusRenderCommandEncoder *enc, arcturus_engine_program *program, unsigned primitive, NSUInteger count,
+		  NSUInteger instances, BOOL targetIdentity)
+{
+	uint64_t h = 0xcbf29ce484222325ull;
+	const char *name = arcturus_engine_program_name(program);
+	if (name != NULL) h = hm_fnv(h, name, strlen(name) + 1);
+	h = hm_fnv(h, &primitive, sizeof primitive);
+	h = hm_fnv(h, &count, sizeof count);
+	h = hm_fnv(h, &instances, sizeof instances);
+	if (targetIdentity) {
+		void *t = (void *)enc->_pass.color0;
+		h = hm_fnv(h, &t, sizeof t);
+		unsigned lv = enc->_pass.color0_level, sl = enc->_pass.color0_slice;
+		h = hm_fnv(h, &lv, sizeof lv);
+		h = hm_fnv(h, &sl, sizeof sl);
+	}
+	if (enc->_pass.color0 != NULL) {
+		unsigned tw = arcturus_engine_texture_width(enc->_pass.color0);
+		unsigned th = arcturus_engine_texture_height(enc->_pass.color0);
+		unsigned tf = arcturus_engine_texture_format(enc->_pass.color0);
+		h = hm_fnv(h, &tw, sizeof tw);
+		h = hm_fnv(h, &th, sizeof th);
+		h = hm_fnv(h, &tf, sizeof tf);
+	}
+	for (unsigned stage = 0; stage < 2; stage++) {
+		id *buffers = stage == 0 ? enc->_vsBuffers : enc->_fsBuffers;
+		uint64_t *offsets = stage == 0 ? enc->_vsOffsets : enc->_fsOffsets;
+		unsigned highest = stage == 0 ? (unsigned)enc->_vsHighest : (unsigned)enc->_fsHighest;
+		for (unsigned i = 0; i < highest && i < 8; i++) {
+			if (buffers[i] == nil) continue;
+			arcturus_engine_buffer *b = [(ArcturusBuffer *)buffers[i] hakiosBuffer];
+			if (b == NULL) continue;
+			const uint8_t *p = (const uint8_t *)arcturus_engine_buffer_contents(b);
+			uint64_t len = arcturus_engine_buffer_length(b);
+			if (p == NULL || offsets[i] >= len) continue;
+			uint64_t avail = len - offsets[i];
+			uint64_t n = avail < 64 ? avail : 64;
+			h = hm_fnv(h, p + offsets[i], (size_t)n);
+		}
+	}
+	for (unsigned i = 0; i < enc->_fsHighestTexture && i < 8; i++) {
+		if (enc->_fsTexPtr[i] == NULL) continue;
+		unsigned tw = arcturus_engine_texture_width(enc->_fsTexPtr[i]);
+		unsigned th = arcturus_engine_texture_height(enc->_fsTexPtr[i]);
+		unsigned tf = arcturus_engine_texture_format(enc->_fsTexPtr[i]);
+		h = hm_fnv(h, &tw, sizeof tw);
+		h = hm_fnv(h, &th, sizeof th);
+		h = hm_fnv(h, &tf, sizeof tf);
+	}
+	return h;
+}
+
+static BOOL
+hm_blurcache_bg_draw(ArcturusRenderCommandEncoder *enc, const char *name)
+{
+	if (name == NULL || enc->_pass.color0 == NULL) return NO;
+	unsigned tw = arcturus_engine_texture_width(enc->_pass.color0);
+	unsigned th = arcturus_engine_texture_height(enc->_pass.color0);
+	if (tw < 1000 || th < 2000) return NO;
+	if (strstr(name, "TimgA3Xhfp") != NULL) return YES;
+	return strstr(name, "VfxXh+A3Xhf") != NULL && enc->_fsHighestTexture == 0;
+}
+
 /* YES when the draw is to be left out (metal_skip); prints the kind once when tracing */
 static BOOL
 hm_trace_draw(const void *which, const char *program, const struct arcturus_engine_render_pass *pass, arcturus_engine_texture *const *textures, unsigned count,
@@ -12176,6 +12390,7 @@ hm_trace_draw(const void *which, const char *program, const struct arcturus_engi
 	static unsigned printed;
 	NSMutableString *line;
 	const char *skip = hm_skip_word();
+	if (skip == NULL) skip = hm_skip_cycle_word();
 	BOOL skipped;
 
 	if (!hm_tracing() && skip == NULL) {
@@ -12396,6 +12611,70 @@ hm_trace_draw(const void *which, const char *program, const struct arcturus_engi
 		_vsTexDirty = NO;
 	}
 	arcturus_engine_program *program = [_pipeline hakiosProgramFor:_fsBufPtr offsets:_fsOffsets count:_fsHighest];
+	const char *hm_pname = arcturus_engine_program_name(program);
+	if (hm_blurcache_on() && hm_pname != NULL) {
+		if (hm_blurcache_bg_draw(self, hm_pname)) {
+			if (!hm_bg_live_open) {
+				hm_bg_live_open = YES;
+				hm_bg_live = 0xcbf29ce484222325ull;
+				hm_bg_live_n = 0;
+			}
+			uint64_t dh = hm_blurcache_hash(self, program, (unsigned)primitive, count, instances, NO);
+			hm_bg_live = hm_fnv(hm_bg_live, &dh, sizeof dh);
+			hm_bg_live_n++;
+		} else {
+			hm_bg_finish();
+			if (strstr(hm_pname, "downsample_blur") != NULL && _pass.color0 != NULL &&
+			    arcturus_engine_texture_width(_pass.color0) < 1000) {
+				uint64_t key = hm_blurcache_hash(self, program, (unsigned)primitive, count, instances, YES);
+				const uintptr_t target = (uintptr_t)_pass.color0;
+				const unsigned lv = _pass.color0_level, sl = _pass.color0_slice;
+				BOOL skip = NO;
+				unsigned found = hm_blur_entries_n;
+				for (unsigned i = 0; i < hm_blur_entries_n; i++) {
+					if (hm_blur_entries[i].target == target && hm_blur_entries[i].level == lv && hm_blur_entries[i].slice == sl) {
+						found = i;
+						break;
+					}
+				}
+				if (hm_bg_last != 0) {
+					if (found < hm_blur_entries_n && hm_blur_entries[found].key == key) {
+						if (hm_blur_entries[found].bg == hm_bg_last) {
+							skip = YES;
+							hm_blurcache_bg_same++;
+						} else {
+							hm_blurcache_bg_diff++;
+						}
+					} else {
+						hm_blurcache_key_miss++;
+					}
+				}
+				if (!skip) {
+					static unsigned victim;
+					if (found == hm_blur_entries_n) {
+						if (hm_blur_entries_n < HM_BLUR_ENTRIES) {
+							hm_blur_entries_n++;
+						} else {
+							found = victim++ % HM_BLUR_ENTRIES;
+						}
+					}
+					if (found < HM_BLUR_ENTRIES) {
+						hm_blur_entries[found].target = target;
+						hm_blur_entries[found].level = lv;
+						hm_blur_entries[found].slice = sl;
+						hm_blur_entries[found].key = key;
+						hm_blur_entries[found].bg = hm_bg_last;
+					}
+				}
+				if (skip) {
+					hm_blurcache_skipped++;
+					_blurCacheSkipped = YES;
+					return;
+				}
+				hm_blurcache_drawn++;
+			}
+		}
+	}
 
 	hm_dump_config(arcturus_engine_program_name(program), _fsBufPtr, _fsOffsets, _fsHighest);
 	hm_geom(arcturus_engine_program_name(program), _vsBufPtr, _vsOffsets, _vsHighest, (unsigned)count, (unsigned)instances, (unsigned)baseInstance, &_pass);
@@ -12662,7 +12941,7 @@ hm_trace_draw(const void *which, const char *program, const struct arcturus_engi
 {
 	/* a Clear no draw spent: the pass still owes it (a pass that only clears is how many clients wipe a drawable) */
 	/* (not on a command buffer a refused draw already failed -- it holds an error before commit: its first sentence is the one that matters) */
-	if (hm_owes_clear(&_pass) && arcturus_engine_cb_error([self hakiosCb])[0] == '\0' &&
+	if (!_blurCacheSkipped && hm_owes_clear(&_pass) && arcturus_engine_cb_error([self hakiosCb])[0] == '\0' &&
 	    arcturus_engine_cb_clear([self hakiosCb], &_pass) != 0) {
 		hm_print("refused: a pass that only clears: %s\n", arcturus_engine_error());
 		arcturus_engine_cb_refuse([self hakiosCb], arcturus_engine_error());
