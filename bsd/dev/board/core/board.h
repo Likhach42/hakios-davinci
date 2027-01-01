@@ -351,6 +351,7 @@ struct darwin_board {
 		uint8_t votes[5], uart_pins[4], uart_function, sw_ctrl;
 		uint16_t enable_ppid;
 		uint8_t supply_count;
+		uint8_t power_pulse;            /* WCN3990-series: its PMU's supplies and the two TX power pulses */
 		const char *supplies[8], *rf_clock;
 		uint16_t supply_mv[8];
 		/* the controller's firmware in the small image: its directory (NULL: "fw"), its patch and its configuration
