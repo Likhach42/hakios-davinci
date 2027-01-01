@@ -160,6 +160,7 @@
 		shared = <0x01e50000>;          // its own memory as the processors see it: Linux's "ipa-shared"
 		gsi = <0x01e04000>;             // "gsi-base": the engine that runs its channels
 		imem = <0x146a8000>;            // the SoC's internal memory, some of which the IPA uses (Linux's ipa_mem_data)
+		v42 = <0>;                      // 1 for IPA v4.2 / GSI 2.5 (SM7150), 0 for v4.11
 	};
 
 	// RPMh: for the features "ddr-rpmh", "adsp" and "gpu-a660", and for the part drivers that ask it for a

@@ -9,7 +9,7 @@
 	soc = "sm7150";
 
 	// Boot features that the new tree already provides for this board.
-	features = "adsp", "battery-uefi", "buttons-pmic", "cpufreq-epss", "display-scan", "touch-goodix-i2c", "torch-pm6150l", "haptic-pm6150", "speaker-tfa9874", "mic-wcd937x", "nfc-nxp", "battery-qg";
+	features = "adsp", "battery-uefi", "buttons-pmic", "cpufreq-epss", "display-scan", "touch-goodix-i2c", "torch-pm6150l", "haptic-pm6150", "speaker-tfa9874", "mic-wcd937x", "nfc-nxp", "battery-qg", "modem-sm7325";
 
 	uefi {
 		fd-base = <0x9FC00000>;
@@ -126,6 +126,17 @@
 		peripheral = <0x153>;
 		voltage-uv = <3000000>;
 		disable-overdrive;
+	};
+
+	// SM7150 modem, its packet engine and reserved memory (new modem-engine is the generic driver,
+	// with the board values below; the feature name comes from the upstream tree).
+	modem {
+		memory = <0x8b000000>;
+		memory-size = <0x08400000>;
+		buffer = <0x9c700000>;
+		ipa-firmware = "ipa_fws";
+		ipa-memory = <0x97f00000>;
+		ipa-memory-size = <0x10000>;
 	};
 
 	// ARM/OSM thermal policy (little, big).

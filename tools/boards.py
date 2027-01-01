@@ -114,7 +114,7 @@ SOC_SCHEMA = {
               'lpi': (int, True), 'lpi_slew': (int, True), 'swr_tx_pins': ([int], True), 'swr_tx_slew': ([int], True)},
     'ipc': {'aoss': (int, True), 'ipcc': (int, True), 'smem': (int, True), 'smem_size': (int, True),
             'smem_lock': (int, True), 'ipcc_interrupt': (int, False)},
-    'ipa': {'registers': (int, True), 'shared': (int, True), 'gsi': (int, True), 'imem': (int, True)},
+    'ipa': {'registers': (int, True), 'shared': (int, True), 'gsi': (int, True), 'imem': (int, True), 'v42': (int, False)},
     'rpmh': {'cmd_db': (int, True), 'cmd_db_size': (int, True), 'rsc': (int, True), 'tcs_offset': (int, True)},
     'scmi_perf': {'shmem': (int, True), 'mailbox': (int, True), 'doorbell': (int, True)},
     'virtio': {'mmio': (int, True), 'transports': (int, True)},
@@ -1167,7 +1167,11 @@ def table_text(socs, boards):
                        f'.smem_size = {ipc["smem_size"]:#x}, .smem_lock = {ipc["smem_lock"]:#010x}' +
                        (f', .ipcc_interrupt = {ipc["ipcc_interrupt"]}' if 'ipcc_interrupt' in ipc else '') + ' },')
         if 'ipa' in soc:
-            out.append('\t\t.ipa = { ' + ', '.join(f'.{key} = {soc["ipa"][key]:#010x}' for key in SOC_SCHEMA['ipa']) + ' },')
+            ipa = soc['ipa']
+            fields = ', '.join(f'.{key} = {ipa[key]:#010x}' for key in ('registers', 'shared', 'gsi', 'imem') if key in ipa)
+            if ipa.get('v42'):
+                fields += ', .v42 = 1'
+            out.append('\t\t.ipa = { ' + fields + ' },')
         rpmh = soc.get('rpmh')
         if rpmh:
             out.append(f'\t\t.rpmh = {{ .cmd_db = {rpmh["cmd_db"]:#010x}, .cmd_db_size = {rpmh["cmd_db_size"]:#x}, '

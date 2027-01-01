@@ -239,6 +239,7 @@ struct darwin_board {
 		uint32_t registers, shared;     /* its registers, and the memory of its own as the processors see it */
 		uint32_t gsi;                   /* the channels' engine in front of it */
 		uint32_t imem;                  /* the SoC's internal memory, some of which it uses */
+		uint32_t v42;                   /* 1: IPA v4.2 / GSI 2.5 (SM7150), 0: v4.11 / GSI 2.11 (SM7325) */
 	} ipa;
 
 	/* the modem (board: modem { }): the memory the boot chain's tree keeps for it and for what goes with it */

@@ -61,9 +61,18 @@
 	// RPMh: for "ddr-rpmh", "adsp", "gpu-a660", and for the part drivers that ask it for a supply
 	// (the touch controller's, the speaker amplifier's, the cameras', Wi-Fi's). From this phone's
 	// apps_rsc: mailbox@18220000, compatible "qcom,tcs-drv", qcom,drv-id = <0x02>.
+	// IPA 4.11 / GSI 2.5 on SM7150.
+	ipa {
+		registers = <0x01e40000>;
+		shared = <0x01e47000>;
+		gsi = <0x01e04000>;
+		imem = <0x146a8000>;
+		v42 = <1>;
+	};
+
 	ipc {
 		aoss = <0x0c300000>;
-		ipcc = <0x00408000>;
+		ipcc = <0x17c00000>;
 		smem = <0x86000000>;
 		smem-size = <0x200000>;
 		smem-lock = <0x01f43000>;
@@ -86,7 +95,9 @@
 		apps = <0x15000000>;
 		audio-stream = <0x1b21 0x0>;    // qcom,msm-audio-ion iommus <&apps_smmu 0x1b21 0> (mainline/stock)
 		wifi-stream = <0x240 0x1>;
-		camera-stream = <0x900 0x460>;  // vendor sdmmagpie-camera.dtsi msm_cam_smmu_ife: iommus <&apps_smmu 0x900 0x460>
+		camera-stream = <0x900 0x460>;  // vendor sdmmagpie-camera.dtsi msm_cam_smmu_ife
+		ipa-stream = <0x520 0x0>;       // SM7150: apps_smmu iommus for IPA 0x520, UC 0x522
+		ipa-uc-stream = <0x522 0x0>;  // vendor sdmmagpie-camera.dtsi msm_cam_smmu_ife: iommus <&apps_smmu 0x900 0x460>
 	};
 
 	// Camera subsystem of SM7150 (mainline sm7150.dtsi camcc@0xad00000 and camss@0xace0000, Linux
