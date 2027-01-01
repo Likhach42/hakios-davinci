@@ -276,7 +276,7 @@
 	boot {
 		fastboot-product = "davinci";
 		cpus = <8>;
-		bootargs = "gic_timer_irq=19", "root_apfs=ufs_darwin";
+		bootargs = "gic_timer_irq=19", "root_apfs=ufs_darwin", "launchd_unsecure_cache=1";
 	};
 
 };
