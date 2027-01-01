@@ -77,6 +77,7 @@ enum {
 	DARWIN_HAS_SPEAKER_TFA9874 = 1u << 28, /* an NXP TFA9874 speaker amplifier on the primary MI2S (bsd/dev/board/sound/speaker.c) */
 	DARWIN_HAS_MIC_WCD937X     = 1u << 29, /* the microphones and earpiece on a WCD937x codec (bsd/dev/board/sound/mic.c) */
 	DARWIN_HAS_NFC_NXP         = 1u << 30, /* an NXP NCI NFC controller on I2C (bsd/dev/board/input/nfc.c) */
+	DARWIN_HAS_BATTERY_QG      = 1u << 31, /* the PMIC's fuel gauge and ADC fallback (bsd/dev/board/power/battery.c, pmic_adc.c) */
 };
 
 /* how the panel's light is set (bsd/dev/board/video/backlight.c) */
@@ -392,6 +393,14 @@ struct darwin_board {
 		uint64_t ufs;                   /* UFSHCI register base physical address; 0: none */
 		uint32_t ufs_irq;               /* UFS GIC SPI number (0: polled / not said) */
 	} platform;
+
+	/* the PMIC's fuel gauge (board: battery-qg { }); a peripheral as in buttons { } */
+	struct {
+		uint16_t peripheral;
+		uint16_t min_mv, max_mv;
+		uint16_t adc;
+		const char *name;
+	} battery_qg;
 
 	/* the flashlight's part on the PMIC (board: torch { }); a peripheral as in buttons { } */
 	struct {

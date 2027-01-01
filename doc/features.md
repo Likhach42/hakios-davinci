@@ -42,6 +42,7 @@ the two the same. What each key means is in `pexpert/boards/_template/soc.dtsi` 
 | `speaker-tfa9874` | `pins { }` | `speaker { }`: `sda`, `scl`, `addresses`, `interrupts`, `sound-pins`, `sound-function` | `speaker_probe=N looks; sound=N with adsp=1` |
 | `mic-wcd937x` | `pins { }`; `lpass { }` | `mic { }`: `codec-reset` | `mic=N with adsp=1` |
 | `nfc-nxp` | `pins { }` | `nfc { }`: `sda`, `scl`, `address`, `enable`, `firmware`, `irq` | `nfc=1 looks; nfc=2 is the reader /dev/darwin-nfc` |
+| `battery-qg` | `spmi { }` | nothing | `battery=1` |
 
 The brightness (`backlight { }`), the thermal floors (`thermal { }`), the PMIC's clock (`rtc { }`, which
 needs `spmi { }` in the SoC file) and the partition that may be written (`storage { }`) are not

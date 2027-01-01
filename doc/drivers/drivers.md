@@ -84,7 +84,7 @@ global surfaces.
 | `bsd/dev/board/cpufreq/ddr.c` | Memory bandwidth votes through RPMh. | `ddr-rpmh` / `ddr=` | data (`rpmh { }`), with the slot layout and BCM names of the 7-series |
 | `bsd/dev/board/core/bench.c` | Measurements: how fast the cores get at memory, how busy each core is. | - / `membench=`, `cpuload=` | any |
 | `bsd/dev/board/power/thermal.c` | Reads TSENS; holds CPU groups and the panel back when hot. | `thermal { }` / `thermal=` | data |
-| `bsd/dev/board/power/battery.c` | The battery as the UEFI's charger drivers report it to the loader. | `battery-uefi` / `battery=1` | any phone whose loader provides it |
+| `bsd/dev/board/power/battery.c` | The battery as the UEFI's charger drivers report it to the loader. | `battery-uefi` / `battery-qg` / `battery=1` | any phone whose loader provides it |
 | `bsd/dev/board/core/cputop.c` | Which processes use the CPU (`cputop=S`). | - | any |
 
 The frequency table of a group is read as Linux's `qcom-cpufreq-hw.c` reads it for the source and the multiplier, up
@@ -109,7 +109,7 @@ or not known). `bsd/dev/board/power/battery.c` works the minutes out of every re
 | to empty | with no charger: the charge in the battery at the average current out of it |
 | to full | while it charges: what is missing to the full charge at the average current into it, 0 once the gauge counts it full. "At this rate" -- the current falls as the cell fills, and the figure is corrected as it does |
 | the charge | the gauge's count in uAh; without one, the full charge it has learnt at the percentage shown |
-| nothing said | for the first half minute of an average; under 20 mA either way; on a port and not charging; with no battery; when no charge in uAh is known -- the loader's cache alone (`battery-uefi` without `adsp=1`) has a percentage and no charge, so a phone with only that is never told a time; beyond 65534 minutes |
+| nothing said | for the first half minute of an average; under 20 mA either way; on a port and not charging; with no battery; when no charge in uAh is known -- the loader's cache alone (`battery-uefi` / `battery-qg` without `adsp=1`) has a percentage and no charge, so a phone with only that is never told a time; beyond 65534 minutes |
 
 `kern.darwin.battery_minutes` (-1 not known, -2 switched off) and `kern.darwin.battery_average_ma` (more than 0 into
 the battery) have what was worked out, and the log says it once each time the charge turns (`battery: at -412 mA on

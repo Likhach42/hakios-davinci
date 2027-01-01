@@ -9,7 +9,7 @@
 	soc = "sm7150";
 
 	// Boot features that the new tree already provides for this board.
-	features = "adsp", "battery-uefi", "buttons-pmic", "cpufreq-epss", "display-scan", "touch-goodix-i2c", "torch-pm6150l", "haptic-pm6150", "speaker-tfa9874", "mic-wcd937x", "nfc-nxp";
+	features = "adsp", "battery-uefi", "buttons-pmic", "cpufreq-epss", "display-scan", "touch-goodix-i2c", "torch-pm6150l", "haptic-pm6150", "speaker-tfa9874", "mic-wcd937x", "nfc-nxp", "battery-qg";
 
 	uefi {
 		fd-base = <0x9FC00000>;
@@ -110,6 +110,15 @@
 		firmware = <36>;
 		irq = <37>;
 		clkreq = <31>;
+	};
+
+	// PM6150 fuel gauge and battery thermistor ADC.
+	battery-qg {
+		peripheral = <0x048>;
+		adc = <0x031>;
+		name = "the PM6150's QG";
+		min-mv = <3400>;
+		max-mv = <4400>;
 	};
 
 	// PM6150 vibrator LDO on SPMI (ERM).

@@ -15,6 +15,7 @@
 	// ddr-rpmh        memory bandwidth votes through RPMh (ddr=); needs rpmh { } in the SoC file
 	// battery-uefi    the battery as the firmware reports it to the loader (battery=1); needs uefi-charger in
 	// loader { }
+	// battery-qg      the PMIC's fuel gauge and ADC as a fallback (battery=1); needs battery-qg { } and spmi { }
 	// buttons-pmic    power and volume keys on the PMIC through the SPMI arbiter (buttons=1); needs buttons { },
 	// and spmi { } in the SoC file
 	// adsp            the audio DSP: sound, and the battery manager behind it (adsp=1); needs adsp { }
@@ -381,4 +382,13 @@
 		// supplies = "ldob19", "smpb7", "smpb1", "smpb8", "smpc1", "ldoc11";  // RPMh's names of its io, aon, rfa1, rfa2,
 		//                              // ipa-2p2 and asd supplies: all six, or none where they are redwood's
 	// };
-};
+};	// The PMIC's fuel gauge and ADC (feature "battery-qg").
+	// battery-qg {
+		// peripheral = <0x048>;        // SPMI slave << 8 | the QG's high byte
+		// min-mv = <3400>;             // design voltages of the cell
+		// max-mv = <4400>;
+		// adc = <0x031>;               // PMIC ADC peripheral (0x31) for the battery thermistor
+		// name = "the PM6150's QG";
+	// };
+
+

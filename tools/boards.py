@@ -165,6 +165,8 @@ BOARD_SCHEMA = {
                 'sound_pins': ([int], True), 'sound_function': (int, True), 'tdm': (int, False), 'reset': (int, False)},
     'nfc': {'sda': (int, True), 'scl': (int, True), 'address': (int, True), 'enable': (int, True),
             'firmware': (int, True), 'irq': (int, True), 'clkreq': (int, False)},
+    'battery_qg': {'peripheral': (int, True), 'min_mv': (int, True), 'max_mv': (int, True),
+                   'adc': (int, False), 'name': (str, False)},
     'buttons': {'pon': (int, True), 'volume_up': (int, True), 'pon_name': (str, False), 'volume_up_name': (str, False)},
     'rtc': {'peripheral': (int, True), 'name': (str, False)},
     'adsp': {'firmware': (str, True), 'memory': (int, True), 'memory_size': (int, True),
@@ -197,7 +199,7 @@ KEY_WITH_UNDERSCORE = re.compile(r'(?<![\w.])(' + '|'.join(sorted(
      if '_' in key} | {key for key in CAMERA_SENSOR if '_' in key}, key=len, reverse=True)) + r')(?![\w(=])')
 # what a feature needs of the SoC file: a board cannot list a feature its SoC has no addresses for
 FEATURE_NEEDS = {'bluetooth-wcn-uart': ('pins', 'clocks', 'rpmh', 'spmi'), 'virtio': ('virtio',), 'cpufreq-scmi': ('scmi_perf',), 'cpufreq-epss': ('cpufreq',), 'display-scan': ('display',), 'buttons-pmic': ('spmi',),
-                 'torch-pm8350c': ('spmi',), 'torch-pm6150l': ('spmi',), 'ddr-rpmh': ('rpmh',),
+                 'torch-pm8350c': ('spmi',), 'torch-pm6150l': ('spmi',), 'ddr-rpmh': ('rpmh',), 'battery-qg': ('spmi',),
                  'camera-sm7325': ('spmi', 'pins', 'clocks', 'rpmh', 'smmu', 'camera'),
                  'gpu-a660': ('adreno', 'clocks', 'rpmh'),
                  # the part drivers that drive the SoC's pins, switch a bus's clocks on in the GCC, ask RPMh
@@ -224,6 +226,7 @@ FEATURE_BOOTARGS = {
     'cpufreq-epss': 'cpufreq=1',
     'ddr-rpmh': 'ddr=1 looks; ddr=2 with cpufreq=1 votes',
     'battery-uefi': 'battery=1',
+    'battery-qg': 'battery=1',
     'buttons-pmic': 'buttons=1',
     'adsp': 'adsp=1',
     'display-scan': 'fb_scan=1, the default',
@@ -842,6 +845,14 @@ def load(problems=None):
                     any(not 0x08 <= a <= 0x77 for a in amps['addresses']):
                 problems.add(f'{rel} [speaker]', 'addresses are the amplifier\'s I2C address, 0x08 to 0x77' if one else
                              'addresses are the two amplifiers\' different I2C addresses, 0x08 to 0x77')
+        qg = data.get('battery_qg')
+        if qg is not None:
+            if not 0 < qg['peripheral'] <= 0xfff or qg['peripheral'] & 0xff == 0:
+                problems.add(f'{rel} [battery-qg]', 'peripheral = SPMI slave << 8 | the QG\'s high byte (0x048)')
+            if not 0 < qg['min_mv'] < qg['max_mv']:
+                problems.add(f'{rel} [battery-qg]', 'min_mv and max_mv are the design voltages, min_mv < max_mv')
+            if 'adc' in qg and not 0 <= qg['adc'] <= 0xff:
+                problems.add(f'{rel} [battery-qg]', 'adc is the ADC channel code, 0..255')
         torch = data.get('torch')
         if torch is not None:
             for key in ('flash', 'alarm'):
@@ -1169,6 +1180,11 @@ def table_text(socs, boards):
         if clock:
             name = f', .name = {c_string(clock["name"])}' if 'name' in clock else ''
             out.append(f'\t\t.rtc = {{ .peripheral = {clock["peripheral"]:#05x}{name} }},')
+        qg = board.get('battery_qg')
+        if qg:
+            name = f', .name = {c_string(qg["name"])}' if 'name' in qg else ''
+            out.append(f'\t\t.battery_qg = {{ .peripheral = {qg["peripheral"]:#05x}, .min_mv = {qg["min_mv"]}, '
+                       f'.max_mv = {qg["max_mv"]}, .adc = {qg.get("adc", 0):#05x}{name} }},')
         nfc = board.get('nfc')
         if nfc:
             out.append(f'\t\t.nfc = {{ .sda = {nfc["sda"]}, .scl = {nfc["scl"]}, .address = {nfc["address"]:#04x}, '
