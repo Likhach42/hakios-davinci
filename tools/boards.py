@@ -175,7 +175,7 @@ BOARD_SCHEMA = {
             'gcc_debug_gpucc': (int, True), 'zap_must_authenticate': (bool, False), 'zap_memory': (int, False),
             'speeds_khz': ([int], True), 'speed_levels': ([int], True), 'default_speed': (int, True), 'speed_bins': ([int], False),
             'alt_model': (str, False), 'alt_bins': ([int], False)},
-    'mic': {'codec_reset': (int, True)},
+    'mic': {'codec_reset': (int, True), 'codec_reset_lpi': (bool, False)},
     'camera': {'pmic_pins': ([int], True), 'pmic_reset': (int, True), 'sensors': ([CAMERA_SENSOR], True), 'test_sensor': (str, False),
                'darwin_sensor': (str, False), 'darwin_front': (str, False)},
     'screen': {'statusbar_leading_shift': (int, True), 'flip_region': (int, False)},
@@ -207,7 +207,7 @@ FEATURE_NEEDS = {'bluetooth-wcn-uart': ('pins', 'clocks', 'rpmh', 'spmi'), 'virt
                  'touch-goodix-i2c': ('pins',),   # (and rpmh, if its touch_i2c names a supply: feature_needs())
                  'speaker-aw88261': ('pins', 'clocks', 'rpmh', 'smmu'), 'speaker-tfa9874': ('pins',), 'haptic-aw86927': ('pins',), 'haptic-pm6150': ('spmi',),
                  'imu-lsm6dso': ('pins',), 'imu-bmi160': ('pins',),
-                 'adsp': ('rpmh', 'ipc'), 'wifi-wcn6750': ('rpmh', 'pins', 'spmi', 'ipc', 'smmu'), 'mic-wcd938x': ('pins', 'lpass'),
+                 'adsp': ('rpmh', 'ipc'), 'wifi-wcn6750': ('rpmh', 'pins', 'spmi', 'ipc', 'smmu'), 'mic-wcd938x': ('pins', 'lpass'), 'mic-wcd937x': ('pins', 'lpass'),
                  'modem-sm7325': ('ipc', 'rpmh', 'smmu', 'ipa'),
                  'bluetooth-wcn6750': ('pins', 'clocks', 'rpmh')}
 # ... and the streams of the SMMU that a part's DMA comes in on: each [stream ID, mask], from the device tree's iommus
@@ -244,6 +244,7 @@ FEATURE_BOOTARGS = {
     'camera-sm7325': 'cam=N',
     'wifi-wcn6750': 'wifi=1',
     'mic-wcd938x': 'mic=N with adsp=1',
+    'mic-wcd937x': 'mic=N with adsp=1',
     'modem-sm7325': 'modem=1',
     'bluetooth-wcn6750': 'bt=-1 looks; bt=1 identifies the controller; bt=2 is Bluetooth for Darwin',
 }
@@ -251,7 +252,7 @@ FEATURE_BOOTARGS = {
 PART_DRIVERS = ('bluetooth', 'touch', 'speaker', 'haptic', 'imu', 'torch', 'camera', 'wifi', 'mic', 'modem')
 # ... and of the board's own file
 FEATURE_NEEDS_OF_BOARD = {'bluetooth-wcn-uart': 'bluetooth', 'gpu-a660': 'gpu', 'adsp': 'adsp', 'buttons-pmic': 'buttons', 'torch-pm8350c': 'torch', 'torch-pm6150l': 'torch',
-                          'haptic-aw86927': 'haptic', 'haptic-pm6150': 'haptic', 'speaker-aw88261': 'speaker', 'speaker-tfa9874': 'speaker', 'mic-wcd938x': 'mic', 'touch-goodix': 'touch',
+                          'haptic-aw86927': 'haptic', 'haptic-pm6150': 'haptic', 'speaker-aw88261': 'speaker', 'speaker-tfa9874': 'speaker', 'mic-wcd938x': 'mic', 'mic-wcd937x': 'mic', 'touch-goodix': 'touch',
                           'touch-ft3658u': 'touch', 'touch-spi': 'touch', 'touch-synaptics': 'touch', 'touch-ft5x06': 'touch_i2c', 'touch-goodix-i2c': 'touch_i2c', 'camera-sm7325': 'camera', 'imu-lsm6dso': 'imu',
                           'imu-bmi160': 'imu', 'bluetooth-wcn6750': 'bt_wcn6750',
                           'modem-sm7325': 'modem'}
@@ -1180,7 +1181,8 @@ def table_text(socs, boards):
                        f'.address = {imu["address"]:#04x}, .full_scale = {imu["full_scale"]}, '
                        f'.axis = {{ {", ".join(map(str, axis))} }}, .sign = {{ {", ".join(map(str, sign))} }} }},')
         if board.get('mic'):
-            out.append(f'\t\t.mic = {{ .wired = 1, .codec_reset = {board["mic"]["codec_reset"]} }},')
+            out.append(f'\t\t.mic = {{ .wired = 1, .codec_reset = {board["mic"]["codec_reset"]}'
+                       + (', .codec_reset_lpi = 1' if board["mic"].get("codec_reset_lpi") else '') + ' },')
         own = board.get('storage')
         if own:
             out.append(f'\t\t.storage = {{ .first_lba = {own["first_lba"]}ULL, .blocks = {own["last_lba"] - own["first_lba"] + 1}ULL, '

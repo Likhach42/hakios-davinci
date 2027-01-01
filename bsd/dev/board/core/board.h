@@ -75,6 +75,7 @@ enum {
 	DARWIN_HAS_TORCH_PM6150L   = 1u << 26, /* the three-channel flash LED module of a PM6150L (bsd/dev/board/video/torch.c) */
 	DARWIN_HAS_HAPTIC_PM6150   = 1u << 27, /* the PM6150's vibrator LDO on SPMI (bsd/dev/board/input/haptic.c) */
 	DARWIN_HAS_SPEAKER_TFA9874 = 1u << 28, /* an NXP TFA9874 speaker amplifier on the primary MI2S (bsd/dev/board/sound/speaker.c) */
+	DARWIN_HAS_MIC_WCD937X     = 1u << 29, /* the microphones and earpiece on a WCD937x codec (bsd/dev/board/sound/mic.c) */
 };
 
 /* how the panel's light is set (bsd/dev/board/video/backlight.c) */
@@ -401,6 +402,7 @@ struct darwin_board {
 	struct {
 		uint8_t wired;                  /* the board gives the section */
 		uint8_t codec_reset;            /* the SoC's pin the codec's reset is on */
+		uint8_t codec_reset_lpi;        /* 1: codec_reset is a pin of the LPASS (lpass { } lpi), not the TLMM */
 	} mic;
 
 	/* the Wi-Fi radio (board: wifi { }), for the driver's layer under it (bsd/dev/board/net/lx.c) */
