@@ -157,6 +157,12 @@
 		ipa-memory-size = <0x10000>;
 	};
 
+	// WCN3998 Wi-Fi on SNOC (ath10k in lx), via the modem's QRTR/WLFW service.
+	wifi {
+		radio-model = <2>;
+		board-data = "bdwlan.bin";
+	};
+
 	// ARM/OSM thermal policy (little, big).
 	thermal {
 		floor-mhz = <1000 1200>;

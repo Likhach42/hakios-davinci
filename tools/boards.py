@@ -925,8 +925,8 @@ def load(problems=None):
             problems.add(f'{rel} [mic]', 'codec_reset is a pin of the SoC, 0 to 255')
         radio = data.get('wifi')
         if radio is not None:
-            if radio['radio_model'] not in (0, 1):
-                problems.add(f'{rel} [wifi]', 'radio_model: 0 (a WCN6750 on the SoC\'s own bus) or 1 (a WCN6855 on PCIe)')
+            if radio['radio_model'] not in (0, 1, 2):
+                problems.add(f'{rel} [wifi]', 'radio-model: 0 (a WCN6750 on the SoC\'s own bus), 1 (a WCN6855 on PCIe) or 2 (a WCN3990 on SNOC)')
             if radio.get('early_pool_mb', 0) > 512:
                 problems.add(f'{rel} [wifi]', 'early_pool_mb is in megabytes: some tens')
             if ('dsp_memory' in radio) != ('dsp_memory_size' in radio) or radio.get('dsp_memory', 0x1000) & 0xfff or \

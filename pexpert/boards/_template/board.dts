@@ -299,7 +299,7 @@
 	// The Wi-Fi radio, for the driver's layer in the kernel (bsd/dev/board/net/lx.c). Left out: a WCN6750, no pool.
 	// wifi {
 		// radio-model = <1>;           // 0: a WCN6750 on the SoC's own bus (feature "wifi-wcn6750");
-		//                              // 1: a WCN6855 on PCIe (its driver is being brought over)
+		//                              // 1: a WCN6855 on PCIe (its driver is being brought over); 2: a WCN3990-family radio on SNOC (ath10k)
 		// early-pool-mb = <80>;        // memory in one piece kept for the radio's driver before user space
 		//                              // fragments RAM (ath11k on PCIe wants 80 MiB); left out: none
 		// dsp-memory = <0x9ae00000>;   // for "wifi-wcn6750": the Wi-Fi DSP's reserved memory, which the node with
