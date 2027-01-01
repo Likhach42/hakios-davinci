@@ -111,6 +111,8 @@ struct minisurf_aux {
 
 /* memory below 4 GB in one piece, of what the loader kept there (CACHE: kIOMapCopybackCache or kIOMapWriteCombineCache) */
 IOMemoryDescriptor * MiniIOLowMemory(vm_size_t bytes, IOOptionBits cache, uint64_t * phys, void ** kernel);
+/* The same pool for the kernel's video engine page tables and queues, write-combined, never given back: physical address, 0 none. */
+extern "C" uint64_t darwin_lowdma_take(size_t bytes, uint8_t ** virt);
 
 class MiniIOSurface : public OSObject
 {

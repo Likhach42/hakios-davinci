@@ -365,6 +365,31 @@ MiniIOLowMemory(vm_size_t bytes, IOOptionBits cache, uint64_t * phys, void ** ke
 	return memory;
 }
 
+extern "C" uint64_t
+darwin_lowdma_take(size_t bytes, uint8_t ** virt)
+{
+	uint64_t phys = 0;
+	void * kernel = NULL;
+	IOMemoryDescriptor * memory;
+
+	if (virt != NULL) {
+		*virt = NULL;
+	}
+	if (bytes == 0) {
+		return 0;
+	}
+	memory = MiniIOLowMemory(bytes, kIOMapWriteCombineCache, &phys, &kernel);
+	if (memory == NULL) {
+		IOLog("lowdma: %zu KB asked for: none\n", bytes >> 10);
+		return 0;
+	}
+	if (virt != NULL) {
+		*virt = (uint8_t *) kernel;
+	}
+	IOLog("lowdma: %zu KB at %#llx\n", bytes >> 10, (unsigned long long) phys);
+	return phys;
+}
+
 static IOBufferMemoryDescriptor *
 surfaceMemory(vm_size_t bytes)
 {

@@ -53,9 +53,15 @@ F:	bsd/dev/board/sound/sound.c
 F:	bsd/dev/board/sound/speaker.c
 F:	bsd/dev/board/sound/mic.c
 F:	bsd/dev/board/sound/guard.c
+F:	bsd/dev/board/sound/tfadsp.h
 F:	bsd/dev/board/soc/adsp.c
 F:	bsd/sys/board/audio.h
 F:	bsd/sys/board/uapi/audio.h
+F:	bsd/sys/board/umi_voice_audio.h
+F:	bsd/sys/board/umi_voice_audio_apr.h
+F:	bsd/sys/board/umi_voice_audio_control.h
+F:	bsd/sys/board/umi_voice_audio_session.h
+F:	bsd/sys/board/umi_voice_route.h
 T:	tests/audio_device_test.c
 T:	tests/sound_driver_test.c
 T:	tests/speaker_driver_test.c
@@ -79,6 +85,10 @@ K:	backlight { }; backlight=
 
 BATTERY
 F:	bsd/dev/board/power/battery.c
+F:	bsd/dev/board/power/pmic_adc.c
+F:	bsd/dev/board/power/pmic_adc_core.h
+F:	bsd/dev/board/power/pmic_irq.c
+F:	bsd/dev/board/power/pmic_irq.h
 F:	bsd/sys/board/battery.h
 F:	bsd/dev/board/power/battery_core.h
 F:	bsd/dev/board/power/plug_watch_core.h
@@ -165,16 +175,10 @@ K:	buttons-pmic; buttons=
 
 CAMERA AND FLASHLIGHT
 F:	bsd/dev/board/media/camera.c
-F:	bsd/dev/board/media/camera.h
-F:	bsd/dev/board/media/camera_darwin.c
-F:	bsd/dev/board/media/camera_csiphy.c
-F:	bsd/dev/board/media/camera_sensor.c
-F:	bsd/dev/board/media/camera_capture.c
-F:	bsd/dev/board/media/camera_clock.c
-F:	bsd/dev/board/media/camera_power.c
-F:	bsd/dev/board/media/camera_regs.h
+F:	bsd/dev/board/media/cammotor.c
 F:	bsd/dev/board/video/torch.c
 F:	bsd/sys/board/uapi/camera.h
+F:	bsd/sys/board/cammotor.h
 T:	tests/camera_driver_test.c
 T:	tests/camera_wiring_test.c
 T:	tests/torch_driver_test.c
@@ -350,6 +354,7 @@ F:	bsd/dev/board/modem/uim.c
 F:	bsd/dev/board/modem/wds.c
 F:	bsd/dev/board/modem/nas.c
 F:	bsd/dev/board/modem/cell.c
+F:	bsd/dev/board/modem/assign_mem.c
 F:	bsd/dev/board/modem/ipa.c
 F:	bsd/dev/board/modem/ipa_memory.h
 F:	bsd/dev/board/modem/ipa_qmi.c
@@ -391,6 +396,12 @@ T:	tests/gnss_test.c
 T:	tests/loc_xtra_test.c
 T:	tests/qmi/run.sh
 K:	mpss=; modem=; gnss
+
+NFC
+F:	bsd/dev/board/input/nfc.c
+F:	bsd/sys/board/nfc.h
+K:	nfc-nxp; nfc=
+
 
 ORIENTATION AND SENSORS
 F:	bsd/dev/board/sensors/imu.c
@@ -601,6 +612,7 @@ F:	bsd/dev/board/input/fts.c
 F:	bsd/dev/board/input/synaptics.c
 F:	bsd/dev/board/input/fts_protocol.h
 F:	bsd/dev/board/input/touch_spi.c
+F:	bsd/dev/board/input/goodix_i2c.c
 F:	bsd/dev/board/input/touch_spi_bus.h
 F:	bsd/dev/board/input/touch_frame.h
 F:	bsd/dev/board/input/synaptics_tcm.h
@@ -621,6 +633,15 @@ T:	tests/synaptics_report_test.c
 T:	tests/touch_synaptics_test.c
 K:	touch-goodix, touch-ft3658u, touch-spi, touch-synaptics, touch-ft5x06; touchscreen=
 
+VIDEO
+F:	bsd/dev/board/video/sm7150_venus.c
+F:	bsd/dev/board/video/venus_smmu.c
+F:	bsd/dev/board/video/venus_rpmh.c
+F:	bsd/dev/board/video/venus_hfi_encode.h
+F:	iokit/Kernel/BoardVideo.cpp
+K:	venus=, venus_auto=, venus_idle=
+
+
 WI-FI AND THE NETWORK
 F:	bsd/dev/board/net/wifi.c
 F:	bsd/dev/board/net/wifi.h
@@ -630,6 +651,9 @@ F:	bsd/dev/board/net/wifi_memory.c
 F:	bsd/dev/board/net/wlfw.c
 F:	bsd/dev/board/net/lx.c
 F:	bsd/dev/board/net/sta.c
+F:	bsd/dev/board/net/awdl.c
+F:	bsd/dev/board/net/awdl.h
+F:	bsd/dev/board/net/awdl_proto.h
 F:	bsd/dev/board/net/apple80211.c
 F:	bsd/dev/board/net/net.c
 F:	iokit/Kernel/BoardWLAN.cpp
@@ -637,12 +661,15 @@ F:	iokit/Kernel/MiniIONetworkStack.cpp
 F:	bsd/sys/board/lx.h
 F:	bsd/sys/board/net.h
 F:	bsd/sys/board/sta.h
+F:	makedefs/lx/src/lx.h
 F:	makedefs/lx/src/lx_80211.c
-F:	makedefs/lx/src/lx_80211.h
-F:	makedefs/lx/src/lx_mlme.c
-F:	makedefs/lx/src/lx_sta.c
+F:	makedefs/lx/src/lx_ath10k.c
+F:	makedefs/lx/src/lx_base.c
+F:	makedefs/lx/src/lx_bus.c
+F:	makedefs/lx/src/lx_of.c
 F:	makedefs/lx/src/lx_wpa.c
 F:	makedefs/lx/src/lx_wpa.h
+F:	makedefs/lx/sae/sae.c
 F:	tools/mk-wlfw.sh
 T:	tests/wifi_driver_test.c
 T:	tests/wifi_files_test.c
