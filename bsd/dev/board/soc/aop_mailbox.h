@@ -18,6 +18,7 @@
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
 #include "ipc.h"
+#include "ipcc.h"
 #include "time.h"
 
 #define AOP_WAIT_MS             1000            /* for each acknowledgement, as Linux waits */
@@ -41,7 +42,7 @@ struct aop_mailbox {
 static inline void
 aop_ring(const struct aop_mailbox *mailbox)
 {
-	wr(mailbox->doorbells + IPCC_SEND, IPCC_AOP << 16 | 0);
+	darwin_ipcc_ring(mailbox->doorbells, IPCC_AOP, 0);
 }
 
 static inline bool

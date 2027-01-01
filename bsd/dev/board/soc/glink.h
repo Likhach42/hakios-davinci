@@ -10,6 +10,7 @@
  * when it is done with it and whether it may be used again. A side without a fitting intent asks for one.
  *
  * The life of a link:
+ *   darwin_glink_make()        before the processor starts: make our descriptor (478) and our queue (479), zeroed, if absent
  *   darwin_glink_reset()       before the processor starts: our two marks to zero, since it reads our queue from the start
  *   darwin_glink_find()        once it runs and has made its queue (darwin_glink_show(): what is in the queues, for the log)
  *   darwin_glink_start()       our version; from here a thread of the driver's calls
@@ -102,6 +103,7 @@ struct glink_link {
 	uint32_t pending_first, pending_count, pending_lost;
 };
 
+extern bool darwin_glink_make(struct glink_link *link);         /* false: our descriptor or queue could not be made */
 extern bool darwin_glink_reset(struct glink_link *link);        /* false: there is no descriptor to reset */
 extern bool darwin_glink_find(struct glink_link *link);         /* false: an item is missing, or not of a shape this knows */
 extern void darwin_glink_show(struct glink_link *link);

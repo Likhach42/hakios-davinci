@@ -39,15 +39,15 @@ static struct darwin_qrtr_router qrtr = {
 
 static volatile bool link_wanted, link_runs;            /* the thread is to listen; it has not ended */
 
-/* Our two marks to zero, before the DSP starts: it reads our queue from the start when it comes up. */
-static void __attribute__((unused))
+/* Our items made (the descriptor and our queue), and our two marks to zero, before the DSP starts. */
+static bool __attribute__((unused))
 glink_reset(void)
 {
 	need(&ipcc);
 	glink.area = darwin_soc_smem();
 	glink.doorbells = ipcc.base;
 	hold(true);
-	darwin_glink_reset(&glink);
+	return darwin_glink_make(&glink) && darwin_glink_reset(&glink);
 }
 
 #define LINK_LOOKS_MS           20              /* how long the thread waits for a ring before it looks all the same */

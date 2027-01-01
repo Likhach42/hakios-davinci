@@ -348,6 +348,10 @@ step_mailbox(void)
 		get(&aoss, "the length of the message in our mailbox", box);
 	}
 
+	if (darwin_ipcc_apcs()) {
+		announce("the Wi-Fi DSP's signals are the APCS mailbox's bits (no received register here)");
+		return true;
+	}
 	announce("read who has rung our doorbell (IPCC, 0x408000: the first access to that block)");
 	get(&ipcc, "received", IPCC_RECEIVED);
 	return true;
@@ -712,8 +716,13 @@ step_mailbox_open(void)
 		return false;
 	}
 	mailbox_opened = true;
-	step_say("THE MAILBOX TO THE ALWAYS-ON PROCESSOR IS OPEN%s; the doorbells say %#x\n", was_open ? ", and was already" : "",
-	    rd(ipcc.base + IPCC_RECEIVED));
+	if (darwin_ipcc_apcs()) {
+		step_say("THE MAILBOX TO THE ALWAYS-ON PROCESSOR IS OPEN%s; the signals are the APCS mailbox's bits\n",
+		    was_open ? ", and was already" : "");
+	} else {
+		step_say("THE MAILBOX TO THE ALWAYS-ON PROCESSOR IS OPEN%s; the doorbells say %#x\n", was_open ? ", and was already" : "",
+		    rd(ipcc.base + IPCC_RECEIVED));
+	}
 	return true;
 }
 
@@ -727,7 +736,7 @@ step_mailbox_open(void)
  */
 #define OUR_WORD_RADIO          "wlan"
 
-static void glink_reset(void);
+static bool glink_reset(void);
 static bool link_end(void);
 
 /* ---- step 8: TrustZone takes the header ---------------------------------------------------------------- */
@@ -841,7 +850,9 @@ step_our_item(void)
 	}
 	show_partition();
 	announce("see that our two marks in GLINK's descriptor are at zero before the DSP starts");
-	glink_reset();
+	if (!glink_reset()) {
+		return false;
+	}
 	return true;
 }
 

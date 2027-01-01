@@ -11,6 +11,7 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include <mach/mach_types.h>
 
 /*
  * RANG is called for each ring of that client's, with the signal it rang for, from the interrupt: it wakes a thread, and no more. The ring has
@@ -20,5 +21,13 @@
 extern int darwin_ipcc_listen(uint32_t client, void (*rang)(uint32_t signal));
 /* ... and no more: no call of it is under way when this returns. The last one to go gives the line back. May sleep. */
 extern void darwin_ipcc_unlisten(uint32_t client);
+
+/*
+ * Ring another processor's doorbell. SM7325's IPCC takes a word (client << 16 | signal) at IPCC_SEND; SM7150's APCS shared
+ * mailbox has one bit per doorbell instead: bit 0 the always-on processor, 12/14 the modem's GLINK/SMP2P and 24/26 the
+ * audio DSP's (Linux's qcom-apcs-ipc-mailbox / vendor's apcs_glb).
+ */
+extern bool darwin_ipcc_apcs(void);
+extern void darwin_ipcc_ring(vm_offset_t doorbells, uint32_t client, uint32_t signal);
 
 #endif /* DARWIN_IPCC_H */

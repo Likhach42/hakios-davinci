@@ -183,6 +183,9 @@ doorbells(void)
 	if (doorbell.by_interrupt && !leaving) {
 		return;                         /* (on the way back to the loader no interrupt comes any more) */
 	}
+	if (darwin_ipcc_apcs()) {
+		return;                         /* (APCS mailbox has no received register: the processor's words are polled) */
+	}
 	for (unsigned i = 0; i < 8; i++) {
 		uint32_t who = rd(ipcc.base + IPCC_RECEIVED);
 
@@ -427,12 +430,14 @@ remote_listen(void)
 	uint32_t rang;
 
 	need(&ipcc);
-	for (unsigned i = 0; i < 8 && (rang = rd(ipcc.base + IPCC_RECEIVED)) != IPCC_NOBODY && rang >> 16 == REMOTE_CLIENT; i++) {
-		put(&ipcc, "heard", IPCC_CLEAR, rang);
-	}
-	put(&ipcc, "listened for", IPCC_ENABLE, REMOTE_CLIENT << 16 | IPCC_SMP2P);
-	if (REMOTE_GLINK_BELL) {
-		put(&ipcc, "listened for", IPCC_ENABLE, REMOTE_CLIENT << 16 | IPCC_GLINK);
+	if (!darwin_ipcc_apcs()) {
+		for (unsigned i = 0; i < 8 && (rang = rd(ipcc.base + IPCC_RECEIVED)) != IPCC_NOBODY && rang >> 16 == REMOTE_CLIENT; i++) {
+			put(&ipcc, "heard", IPCC_CLEAR, rang);
+		}
+		put(&ipcc, "listened for", IPCC_ENABLE, REMOTE_CLIENT << 16 | IPCC_SMP2P);
+		if (REMOTE_GLINK_BELL) {
+			put(&ipcc, "listened for", IPCC_ENABLE, REMOTE_CLIENT << 16 | IPCC_GLINK);
+		}
 	}
 	doorbell.glink = doorbell.smp2p = doorbell.said = 0;
 	doorbell.by_interrupt = doorbell.by_interrupt || darwin_ipcc_listen(REMOTE_CLIENT, remote_rang) == 0;    /* (it may never have been let go of) */
@@ -470,9 +475,11 @@ remote_stop(struct darwin_mdt_image *image)
 	}
 	step_say(REMOTE_LOUD " IS SHUT DOWN\n");
 	need(&ipcc);
-	wr(ipcc.base + IPCC_DISABLE, REMOTE_CLIENT << 16 | IPCC_SMP2P);
-	if (REMOTE_GLINK_BELL) {
-		wr(ipcc.base + IPCC_DISABLE, REMOTE_CLIENT << 16 | IPCC_GLINK);
+	if (!darwin_ipcc_apcs()) {
+		wr(ipcc.base + IPCC_DISABLE, REMOTE_CLIENT << 16 | IPCC_SMP2P);
+		if (REMOTE_GLINK_BELL) {
+			wr(ipcc.base + IPCC_DISABLE, REMOTE_CLIENT << 16 | IPCC_GLINK);
+		}
 	}
 	if (doorbell.by_interrupt && !leaving) {
 		darwin_ipcc_unlisten(REMOTE_CLIENT);

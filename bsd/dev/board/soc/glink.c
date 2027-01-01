@@ -15,6 +15,8 @@
 #include "kernel.h"
 #include "cache.h"
 #include "ipc.h"
+#include "ipcc.h"
+#include "soc.h"
 #include "glink.h"
 #include "text.h"
 #include "time.h"
@@ -56,7 +58,7 @@ static void
 glink_ring(const struct glink_link *link)
 {
 	darwin_barrier();                       /* (what it is rung for has reached the shared memory) */
-	wr(link->doorbells + IPCC_SEND, link->client << 16 | IPCC_GLINK);
+	darwin_ipcc_ring(link->doorbells, link->client, IPCC_GLINK);
 }
 
 static bool
@@ -75,6 +77,68 @@ glink_find_descriptor(struct glink_link *link)
 		link->descriptor = 0;
 	}
 	return link->descriptor != 0;
+}
+
+/*
+ * The GLINK SMEM items that are ours to make before the processor starts (Linux's qcom_glink_smem_register): the descriptor
+ * (478, 32 bytes: four marks) and our queue (479, 16 KB). The other side makes its own queue (480) and fills its two marks
+ * in the descriptor when it starts. Called on every start, so what is already there is found and zeroed.
+ */
+bool
+darwin_glink_make(struct glink_link *link)
+{
+	uint32_t cacheline = 0, partition_size = 0, size = 0, holder = 0;
+	const char *problem;
+	uint32_t descriptor, ours;
+
+	if (link->area.at == NULL) {
+		link->area = darwin_soc_smem();
+	}
+	if (link->area.at == NULL) {
+		link->say("%s: glink: the shared memory is not mapped\n", link->who);
+		return false;
+	}
+	if (darwin_smem_partition(&link->area, link->us, link->them, &cacheline, &partition_size) == 0) {
+		link->say("%s: glink: there is no partition for us and processor %u\n", link->who, link->them);
+		return false;
+	}
+	if (darwin_smem_item(&link->area, link->us, link->them, GLINK_ITEM_DESCRIPTOR, &size) == 0) {
+		problem = darwin_soc_smem_make(darwin_smem_partition(&link->area, link->us, link->them, &cacheline, &partition_size),
+		    GLINK_ITEM_DESCRIPTOR, GLINK_DESCRIPTOR_SIZE, &holder);
+		if (problem != NULL) {
+			link->say("%s: glink: the descriptor (item %u) could not be made: %s\n", link->who, GLINK_ITEM_DESCRIPTOR, problem);
+			return false;
+		}
+	}
+	if (darwin_smem_item(&link->area, link->us, link->them, GLINK_ITEM_OUR_QUEUE, &size) == 0) {
+		problem = darwin_soc_smem_make(darwin_smem_partition(&link->area, link->us, link->them, &cacheline, &partition_size),
+		    GLINK_ITEM_OUR_QUEUE, 16384, &holder);
+		if (problem != NULL) {
+			link->say("%s: glink: our queue (item %u) could not be made: %s\n", link->who, GLINK_ITEM_OUR_QUEUE, problem);
+			return false;
+		}
+	}
+	descriptor = darwin_smem_item(&link->area, link->us, link->them, GLINK_ITEM_DESCRIPTOR, &size);
+	if (descriptor == 0 || size != GLINK_DESCRIPTOR_SIZE) {
+		link->say("%s: glink: the descriptor is not %u bytes after making it (at %#x, %u bytes)\n", link->who,
+		    GLINK_DESCRIPTOR_SIZE, descriptor, size);
+		return false;
+	}
+	for (uint32_t at = 0; at < GLINK_DESCRIPTOR_SIZE; at += 4) {
+		wr((vm_offset_t)link->area.at + descriptor + at, 0);
+	}
+	ours = darwin_smem_item(&link->area, link->us, link->them, GLINK_ITEM_OUR_QUEUE, &size);
+	if (ours == 0 || size < GLINK_SMALLEST_QUEUE) {
+		link->say("%s: glink: our queue is not there or too small after making it (at %#x, %u bytes)\n", link->who, ours, size);
+		return false;
+	}
+	for (uint32_t at = 0; at < size; at += 4) {
+		wr((vm_offset_t)link->area.at + ours + at, 0);
+	}
+	darwin_barrier();
+	link->say("%s: glink: our items are ready: descriptor %#x (%u bytes), our queue %#x (%u bytes)\n", link->who,
+	    descriptor, GLINK_DESCRIPTOR_SIZE, ours, size);
+	return true;
 }
 
 bool

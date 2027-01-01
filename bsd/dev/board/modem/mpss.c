@@ -176,7 +176,11 @@ step_survey(void)
 	    smem_item(479, &size) ? "there" : "NOT THERE", smem_item(480, &size) ? "there" : "not there (the DSP makes it)");
 	show_crash_reason();
 	need(&ipcc);
-	step_say("the doorbells say %#x\n", rd(ipcc.base + IPCC_RECEIVED));
+	if (darwin_ipcc_apcs()) {
+		step_say("the modem's signals are the APCS mailbox's bits (no received register here)\n");
+	} else {
+		step_say("the doorbells say %#x\n", rd(ipcc.base + IPCC_RECEIVED));
+	}
 	return darwin_soc_smem_partition(SMEM_US, REMOTE_HOST, &size, &size) != 0;
 }
 
@@ -330,7 +334,7 @@ step_image(void)
 
 /* ---- step 6: our SMP2P item ------------------------------------------------------------------------ */
 
-static void glink_reset(void);
+static bool glink_reset(void);
 
 static bool
 step_our_item(void)
@@ -367,7 +371,9 @@ step_our_item(void)
 	} else {
 		step_say("the IPA's item %u could not be made\n", ipa_item);
 	}
-	glink_reset();
+	if (!glink_reset()) {
+		return false;
+	}
 	return true;
 }
 

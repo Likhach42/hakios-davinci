@@ -78,7 +78,8 @@ darwin_ipcc_listen(uint32_t client, void (*rang)(uint32_t signal))
 {
 	int slot = -1, error = 0;
 
-	if (darwin_board()->ipc.ipcc == 0 || darwin_board()->ipc.ipcc_interrupt == 0 || !darwin_boot_option("ipcc_irq")) {
+	if (darwin_board()->ipc.ipcc == 0 || darwin_board()->ipc.ipcc_interrupt == 0 || !darwin_boot_option("ipcc_irq") ||
+	    darwin_ipcc_apcs()) {
 		return ENXIO;
 	}
 	lck_mtx_lock(&ipcc_lock);
@@ -111,6 +112,35 @@ darwin_ipcc_listen(uint32_t client, void (*rang)(uint32_t signal))
 	}
 	lck_mtx_unlock(&ipcc_lock);
 	return error;
+}
+
+bool
+darwin_ipcc_apcs(void)
+{
+	const char *soc = darwin_board()->soc;
+
+	return soc != NULL && strcmp(soc, "sm7150") == 0;
+}
+
+void
+darwin_ipcc_ring(vm_offset_t doorbells, uint32_t client, uint32_t signal)
+{
+	if (darwin_ipcc_apcs()) {
+		unsigned bit;
+
+		if (client == IPCC_AOP) {
+			bit = 0;
+		} else if (client == IPCC_MPSS) {
+			bit = signal == IPCC_GLINK ? 12u : 14u;
+		} else if (client == IPCC_LPASS) {
+			bit = signal == IPCC_GLINK ? 24u : 26u;
+		} else {
+			return;
+		}
+		wr(doorbells + IPCC_SEND, 1u << bit);
+	} else {
+		wr(doorbells + IPCC_SEND, client << 16 | signal);
+	}
 }
 
 void

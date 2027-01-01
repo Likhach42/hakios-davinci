@@ -17,6 +17,7 @@
 #include "smp2p.h"
 #include "cache.h"
 #include "ipc.h"
+#include "ipcc.h"
 #include "time.h"
 #include "text.h"
 
@@ -59,7 +60,7 @@ static inline void
 smp2p_ring(const struct smp2p_side *side)
 {
 	darwin_barrier();
-	wr(side->doorbells + IPCC_SEND, side->client << 16 | IPCC_SMP2P);
+	darwin_ipcc_ring(side->doorbells, side->client, IPCC_SMP2P);
 }
 
 /* Their item as it is now, if there is one. (An item, once allocated, stays where it is: it is looked for until found.) */
