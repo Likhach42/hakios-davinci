@@ -102,7 +102,17 @@ adreno_step_smmu_context(void)
  */
 #define SMMU_S2CR_FAULT         (2u << 16)
 #define SMMU_SMR_VALID          (1u << 31)
-#define SMMU_STREAM_MASK        0x400           /* dt: the second cell of every "iommus" of this SMMU */
+#define SMMU_STREAM_MASK        0x400           /* the A660 boards' second cell of every "iommus"; the profile may change it */
+static uint32_t
+smmu_stream_mask(void)
+{
+	return adreno_profile != NULL ? adreno_profile->smmu_stream_mask : SMMU_STREAM_MASK;
+}
+static uint32_t
+smmu_stream_smr(uint32_t stream)
+{
+	return SMMU_SMR_VALID | smmu_stream_mask() << 16 | stream;
+}
 #define SMMU_SCTLR_ON           (1u << 0 | 1u << 1 | 1u << 2 | 1u << 5 | 1u << 12) /* on; faults recorded, no interrupt */
 
 /* Push what this processor has written to a stretch of memory out of its cache, and forget it: the GPU block reads memory. */
@@ -295,8 +305,8 @@ bool
 adreno_space_stream(struct gpu_space *space, uint32_t match, uint32_t stream)
 {
 	put(&adreno_smmu, "s2cr", SMMU_S2CR(match), space->context);
-	put(&adreno_smmu, "smr", SMMU_SMR(match), SMMU_SMR_VALID | SMMU_STREAM_MASK << 16 | stream);
-	if (get(&adreno_smmu, "smr", SMMU_SMR(match)) != (SMMU_SMR_VALID | SMMU_STREAM_MASK << 16 | stream) ||
+	put(&adreno_smmu, "smr", SMMU_SMR(match), smmu_stream_smr(stream));
+	if (get(&adreno_smmu, "smr", SMMU_SMR(match)) != (smmu_stream_smr(stream)) ||
 	    (get(&adreno_smmu, "s2cr", SMMU_S2CR(match)) & 0x300ff) != space->context) {
 		step_say("the SMMU did not take what was written: stream %u is not going through context %u\n", stream,
 		    space->context);
@@ -336,10 +346,10 @@ adreno_space_on(struct gpu_space *space, uint32_t match, uint32_t stream)
 	}
 	put(&adreno_smmu, "cb sctlr", context + SMMU_CB_SCTLR, SMMU_SCTLR_ON | space->control);
 	put(&adreno_smmu, "s2cr", SMMU_S2CR(match), space->context);
-	put(&adreno_smmu, "smr", SMMU_SMR(match), SMMU_SMR_VALID | SMMU_STREAM_MASK << 16 | stream);
+	put(&adreno_smmu, "smr", SMMU_SMR(match), smmu_stream_smr(stream));
 
 	/* the global ones are the hypervisor's to grant: see what it made of them */
-	if (get(&adreno_smmu, "smr", SMMU_SMR(match)) != (SMMU_SMR_VALID | SMMU_STREAM_MASK << 16 | stream) ||
+	if (get(&adreno_smmu, "smr", SMMU_SMR(match)) != (smmu_stream_smr(stream)) ||
 	    (get(&adreno_smmu, "s2cr", SMMU_S2CR(match)) & 0x300ff) != space->context ||
 	    (get(&adreno_smmu, "cbar", smmu_page + SMMU_CBAR(space->context)) & 0x30000) != (SMMU_CBAR_STAGE_1 & 0x30000) ||
 	    !(get(&adreno_smmu, "cb sctlr", context + SMMU_CB_SCTLR) & 1) ||

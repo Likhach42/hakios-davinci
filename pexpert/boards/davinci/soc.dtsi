@@ -170,6 +170,7 @@
 		rscc = <0x0508d000>;            // the GMU's RPMh channel (vendor reg "rscc"; RSCC_OFFSET_LEGACY)
 		smmu = <0x05040000>;            // arm,smmu-kgsl@5040000 (mainline kgsl-smmu@5040000)
 		pdc = <0x0b290000>;             // qcom,gmu, reg "kgsl_gmu_pdc_cfg"
+		pdc-seq = <0x0b490000>;         // qcom,gmu, reg "kgsl_gmu_pdc_seq"
 		qfprom = <0x00780000>;          // qfprom@780000; its error-corrected copy at 0x784000
 		tsens = <0x0c265000>;           // tsens1: the GPU's two sensors (gpuss-0, gpuss-1)
 	};

@@ -159,6 +159,17 @@ adreno_step_gpucc(void)
 	get(&adreno_gpucc, "pll1 multiplier", GPUCC_PLL1_MODE + 4);
 	get(&adreno_gpucc, "gmu_clk_src command", GPUCC_GMU_RCGR);
 	get(&adreno_gpucc, "gmu_clk_src source", GPUCC_GMU_RCGR + 4);
+	if (adreno_sm7150_clocks()) {
+		get(&adreno_gpucc, "cxo_aon", GPUCC_CXO_AON_CBCR);
+		get(&adreno_gpucc, "gx_gmu", GPUCC_GX_GMU_CBCR);
+		get(&adreno_gpucc, "ahb", GPUCC_AHB_CBCR);
+		get(&adreno_gpucc, "crc_ahb", GPUCC_CRC_AHB_CBCR);
+		get(&adreno_gpucc, "cx_apb", GPUCC_CX_APB_CBCR);
+		get(&adreno_gpucc, "cx_snoc_dvm", GPUCC_CX_SNOC_DVM_CBCR);
+		get(&adreno_gpucc, "cx_gmu", GPUCC_CX_GMU_CBCR);
+		get(&adreno_gpucc, "cxo", GPUCC_CXO_CBCR);
+		return true;
+	}
 	get(&adreno_gpucc, "hub_clk_src command", GPUCC_HUB_RCGR);
 	get(&adreno_gpucc, "hub_clk_src source", GPUCC_HUB_RCGR + 4);
 	get(&adreno_gpucc, "cxo_aon", GPUCC_CXO_AON_CBCR);
@@ -328,14 +339,25 @@ adreno_step_clocks(void)
 		return false;
 	}
 
-	announce("in the GPU's clock controller: the GMU's clock to 200 MHz, the hub's to 150 MHz");
+	announce(adreno_sm7150_clocks() ? "in the GPU's clock controller: the GMU's clock to 200 MHz" :
+	    "in the GPU's clock controller: the GMU's clock to 200 MHz, the hub's to 150 MHz");
 	if (!clock_source("gmu_clk_src", GPUCC_GMU_RCGR, RCG_GPLL0_DIV(3)) ||       /* 300 MHz / 1.5 */
-	    !clock_source("hub_clk_src", GPUCC_HUB_RCGR, RCG_GPLL0_DIV(4))) {       /* 300 MHz / 2 */
+	    (!adreno_sm7150_clocks() && !clock_source("hub_clk_src", GPUCC_HUB_RCGR, RCG_GPLL0_DIV(4)))) {       /* 300 MHz / 2 */
 		return false;
 	}
 
 	announce("in the GPU's clock controller: the clocks of the GMU and of the SMMU on");
-	if (!clock_on(&adreno_gpucc, "cb", GPUCC_CB_CBCR, false) ||
+	if (adreno_sm7150_clocks()) {
+		if (!clock_on(&adreno_gpucc, "cxo_aon", GPUCC_CXO_AON_CBCR, true) ||
+		    !clock_on(&adreno_gpucc, "cxo", GPUCC_CXO_CBCR, true) ||
+		    !clock_on(&adreno_gpucc, "ahb", GPUCC_AHB_CBCR, false) ||
+		    !clock_on(&adreno_gpucc, "crc_ahb", GPUCC_CRC_AHB_CBCR, false) ||
+		    !clock_on(&adreno_gpucc, "cx_apb", GPUCC_CX_APB_CBCR, false) ||
+		    !clock_on(&adreno_gpucc, "cx_snoc_dvm", GPUCC_CX_SNOC_DVM_CBCR, false) ||
+		    !clock_on(&adreno_gpucc, "cx_gmu", GPUCC_CX_GMU_CBCR, true)) {
+			return false;
+		}
+	} else if (!clock_on(&adreno_gpucc, "cb", GPUCC_CB_CBCR, false) ||
 	    !clock_on(&adreno_gpucc, "cxo", GPUCC_CXO_CBCR, true) ||
 	    !clock_on(&adreno_gpucc, "ahb", GPUCC_AHB_CBCR, false) ||
 	    !clock_on(&adreno_gpucc, "hub_aon", GPUCC_HUB_AON_CBCR, true) ||
@@ -418,7 +440,7 @@ measure_locked(uint32_t select)
 	put(&adreno_gpucc, "debug divider", GPUCC_DEBUG_DIV, (gpu_div & ~0xfu) | 1);
 	put(&adreno_gpucc, "debug output", GPUCC_DEBUG_CBCR, gpu_cbcr | CBCR_ENABLE);
 	put(&adreno_gcc, "debug mux", GCC_DEBUG_MUX, (mux & ~0x3ffu) | GCC_DEBUG_MUX_GPUCC);
-	put(&adreno_gcc, "debug divider", GCC_DEBUG_DIV, (div & ~0xfu) | 1);
+	put(&adreno_gcc, "debug divider", GCC_DEBUG_DIV, (div & ~0xfu) | (adreno_sm7150_clocks() ? 3u : 1u));
 	put(&adreno_gcc, "debug input", GCC_DEBUG_CBCR, cbcr | CBCR_ENABLE);
 	put(&adreno_gcc, "crystal/4", GCC_XO_DIV4_CBCR, base | CBCR_ENABLE);
 	/* a counter whose input stands still keeps its last count: the two counts differ only if the clock runs */
@@ -440,7 +462,7 @@ measure_locked(uint32_t select)
 		return 0;
 	}
 	/* the vendor's formula; times 4 for the two dividers on the way to the counter */
-	return (uint32_t)(((uint64_t)full * 10 + 15) * 4800000 / ((uint64_t)MEASURE_FULL * 10 + 35) * 4);
+	return (uint32_t)(((uint64_t)full * 10 + 15) * 4800000 / ((uint64_t)MEASURE_FULL * 10 + 35) * (adreno_sm7150_clocks() ? 8 : 4));
 }
 
 uint32_t
@@ -463,14 +485,22 @@ static bool gpucc_running(uint32_t cbcr);
 static bool
 measure_clocks(void)
 {
-	static const struct {
+	static const struct debug_clock {
 		const char *name;
 		uint32_t select;
-	} clocks[] = {
-		{ "cx_gmu (200 MHz was asked for)", GPUCC_DEBUG_CX_GMU }, { "hub_cx_int (from 150 MHz)", GPUCC_DEBUG_HUB_CX_INT },
-		{ "hub_aon", GPUCC_DEBUG_HUB_AON }, { "cb", GPUCC_DEBUG_CB }, { "cxo_aon", GPUCC_DEBUG_CXO_AON },
-		{ "gx_gmu (should be off)", GPUCC_DEBUG_GX_GMU }, { "ahb, THE ONE IN QUESTION,", GPUCC_DEBUG_AHB },
+	} yupik[] = {
+		{ "cx_gmu (200 MHz was asked for)", GPUCC_DEBUG_SEL_CX_GMU }, { "hub_cx_int (from 150 MHz)", GPUCC_DEBUG_SEL_HUB_CX_INT },
+		{ "hub_aon", GPUCC_DEBUG_SEL_HUB_AON }, { "cb", GPUCC_DEBUG_SEL_CB }, { "cxo_aon", GPUCC_DEBUG_SEL_CXO_AON },
+		{ "gx_gmu (should be off)", GPUCC_DEBUG_SEL_GX_GMU }, { "ahb, THE ONE IN QUESTION,", GPUCC_DEBUG_SEL_AHB },
+	}, sm7150[] = {
+		{ "cx_gmu (200 MHz was asked for)", GPUCC_DEBUG_SEL_CX_GMU }, { "cx_apb", GPUCC_DEBUG_SEL_CX_APB },
+		{ "cx_snoc_dvm", GPUCC_DEBUG_SEL_CX_SNOC }, { "crc_ahb", GPUCC_DEBUG_SEL_CRC_AHB },
+		{ "cxo_aon", GPUCC_DEBUG_SEL_CXO_AON }, { "gx_gmu (should be off)", GPUCC_DEBUG_SEL_GX_GMU },
+		{ "ahb, THE ONE IN QUESTION,", GPUCC_DEBUG_SEL_AHB },
 	};
+	const bool sm = adreno_sm7150_clocks();
+	const struct debug_clock *clocks = sm ? sm7150 : yupik;
+	const unsigned clock_count = sm ? sizeof(sm7150) / sizeof(sm7150[0]) : sizeof(yupik) / sizeof(yupik[0]);
 	uint32_t hz, ahb_hz = MEASURE_FAILED;
 
 	if (adreno_profile != NULL && adreno_profile->gcc_debug_gpucc == 0) {
@@ -495,14 +525,14 @@ measure_clocks(void)
 		step_say("the counter does not show the crystal's rate: nothing it says can be used\n");
 		return false;
 	}
-	for (unsigned i = 0; i < sizeof(clocks) / sizeof(clocks[0]); i++) {
-		hz = adreno_measure_quietly(clocks[i].select);
+	for (unsigned i = 0; i < clock_count; i++) {
+		hz = adreno_measure_quietly(GPUCC_DEBUG_SELECT(clocks[i].select));
 		if (hz == MEASURE_FAILED) {
 			step_say("measured: %s: the counter did not finish\n", clocks[i].name);
 		} else {
 			step_say("measured: %s runs at %u Hz\n", clocks[i].name, hz);
 		}
-		if (clocks[i].select == GPUCC_DEBUG_AHB) {
+		if (clocks[i].select == GPUCC_DEBUG_SEL_AHB) {
 			ahb_hz = hz;
 		}
 	}
@@ -613,5 +643,5 @@ ahb_running(void)
 bool
 adreno_gmu_clocks_run(void)
 {
-	return gpucc_running(GPUCC_CX_GMU_CBCR) && gpucc_running(GPUCC_HUB_AON_CBCR) && ahb_running();
+	return gpucc_running(GPUCC_CX_GMU_CBCR) && (adreno_sm7150_clocks() || gpucc_running(GPUCC_HUB_AON_CBCR)) && ahb_running();
 }

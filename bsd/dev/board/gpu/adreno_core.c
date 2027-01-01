@@ -3,6 +3,7 @@
  * a frame filled by it; and its streams taken away again. Steps 18 and 20 to 22.
  */
 #include "adreno.h"
+#include <sys/board/cpu.h>
 
 /* ---- step 18: the 3D core's memory and its microcode -------------------------------------------------------- */
 
@@ -142,8 +143,9 @@ adreno_step_core_space(void)
 	if (private) {
 		printf("adreno: gpu_private=1: the ring and the fences are the core's privileged accesses' alone\n");
 	}
-	announce("make the 3D core's memory: its ring, its microcode (fw/a660_sqe.fw), a page to try writing to");
-	microcode = adreno_image_file(adreno_profile ? adreno_profile->firmware_directory : "fw", "a660_sqe.fw", &size);
+	announce("make the 3D core's memory: its ring, its microcode, a page to try writing to");
+	microcode = adreno_image_file(adreno_profile ? adreno_profile->firmware_directory : "fw",
+	    adreno_profile ? adreno_profile->sqe_firmware : "a660_sqe.fw", &size);
 	if (microcode == NULL || size < 8 || size > 0x40000 ||
 	    !adreno_block_new(&adreno_core_space, &core_ring, CORE_RING_ADDRESS, CORE_RING_SIZE, kernels) ||
 	    !adreno_block_new(&adreno_core_space, &core_sqe, CORE_SQE_ADDRESS, (uint32_t)size - 4, PTE_CORE | PTE_READ_ONLY) ||
@@ -158,18 +160,20 @@ adreno_step_core_space(void)
 	if (!adreno_space_on(&adreno_core_space, CORE_MATCH, CORE_STREAM)) {
 		return false;
 	}
-	if (stream1 == 2) {
-		if ((adreno_second_space.root = adreno_space_new_table(&adreno_second_space)) == NULL) {
-			return false;
-		}
-		adreno_is.second_space_on = true;
-		if (!adreno_space_on(&adreno_second_space, SECOND_MATCH, 1)) {
-			return false;
-		}
-	} else if (stream1 == 1) {
-		adreno_is.second_stream_on = true;
-		if (!adreno_space_stream(&adreno_core_space, SECOND_MATCH, 1)) {
-			return false;
+	if (!(adreno_profile != NULL && adreno_profile->no_lpac)) {
+		if (stream1 == 2) {
+			if ((adreno_second_space.root = adreno_space_new_table(&adreno_second_space)) == NULL) {
+				return false;
+			}
+			adreno_is.second_space_on = true;
+			if (!adreno_space_on(&adreno_second_space, SECOND_MATCH, 1)) {
+				return false;
+			}
+		} else if (stream1 == 1) {
+			adreno_is.second_stream_on = true;
+			if (!adreno_space_stream(&adreno_core_space, SECOND_MATCH, 1)) {
+				return false;
+			}
 		}
 	}
 	get(&adreno_core, "rbbm_status", RBBM_STATUS);
@@ -282,10 +286,45 @@ static const uint32_t cp_protect[] = {
 	PROTECT_NORDWR(0x1f8c0, 0x0000),        /* (the last: to the end, LAST_SPAN_INF_RANGE) */
 };
 
+static const uint32_t cp_protect_a618[] = {
+	PROTECT_RDONLY(0x00000, 0x04ff), PROTECT_RDONLY(0x00501, 0x0005), PROTECT_RDONLY(0x0050b, 0x02f4),
+	PROTECT_NORDWR(0x0050e, 0x0000), PROTECT_NORDWR(0x00510, 0x0000), PROTECT_NORDWR(0x00534, 0x0000),
+	PROTECT_NORDWR(0x00800, 0x0082), PROTECT_NORDWR(0x008a0, 0x0008), PROTECT_NORDWR(0x008ab, 0x0024),
+	PROTECT_RDONLY(0x008de, 0x00ae), PROTECT_NORDWR(0x00900, 0x004d), PROTECT_NORDWR(0x0098d, 0x0272),
+	PROTECT_NORDWR(0x00e00, 0x0001), PROTECT_NORDWR(0x00e03, 0x000c), PROTECT_NORDWR(0x03c00, 0x00c3),
+	PROTECT_RDONLY(0x03cc4, 0x1fff), PROTECT_NORDWR(0x08630, 0x01cf), PROTECT_NORDWR(0x08e00, 0x0000),
+	PROTECT_NORDWR(0x08e08, 0x0000), PROTECT_NORDWR(0x08e50, 0x001f), PROTECT_NORDWR(0x09624, 0x01db),
+	PROTECT_NORDWR(0x09e70, 0x0001), PROTECT_NORDWR(0x09e78, 0x0187), PROTECT_NORDWR(0x0a630, 0x01cf),
+	PROTECT_NORDWR(0x0ae02, 0x0000), PROTECT_NORDWR(0x0ae50, 0x032f), PROTECT_NORDWR(0x0b604, 0x0000),
+	PROTECT_NORDWR(0x0be02, 0x0001), PROTECT_NORDWR(0x0be20, 0x17df), PROTECT_NORDWR(0x0f000, 0x0bff),
+	PROTECT_RDONLY(0x0fc00, 0x1fff), PROTECT_NORDWR(0x11c00, 0x0000),
+};
+
+static void
+adreno_llc_scids(void)
+{
+	uint32_t gpu_scid, htw_scid, all = 0, now, cntl1;
+
+	if (!darwin_llcc_gpu_scids(&gpu_scid, &htw_scid)) {
+		return;
+	}
+	for (unsigned i = 0; i < 5; i++) {
+		all = (all << 5) | gpu_scid;
+	}
+	now = get(&adreno_cx_misc, "system_cache_cntl_1", CX_MISC_SYSTEM_CACHE_CNTL_1);
+	cntl1 = (now & ~((1u << 30) - 1)) | all | (htw_scid << 25);
+	put(&adreno_cx_misc, "system_cache_cntl_1: the GPU's and GPUHTW's SCIDs", CX_MISC_SYSTEM_CACHE_CNTL_1, cntl1);
+	put(&adreno_cx_misc, "system_cache_cntl_0: overrides", CX_MISC_SYSTEM_CACHE_CNTL_0, 0x3);
+}
+
 static void
 core_protect(void)
 {
-	const unsigned count = sizeof(cp_protect) / sizeof(cp_protect[0]);
+	const bool a618 = adreno_legacy_gmu();
+	const uint32_t *list = a618 ? cp_protect_a618 : cp_protect;
+	const unsigned count = a618 ? sizeof(cp_protect_a618) / sizeof(cp_protect_a618[0]) :
+	    sizeof(cp_protect) / sizeof(cp_protect[0]);
+	const unsigned slots = a618 ? 32 : CP_PROTECT_SLOTS;
 	uint32_t protect = 1;
 
 	PE_parse_boot_argn("adreno_protect", &protect, sizeof(protect));
@@ -294,9 +333,9 @@ core_protect(void)
 	}
 	put(&adreno_core, "cp_protect_cntl", CP_PROTECT_CNTL, 1u << 3 | 1u << 1 | 1u << 0);     /* infinite last span, fault, on */
 	for (unsigned i = 0; i + 1 < count; i++) {
-		put(&adreno_core, "cp_protect", CP_PROTECT(i), cp_protect[i]);
+		put(&adreno_core, "cp_protect", CP_PROTECT(i), list[i]);
 	}
-	put(&adreno_core, "cp_protect", CP_PROTECT(CP_PROTECT_SLOTS - 1), cp_protect[count - 1]);
+	put(&adreno_core, "cp_protect", CP_PROTECT(slots - 1), list[count - 1]);
 }
 
 bool
@@ -304,6 +343,8 @@ adreno_step_core_start(void)
 {
 	static const uint32_t address_modes[] = { 0x0842, 0x0c01, 0x8601, 0x8e05, 0x9e01, 0xbe05, 0xa601, 0x9601, 0x0e00, 0xae01,
 		                                  0xb601, 0xf810 };
+	const bool a618 = adreno_legacy_gmu();
+	const bool lpac = !adreno_no_lpac();
 	uint32_t blind = 0;
 
 	if (!adreno_cx_ready() || !adreno_is.core_on || !adreno_is.core_space_on) {
@@ -319,32 +360,50 @@ adreno_step_core_start(void)
 	for (unsigned i = 0; i < sizeof(address_modes) / sizeof(address_modes[0]); i++) {
 		put(&adreno_core, "address mode: 64 bits", GPU_WORD(address_modes[i]), 1);
 	}
-	for (unsigned i = 0; i < 4; i++) {
-		put(&adreno_gbif, "qsb_side", GBIF_QSB_SIDE0 + 4 * i, 0x00071620);
+	if (!a618) {
+		for (unsigned i = 0; i < 4; i++) {
+			put(&adreno_gbif, "qsb_side", GBIF_QSB_SIDE0 + 4 * i, 0x00071620);
+		}
+		put(&adreno_core, "rbbm_gbif_client_qos_cntl", RBBM_GBIF_CLIENT_QOS_CNTL, 3);
+	} else {
+		put(&adreno_core, "rbbm_vbif_client_qos_cntl", RBBM_VBIF_CLIENT_QOS_CNTL, 3);
 	}
-	put(&adreno_core, "rbbm_gbif_client_qos_cntl", RBBM_GBIF_CLIENT_QOS_CNTL, 3);
+	adreno_llc_scids();
 	put(&adreno_core, "rbbm_perfctr_gpu_busy_masked", RBBM_PERFCTR_GPU_BUSY_MASKED, 0xffffffff);
 	put64(&adreno_core, "uche_write_range_max", UCHE_WRITE_RANGE_MAX, 0x0001ffffffffffc0ull);
 	put64(&adreno_core, "uche_trap_base", UCHE_TRAP_BASE, 0x0001fffffffff000ull);
 	put64(&adreno_core, "uche_write_thru_base", UCHE_WRITE_THRU_BASE, 0x0001fffffffff000ull);
 	put(&adreno_core, "uche_filter_cntl", UCHE_FILTER_CNTL, 0x804);
 	put(&adreno_core, "uche_cache_ways", UCHE_CACHE_WAYS, 0x4);
-	put(&adreno_core, "cp_roq_thresholds_2", CP_ROQ_THRESHOLDS_2, 0x02000140);
+	put(&adreno_core, "cp_roq_thresholds_2", CP_ROQ_THRESHOLDS_2, a618 ? 0x010000c0 : 0x02000140);
 	put(&adreno_core, "cp_roq_thresholds_1", CP_ROQ_THRESHOLDS_1, 0x8040362c);
-	put(&adreno_core, "cp_lpac_prog_fifo_size", CP_LPAC_PROG_FIFO_SIZE, 0x20);
+	if (lpac) {
+		put(&adreno_core, "cp_lpac_prog_fifo_size", CP_LPAC_PROG_FIFO_SIZE, 0x20);
+	}
 	put(&adreno_core, "cp_mem_pool_size", CP_MEM_POOL_SIZE, 128);
-	put(&adreno_core, "pc_dbg_eco_cntl", PC_DBG_ECO_CNTL, (adreno_profile ? adreno_profile->primitive_fifo : 0x00200000) | 0x200);
+	put(&adreno_core, "pc_dbg_eco_cntl", PC_DBG_ECO_CNTL,
+	    (adreno_profile ? adreno_profile->primitive_fifo : 0x00200000) | (a618 ? 0 : 0x200));
 	put(&adreno_core, "cp_ahb_cntl", CP_AHB_CNTL, 1);
 	/*
 	 * How textures in the GPU's own tiled and compressed layouts are laid out in memory (Linux's
 	 * a6xx_calc_ubwc_config, a6xx_set_ubwc_config for this GPU: highest bank bit 14, and the
 	 * rest as below); Mesa is told the same (darwin_gpu_parameter()).
 	 */
-	put(&adreno_core, "rb_nc_mode_cntl", GPU_WORD(0x8e08), 1u << 11 | 1u << 4 | 1u << 1);
-	put(&adreno_core, "tpl1_nc_mode_cntl", GPU_WORD(0xb604), 1u << 1);
-	put(&adreno_core, "sp_nc_mode_cntl", GPU_WORD(0xae02), 2u << 4 | 1u << 1);
-	put(&adreno_core, "uche_mode_cntl", GPU_WORD(0x0e01), 1u << 21);
-	put(&adreno_core, "rbbm_nc_mode_cntl", GPU_WORD(0x0534), 1);
+	if (a618) {
+		put(&adreno_core, "rb_nc_mode_cntl", GPU_WORD(0x8e08), 2u << 1);
+		put(&adreno_core, "tpl1_nc_mode_cntl", GPU_WORD(0xb604), 2u << 1);
+		put(&adreno_core, "sp_nc_mode_cntl", GPU_WORD(0xae02), 2u << 1);
+		put(&adreno_core, "uche_mode_cntl", GPU_WORD(0x0e01), 1u << 21);
+		put64(&adreno_core, "uche_gmem_range_min", UCHE_GMEM_RANGE_MIN, 0);
+		put64(&adreno_core, "uche_gmem_range_max", UCHE_GMEM_RANGE_MAX,
+		    (uint64_t)(adreno_profile != NULL ? adreno_profile->gmem_bytes : 512u * 1024u) - 1);
+	} else {
+		put(&adreno_core, "rb_nc_mode_cntl", GPU_WORD(0x8e08), 1u << 11 | 1u << 4 | 1u << 1);
+		put(&adreno_core, "tpl1_nc_mode_cntl", GPU_WORD(0xb604), 1u << 1);
+		put(&adreno_core, "sp_nc_mode_cntl", GPU_WORD(0xae02), 2u << 4 | 1u << 1);
+		put(&adreno_core, "uche_mode_cntl", GPU_WORD(0x0e01), 1u << 21);
+		put(&adreno_core, "rbbm_nc_mode_cntl", GPU_WORD(0x0534), 1);
+	}
 	put(&adreno_core, "rbbm_perfctr_cntl", RBBM_PERFCTR_CNTL, 1);
 	put(&adreno_core, "rbbm_interface_hang_int_cntl", RBBM_INTERFACE_HANG_INT_CNTL, 1u << 30 | (adreno_profile ? adreno_profile->hang_cycles : 0x1fffff));
 	put(&adreno_core, "uche_client_pf", UCHE_CLIENT_PF, 1u << 7 | 1);
@@ -353,9 +412,11 @@ adreno_step_core_start(void)
 		put(&adreno_core, "uche_cmdq_config", GPU_WORD(0x0e3c), adreno_profile->uche_cmdq_config);
 	}
 	core_protect();
-	put(&adreno_core, "cp_chicken_dbg", CP_CHICKEN_DBG, 1);
-	put(&adreno_core, "rbbm_gbif_client_qos_cntl", RBBM_GBIF_CLIENT_QOS_CNTL, 0);
-	put(&adreno_core, "cp_apriv_cntl", CP_APRIV_CNTL, 1u << 6 | 1u << 5 | 1u << 3 | 1u << 2 | 1u << 1);
+	if (!a618) {
+		put(&adreno_core, "cp_chicken_dbg", CP_CHICKEN_DBG, 1);
+		put(&adreno_core, "rbbm_gbif_client_qos_cntl", RBBM_GBIF_CLIENT_QOS_CNTL, 0);
+		put(&adreno_core, "cp_apriv_cntl", CP_APRIV_CNTL, 1u << 6 | 1u << 5 | 1u << 3 | 1u << 2 | 1u << 1);
+	}
 	put(&adreno_core, "rb_dbg_eco_cntl", RB_DBG_ECO_CNTL, 0x04100000);     /* Mesa's value for this GPU */
 	/*
 	 * adreno_blind=1: the command processor is started with its microcode at an address where
@@ -369,7 +430,9 @@ adreno_step_core_start(void)
 	get(&adreno_core, "cp_sqe_instr_base", CP_SQE_INSTR_BASE);
 	get(&adreno_core, "cp_rb_base", CP_RB_BASE);
 	get(&adreno_core, "cp_rb_cntl", CP_RB_CNTL);
-	get(&adreno_core, "cp_apriv_cntl", CP_APRIV_CNTL);
+	if (!a618) {
+		get(&adreno_core, "cp_apriv_cntl", CP_APRIV_CNTL);
+	}
 	get(&adreno_core, "rbbm_status", RBBM_STATUS);
 
 	announce(blind ? "start the 3D core's command processor with its microcode nowhere" :

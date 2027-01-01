@@ -27,6 +27,28 @@
 #include "smmu.h"
 #include "cache.h"
 #include "adreno_profile.h"
+
+extern const struct adreno_board_profile *adreno_profile;
+
+/* A6xx gen1 (A618) and SM7150's clock/GCC layout, from the board's gpu { } profile. */
+static inline bool
+adreno_legacy_gmu(void)
+{
+	return adreno_profile != NULL && adreno_profile->legacy_gmu;
+}
+
+static inline bool
+adreno_sm7150_clocks(void)
+{
+	return adreno_profile != NULL && adreno_profile->sm7150_clocks;
+}
+
+static inline bool
+adreno_no_lpac(void)
+{
+	return adreno_profile != NULL && adreno_profile->no_lpac;
+}
+
 #include "adreno_regs.h"
 
 #include "firmware.h"
@@ -35,7 +57,6 @@
 #include "time.h"
 #include "text.h"
 
-extern const struct adreno_board_profile *adreno_profile;
 extern bool adreno_quiet;               /* repeating accesses that have been announced and seen to work: say nothing */
 
 /*
@@ -231,7 +252,7 @@ bool adreno_step_zap_load(void);
 
 /* ---- adreno_gmu.c: steps 6, 7, 10 and 13 to 17 ---- */
 
-extern struct block adreno_gmu, adreno_gbif, adreno_cx_misc, adreno_rscc, adreno_pdc;
+extern struct block adreno_gmu, adreno_gbif, adreno_cx_misc, adreno_rscc, adreno_pdc, adreno_pdc_seq;
 extern struct block adreno_core;        /* the 3D core's registers: they answer once step 17 has given it power */
 extern struct gpu_space adreno_gmu_space;       /* what the GMU's firmware reaches of our memory */
 /*

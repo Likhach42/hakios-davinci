@@ -124,7 +124,7 @@ adreno_stale_stop(void)
 	}
 	adreno_gmu_stale_stop();
 	if (adreno_smmu_layout()) {
-		adreno_smmu_off(3);
+		adreno_smmu_off((adreno_profile != NULL && adreno_profile->no_lpac) ? 2 : 3);
 	}
 	adreno_cx_power_off();
 }
@@ -268,7 +268,7 @@ darwin_adreno_minute(void)
 static bool
 start_by_itself(void)
 {
-	static const char *const files[] = { "a660_gmu.bin", "a660_sqe.fw", "a660_zap.mdt", "a660_zap.b02" };
+	const char *files[4];
 	/* where the steps read it from: the profile's firmware directory (gpu { } firmware) */
 	const char *directory = adreno_profile ? adreno_profile->firmware_directory : "fw";
 	const char *missing = NULL;
@@ -277,7 +277,11 @@ start_by_itself(void)
 		printf("adreno: THE GPU IS NOT STARTED: this board has no GPU profile\n");
 		return false;
 	}
-	for (unsigned i = 0; i < sizeof(files) / sizeof(files[0]) && missing == NULL; i++) {
+	files[0] = adreno_profile->gmu_firmware;
+	files[1] = adreno_profile->sqe_firmware;
+	files[2] = adreno_profile->zap_mdt;
+	files[3] = adreno_profile->zap_b02;
+	for (unsigned i = 0; i < 4 && missing == NULL; i++) {
 		if (!adreno_image_is_there(directory, files[i])) {
 			missing = files[i];
 		}
@@ -319,7 +323,9 @@ blocks_of_board(void)
 	adreno_cx_misc.phys = board->adreno.cx_misc;
 	adreno_rscc.phys = board->adreno.rscc;
 	adreno_smmu.phys = board->adreno.smmu;
+	adreno_smmu.size = adreno_profile != NULL ? adreno_profile->smmu_size : 0x20000u;
 	adreno_pdc.phys = board->adreno.pdc;
+	adreno_pdc_seq.phys = board->adreno.pdc_seq;
 	tsens.phys = board->adreno.tsens;
 	return true;
 }

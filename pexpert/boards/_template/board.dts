@@ -273,8 +273,14 @@
 	// gpu {
 		// model = "Adreno 642";        // for the log
 		// chip-id = <0x06060010>;      // qcom,chipid
-		// firmware = "fw-NAME";        // the directory of the small image with a660_gmu.bin, a660_sqe.fw and this
-		//                              // phone's own a660_zap.* (signed for it: another phone's is refused)
+		// firmware = "fw-NAME";        // the directory of the small image with the GPU's firmware files
+		// gmu-firmware = "a660_gmu.bin"; // optional: the GMU's firmware file name (a660_gmu.bin if empty)
+		// sqe-firmware = "a660_sqe.fw";  // optional: the SQE microcode file name (a660_sqe.fw if empty)
+		// zap-mdt = "a660_zap.mdt";    // optional: the zap shader's header (a660_zap.mdt if empty)
+		// zap-b02 = "a660_zap.b02";    // optional: the zap shader's segment (a660_zap.b02 if empty)
+		// legacy-gmu;                  // A6xx gen1 GMU: raw firmware, legacy HFI, OOB, PDC/RSC setup (A618/A630)
+		// sm7150-clocks;               // SM7150's GCC/GPUCC offsets and debug registers
+		// no-lpac;                     // no low-priority command processor (stream 1)
 		// gmem-kb = <1536>;            // adreno-gpulist.h: gmem_size
 		// primitive-fifo = <0x00300000>; // adreno-gpulist.h: prim_fifo_threshold
 		// hang-cycles = <0x3ffff>;     // adreno-gpulist.h: hang_detect_cycles
@@ -285,6 +291,9 @@
 		// gcc-debug-gpucc = <0x13c>;   // the GPU clock controller in GCC's debug multiplexer (Linux's debugcc)
 		// zap-memory = <0x8b71a000>;   // where the zap shader goes: the reserved-memory region (gpu_micro_code) the
 		//                              // GPU's zap-shader node points at. Never a guess: another phone's is in use here
+		// zap-memory-size = <0x2000>;  // optional: its size in bytes (0x2000 if empty)
+		// smmu-size = <0x20000>;       // optional: the GPU's SMMU register window (0x20000 if empty)
+		// smmu-stream-mask = <0x400>;  // optional: the second cell of the GPU's iommus (0x400 if empty)
 		// zap-must-authenticate;       // stop when TrustZone does not confirm the zap shader. Without it the driver
 		//                              // goes on with the one presumed to remain from the firmware
 		// speeds-khz = <285000 365000 443000 490000>; // qcom,gpu-pwrlevels of the phone's speed bin, slowest first

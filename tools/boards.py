@@ -104,7 +104,7 @@ SOC_SCHEMA = {
     'spmi': {'core': (int, True), 'cnfg': (int, True), 'observer': (int, True), 'channels': (int, False),
              'ee': (int, False), 'channel_map': (int, False), 'bus': (int, False)},
     'adreno': {'gpu': (int, True), 'gmu': (int, True), 'gpucc': (int, True), 'cx_misc': (int, True), 'rscc': (int, True),
-               'smmu': (int, True), 'pdc': (int, True), 'qfprom': (int, True), 'tsens': (int, False)},
+               'smmu': (int, True), 'pdc': (int, True), 'pdc_seq': (int, False), 'qfprom': (int, True), 'tsens': (int, False)},
     'pins': {'tlmm': (int, True), 'tlmm_south': (int, False), 'tlmm_west': (int, False)},
     'smmu': {'apps': (int, True), **{key: ([int], False) for key in SMMU_STREAMS}},
     'camera': {'camcc': (int, True), 'ife': (int, True), 'csid': (int, True), 'csiphy': (int, True),
@@ -180,8 +180,12 @@ BOARD_SCHEMA = {
               'ipa_memory': (int, True), 'ipa_memory_size': (int, True)},
     'gpu': {'model': (str, True), 'chip_id': (int, True), 'firmware': (str, True), 'gmem_kb': (int, True),
             'primitive_fifo': (int, True), 'hang_cycles': (int, True), 'uche_cmdq_config': (int, False),
-            'speed_fuse': (int, True), 'gaming_fuse': (int, True), 'highest_bank_bit': (int, True),
-            'gcc_debug_gpucc': (int, True), 'zap_must_authenticate': (bool, False), 'zap_memory': (int, False),
+            'speed_fuse': (int, True), 'gaming_fuse': (int, False), 'highest_bank_bit': (int, True),
+            'gcc_debug_gpucc': (int, True), 'zap_must_authenticate': (bool, False),
+            'legacy_gmu': (bool, False), 'sm7150_clocks': (bool, False), 'no_lpac': (bool, False),
+            'gmu_firmware': (str, False), 'sqe_firmware': (str, False), 'zap_mdt': (str, False), 'zap_b02': (str, False),
+            'zap_memory': (int, False), 'zap_memory_size': (int, False),
+            'smmu_size': (int, False), 'smmu_stream_mask': (int, False),
             'speeds_khz': ([int], True), 'speed_levels': ([int], True), 'default_speed': (int, True), 'speed_bins': ([int], False),
             'alt_model': (str, False), 'alt_bins': ([int], False)},
     'mic': {'codec_reset': (int, True), 'codec_reset_lpi': (bool, False)},
@@ -280,7 +284,7 @@ TOUCH_CHIPS = ('touch-goodix', 'touch-ft3658u', 'touch-spi', 'touch-synaptics', 
 # analog supply its data sheets allow, 2.6 to 3.6 V
 FT5X06_CONTACTS, FT5X06_COORDINATE_MAX, FT5X06_ANALOG_MV = 10, 0xfff, (2600, 3600)
 MODEM_BUFFER_SIZE = 0x280000    # (bsd/dev/board/modem/rmtfs.c: RMTFS_BUFFER_SIZE)
-GPU_SPEEDS = 6          # (struct darwin_board: gpu.speeds_khz)
+GPU_SPEEDS = 10         # (struct darwin_board: gpu.speeds_khz)
 GPU_SPEED_BINS = 8      # (... gpu.speed_bins)
 # the accelerometer's ranges an LSM6DSO has (bsd/dev/board/sensors/lsm6dso_core.h), in g; a BMI160 has the same four (bsd/dev/board/sensors/bmi160_core.h)
 IMU_FULL_SCALES = (2, 4, 8, 16)
@@ -928,6 +932,12 @@ def load(problems=None):
                 problems.add(f'{rel} [gpu]', 'chip_id must not be 0')
             if ('alt_model' in gpu) != ('alt_bins' in gpu) or not 1 <= len(gpu.get('alt_bins', [0])) <= 2:
                 problems.add(f'{rel} [gpu]', 'alt_model goes with alt_bins, one or two speed bins')
+            for key in ('gmu_firmware', 'sqe_firmware', 'zap_mdt', 'zap_b02'):
+                if key in gpu and not re.fullmatch(r'[A-Za-z0-9._-]+', gpu[key]):
+                    problems.add(f'{rel} [gpu]', f'{key}: a file name of the small image, without slashes')
+            for key in ('zap_memory', 'zap_memory_size', 'smmu_size'):
+                if key in gpu and (gpu[key] == 0 or gpu[key] & 0xfff):
+                    problems.add(f'{rel} [gpu]', f'{key}: a nonzero size or address in whole pages')
         if 'mic' in data and not 0 <= data['mic']['codec_reset'] <= 255:
             problems.add(f'{rel} [mic]', 'codec_reset is a pin of the SoC, 0 to 255')
         radio = data.get('wifi')
@@ -1142,6 +1152,7 @@ def table_text(socs, boards):
                     f'\t\t\t.gpu = {adreno["gpu"]:#010x}, .gmu = {adreno["gmu"]:#010x}, .gpucc = {adreno["gpucc"]:#010x},',
                     f'\t\t\t.cx_misc = {adreno["cx_misc"]:#010x}, .rscc = {adreno["rscc"]:#010x}, .smmu = {adreno["smmu"]:#010x},',
                     f'\t\t\t.pdc = {adreno["pdc"]:#010x}, .qfprom = {adreno["qfprom"]:#010x}, .tsens = {adreno.get("tsens", 0):#010x},',
+                    *( [f'\t\t\t.pdc_seq = {adreno["pdc_seq"]:#010x},'] if adreno.get('pdc_seq') else [] ),
                     '\t\t},']
         pins = soc.get('pins')
         if pins:
@@ -1354,13 +1365,24 @@ def table_text(socs, boards):
                 f'\t\t\t.chip_id = {gpu["chip_id"]:#010x}, .gmem_bytes = {gpu["gmem_kb"]} * 1024,',
                 f'\t\t\t.primitive_fifo = {gpu["primitive_fifo"]:#010x}, .hang_cycles = {gpu["hang_cycles"]:#x}, '
                 f'.uche_cmdq_config = {gpu.get("uche_cmdq_config", 0):#x},',
-                f'\t\t\t.speed_fuse = {gpu["speed_fuse"]:#x}, .gaming_fuse = {gpu["gaming_fuse"]:#x}, '
+                f'\t\t\t.speed_fuse = {gpu["speed_fuse"]:#x}, .gaming_fuse = {gpu.get("gaming_fuse", 0):#x}, '
                 f'.highest_bank_bit = {gpu["highest_bank_bit"]},',
                 f'\t\t\t.gcc_debug_gpucc = {gpu["gcc_debug_gpucc"]:#x}, '
                 f'.zap_must_authenticate = {int(gpu.get("zap_must_authenticate", False))},',
                 f'\t\t\t.speed_count = {len(gpu["speeds_khz"])}, .default_speed = {gpu["default_speed"]},',
                 f'\t\t\t.speeds_khz = {{ {", ".join(str(v) for v in gpu["speeds_khz"])} }},',
                 f'\t\t\t.speed_levels = {{ {", ".join(str(v) for v in gpu["speed_levels"])} }},',
+                f'\t\t\t.legacy_gmu = {int(gpu.get("legacy_gmu", False))}, '
+                f'.sm7150_clocks = {int(gpu.get("sm7150_clocks", False))}, '
+                f'.no_lpac = {int(gpu.get("no_lpac", False))},',
+                f'\t\t\t.gmu_firmware = {c_string(gpu.get("gmu_firmware", "a660_gmu.bin"))}, '
+                f'.sqe_firmware = {c_string(gpu.get("sqe_firmware", "a660_sqe.fw"))},',
+                f'\t\t\t.zap_mdt = {c_string(gpu.get("zap_mdt", "a660_zap.mdt"))}, '
+                f'.zap_b02 = {c_string(gpu.get("zap_b02", "a660_zap.b02"))},',
+                f'\t\t\t.zap_memory = {gpu.get("zap_memory", 0x8b71a000):#x}, '
+                f'.zap_memory_size = {gpu.get("zap_memory_size", 0x2000):#x},',
+                f'\t\t\t.smmu_size = {gpu.get("smmu_size", 0x20000):#x}, '
+                f'.smmu_stream_mask = {gpu.get("smmu_stream_mask", 0x400):#x},',
             ]
             if 'speed_bins' in gpu:
                 pairs = list(zip(gpu['speed_bins'][::2], gpu['speed_bins'][1::2]))

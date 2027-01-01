@@ -142,7 +142,8 @@ zap_header(uint64_t *phys)
 	uint64_t size = 0;
 	uint32_t segments, hashes;
 
-	header = adreno_image_file(adreno_profile ? adreno_profile->firmware_directory : "fw", "a660_zap.mdt", &size);
+	header = adreno_image_file(adreno_profile ? adreno_profile->firmware_directory : "fw",
+	    adreno_profile ? adreno_profile->zap_mdt : "a660_zap.mdt", &size);
 	if (header == NULL) {
 		return false;
 	}
@@ -219,7 +220,7 @@ adreno_step_zap_signature(void)
  * boot-arg adreno_zap=0 for the second and later runs of a started phone; nothing reads it now.
  */
 #define ZAP_MEMORY              (adreno_profile->zap_memory)   /* (never 0: darwin_adreno_init()) */
-#define ZAP_MEMORY_SIZE         0x2000u
+#define ZAP_MEMORY_SIZE         (adreno_profile->zap_memory_size)
 
 /* TrustZone is to give the zap shader up, and its memory with it. */
 bool
@@ -241,10 +242,8 @@ adreno_step_zap_load(void)
 	if (!adreno_cx_ready() || !adreno_is.core_on) {
 		return false;
 	}
-	announce("ask TrustZone to give up a zap shader that a kernel before this one may have left");
-	step_say("%s\n", adreno_zap_unload() ? "TrustZone has given up what it had (it says so with none, too)" :
-	    "TRUSTZONE DOES NOT GIVE IT UP: the next answers tell whether it keeps one");
-	segment = adreno_image_file(adreno_profile ? adreno_profile->firmware_directory : "fw", "a660_zap.b02", &size);
+	segment = adreno_image_file(adreno_profile ? adreno_profile->firmware_directory : "fw",
+	    adreno_profile ? adreno_profile->zap_b02 : "a660_zap.b02", &size);
 	if (segment == NULL || size == 0 || size > 0x1000) {
 		return false;
 	}
@@ -253,46 +252,72 @@ adreno_step_zap_load(void)
 	if (!zap_header(&header)) {
 		return false;
 	}
-	if (scm("to take the zap shader's signature", SCM_64 | SCM_SIP | SCM_PAS_INIT_IMAGE, SCM_VALUE_AND_BUFFER, PAS_GPU,
-	    header, 0, &answer) != 0 || answer != 0) {
-		step_say("TrustZone does not take the signature (%#llx)\n", answer);
-		if (adreno_profile != NULL && adreno_profile->zap_must_authenticate) {
-			printf("adreno: %s: authentication not confirmed; GPU startup stops\n", adreno_profile->board);
+	/* On a cold boot straight into the phone's fastboot, TrustZone's PAS_SHUTDOWN for the GPU
+	 * does not return at all (seen twice on davinci, after power-off and key-combo fastboot;
+	 * the same kernel after an Android boot answers it in 0.6 ms). So the give-up call is not
+	 * made before the first load; it is tried once as a fallback, in case a previous kernel
+	 * did not end in order and left its zap shader behind. */
+	for (int attempt = 0; attempt < 2; attempt++) {
+		if (attempt != 0) {
+			announce("ask TrustZone to give up a zap shader that a kernel before this one may have left");
+			bool given_up = adreno_zap_unload();
+
+			step_say("%s\n", given_up ? "TrustZone has given up what it had (it says so with none, too)" :
+			    "TRUSTZONE DOES NOT GIVE IT UP: retrying the load once more");
+		}
+		answer = ~0ull;
+		if (scm("to take the zap shader's signature", SCM_64 | SCM_SIP | SCM_PAS_INIT_IMAGE, SCM_VALUE_AND_BUFFER, PAS_GPU,
+		    header, 0, &answer) != 0 || answer != 0) {
+			step_say("TrustZone does not take the signature (%#llx)\n", answer);
+			if (attempt == 0) {
+				continue;
+			}
+			if (adreno_profile != NULL && adreno_profile->zap_must_authenticate) {
+				printf("adreno: %s: authentication not confirmed; GPU startup stops\n", adreno_profile->board);
+				return false;
+			}
+			printf("adreno: using the zap shader presumed to remain from before\n");
+			adreno_is.zap_loaded = true;
+			return true;
+		}
+		answer = ~0ull;
+		if (scm("where the image will be", SCM_64 | SCM_SIP | SCM_PAS_MEM_SETUP, SCM_THREE_VALUES, PAS_GPU, ZAP_MEMORY, 0x1000,
+		    &answer) != 0 || answer != 0) {
+			step_say("TrustZone does not take the place (%#llx)\n", answer);
+			if (attempt == 0) {
+				continue;
+			}
+			if (adreno_profile != NULL && adreno_profile->zap_must_authenticate) {
+				printf("adreno: %s: zap memory setup not confirmed; GPU startup stops\n", adreno_profile->board);
+				return false;
+			}
+			printf("adreno: using the zap shader presumed to remain from before\n");
+			adreno_is.zap_loaded = true;
+			return true;
+		}
+		/* (the memory is looked at only now: TrustZone has just said that it is not its own) */
+		memory = (volatile uint8_t *)ml_io_map_wcomb(ZAP_MEMORY, ZAP_MEMORY_SIZE);
+		step_say("the reserved memory begins %02x %02x %02x %02x, the zap shader %02x %02x %02x %02x\n", memory[0], memory[1],
+		    memory[2], memory[3], size > 0 ? segment[0] : 0, size > 1 ? segment[1] : 0, size > 2 ? segment[2] : 0,
+		    size > 3 ? segment[3] : 0);     /* (a file of fewer than four bytes: not read past) */
+		step_say("about to write %llu bytes at %#llx\n", size, ZAP_MEMORY);
+		step_did("wrote the zap shader into memory at %#llx", ZAP_MEMORY);
+		hold(true);
+		for (uint64_t i = 0; i < 0x1000; i++) {
+			memory[i] = i < size ? segment[i] : 0;
+		}
+		darwin_barrier();
+		if (scm("to authenticate the zap shader and run it", SCM_64 | SCM_SIP | SCM_PAS_AUTH_AND_RESET, SCM_ONE_VALUE, PAS_GPU, 0,
+		    0, &answer) != 0 || answer != 0) {
+			step_say("TrustZone does not authenticate the zap shader (%#llx)\n", answer);
+			if (attempt == 0) {
+				continue;
+			}
 			return false;
 		}
-		printf("adreno: using the zap shader presumed to remain from before\n");
+		step_say("TRUSTZONE HAS AUTHENTICATED AND STARTED THE ZAP SHADER\n");
 		adreno_is.zap_loaded = true;
 		return true;
 	}
-	if (scm("where the image will be", SCM_64 | SCM_SIP | SCM_PAS_MEM_SETUP, SCM_THREE_VALUES, PAS_GPU, ZAP_MEMORY, 0x1000,
-	    &answer) != 0 || answer != 0) {
-		step_say("TrustZone does not take the place (%#llx)\n", answer);
-		if (adreno_profile != NULL && adreno_profile->zap_must_authenticate) {
-			printf("adreno: %s: zap memory setup not confirmed; GPU startup stops\n", adreno_profile->board);
-			return false;
-		}
-		printf("adreno: using the zap shader presumed to remain from before\n");
-		adreno_is.zap_loaded = true;
-		return true;
-	}
-	/* (the memory is looked at only now: TrustZone has just said that it is not its own) */
-	memory = (volatile uint8_t *)ml_io_map_wcomb(ZAP_MEMORY, ZAP_MEMORY_SIZE);
-	step_say("the reserved memory begins %02x %02x %02x %02x, the zap shader %02x %02x %02x %02x\n", memory[0], memory[1],
-	    memory[2], memory[3], size > 0 ? segment[0] : 0, size > 1 ? segment[1] : 0, size > 2 ? segment[2] : 0,
-	    size > 3 ? segment[3] : 0);     /* (a file of fewer than four bytes: not read past) */
-	step_say("about to write %llu bytes at %#llx\n", size, ZAP_MEMORY);
-	step_did("wrote the zap shader into memory at %#llx", ZAP_MEMORY);
-	hold(true);
-	for (uint64_t i = 0; i < 0x1000; i++) {
-		memory[i] = i < size ? segment[i] : 0;
-	}
-	darwin_barrier();
-	if (scm("to authenticate the zap shader and run it", SCM_64 | SCM_SIP | SCM_PAS_AUTH_AND_RESET, SCM_ONE_VALUE, PAS_GPU, 0,
-	    0, &answer) != 0 || answer != 0) {
-		step_say("TrustZone does not authenticate the zap shader (%#llx)\n", answer);
-		return false;
-	}
-	step_say("TRUSTZONE HAS AUTHENTICATED AND STARTED THE ZAP SHADER\n");
-	adreno_is.zap_loaded = true;
-	return true;
+	return false;
 }

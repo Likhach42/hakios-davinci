@@ -143,6 +143,7 @@ struct darwin_board {
 	/* the Adreno's blocks (soc: adreno { }); what differs from one phone to the next is gpu { } below */
 	struct {
 		uint32_t gpu, gmu, gpucc, cx_misc, rscc, smmu, pdc;
+		uint32_t pdc_seq;               /* the PDC sequencer's program memory; 0: not given (AOP programs it) */
 		uint32_t qfprom;                /* the fuses, where the speed and gaming bins are */
 		uint32_t tsens;                 /* the TSENS controller with the GPU's two sensors; 0: not read */
 	} adreno;
@@ -150,7 +151,9 @@ struct darwin_board {
 	/* the GPU (board: gpu { }) */
 	struct {
 		const char *model;              /* "Adreno 642" */
-		const char *firmware;           /* the small image's directory with a660_gmu.bin, a660_sqe.fw, a660_zap.* */
+		const char *firmware;           /* the small image's directory with the GPU's firmware */
+		const char *gmu_firmware, *sqe_firmware;        /* file names in it; a660_gmu.bin, a660_sqe.fw if empty */
+		const char *zap_mdt, *zap_b02;  /* the zap shader's header and its segment; a660_zap.mdt/.b02 if empty */
 		const char *alt_model;          /* what the parts with the speed bins alt_bins are sold as; NULL: none */
 		uint32_t alt_bins[2];
 		uint32_t chip_id, gmem_bytes;
@@ -158,10 +161,15 @@ struct darwin_board {
 		uint32_t speed_fuse, gaming_fuse;       /* where in the fuses the speed and gaming bins are */
 		uint32_t highest_bank_bit;
 		uint32_t gcc_debug_gpucc;       /* the GPU clock controller's place in GCC's debug multiplexer */
-		uint32_t zap_memory;            /* the 8 KB the phone keeps for the zap shader; 0: not said (adreno_profile.h) */
+		uint32_t zap_memory, zap_memory_size;   /* the zap shader's reserved memory */
+		uint32_t smmu_size;             /* how long the GPU's SMMU's registers are */
+		uint32_t smmu_stream_mask;      /* the second cell of the GPU's iommus */
 		uint8_t zap_must_authenticate;  /* stop when TrustZone does not confirm the zap shader */
+		uint8_t legacy_gmu;             /* A6xx gen1 GMU: raw firmware, legacy HFI, OOB, PDC/RSC setup */
+		uint8_t sm7150_clocks;          /* SM7150's GCC/GPUCC offsets and debug registers */
+		uint8_t no_lpac;                /* no low-priority command processor (stream 1) */
 		uint8_t speed_count, default_speed;     /* how many of speeds_khz; the one to run at, counted from 1 */
-		uint32_t speeds_khz[6], speed_levels[6];        /* the core clock's steps and their supply levels */
+		uint32_t speeds_khz[10], speed_levels[10];      /* the core clock's steps and their supply levels */
 		uint8_t speed_bin_count;        /* 0: every part may run at every step */
 		struct {
 			uint16_t bin;

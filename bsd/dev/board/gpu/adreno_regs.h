@@ -7,12 +7,12 @@
 
 /* ---- the global clock controller (gcc-sc7280.c), as far as the GPU hangs on it ---- */
 
-#define GCC_PLL_VOTE            0x52000         /* bit 15: gcc_gpu_gpll0_clk_src (600 MHz), bit 16: ..._div_clk_src (300 MHz) */
+#define GCC_PLL_VOTE            (adreno_sm7150_clocks() ? 0x52004u : 0x52000u)         /* bit 15: gcc_gpu_gpll0_clk_src (600 MHz), bit 16: ..._div_clk_src (300 MHz) */
 #define GCC_PLL_VOTE_GPU_DIV    (1u << 16)
 #define GCC_GPU_CFG_AHB_CBCR    0x71004
 #define GCC_GPU_MEMNOC_GFX_CBCR 0x7100c
 #define GCC_GPU_SNOC_DVM_GFX_CBCR 0x71018
-#define GCC_DDRSS_GPU_AXI_CBCR  0x71154
+#define GCC_DDRSS_GPU_AXI_CBCR  (adreno_sm7150_clocks() ? 0x4452cu : 0x71154u)
 #define CBCR_ENABLE             (1u << 0)       /* a clock's control register: on */
 #define CBCR_OFF                (1u << 31)      /* ... and whether it is in fact off */
 
@@ -26,6 +26,9 @@
 #define GPUCC_GX_GMU_CBCR       0x1064
 #define GPUCC_CX_GDSCR          0x106c          /* dt: gpu_cx_gdsc */
 #define GPUCC_AHB_CBCR          0x1078          /* gpu_cc_ahb_clk: the register bus inside the GPU block */
+#define GPUCC_CRC_AHB_CBCR      0x107c          /* SM7150: gpu_cc_crc_ahb_clk */
+#define GPUCC_CX_APB_CBCR       0x1088          /* SM7150: gpu_cc_cx_apb_clk */
+#define GPUCC_CX_SNOC_DVM_CBCR  0x108c          /* SM7150: gpu_cc_cx_snoc_dvm_clk */
 #define GPUCC_CX_GMU_CBCR       0x1098          /* gpu_cc_cx_gmu_clk: the GMU */
 #define GPUCC_CXO_CBCR          0x109c          /* gpu_cc_cxo_clk: the crystal, for the GMU's timers */
 #define GPUCC_GMU_RCGR          0x1120          /* gpu_cc_gmu_clk_src: +0 command, +4 source and divider */
@@ -34,7 +37,7 @@
 #define GPUCC_HUB_RCGR          0x117c          /* gpu_cc_hub_clk_src */
 #define GPUCC_HUB_CX_INT_CBCR   0x1204          /* gpu_cc_hub_cx_int_clk */
 #define GPUCC_CX_HW_CTRL        0x1540          /* dt: gpu_cx_hw_ctrl: bit 31 is where the vendor's driver sees CX come on */
-#define GPUCC_GX_DOMAIN_MISC    0x158c          /* dt: gpu_gx_domain_addr */
+#define GPUCC_GX_DOMAIN_MISC    (adreno_sm7150_clocks() ? 0x1508u : 0x158cu) /* dt: gpu_gx_domain_addr */
 #define GPUCC_SMMU_VOTE_CBCR    0x5000          /* gpu_cc_hlos1_vote_gpu_smmu_clk: our vote for the SMMU's clock */
 
 #define GDSC_SW_COLLAPSE        (1u << 0)       /* a power switch's control register (gdsc.c): off, by software */
@@ -49,15 +52,15 @@
 
 /* ---- the frequency counter, and what it can be pointed at (the vendor's kernel is the only source) ---- */
 
-#define GCC_DEBUG_MUX           0x62000         /* [9:0] which clock goes to the counter */
+#define GCC_DEBUG_MUX           (adreno_sm7150_clocks() ? 0x62008u : 0x62000u) /* [9:0] which clock goes to the counter */
 #define GCC_DEBUG_MUX_GPUCC     (adreno_profile ? adreno_profile->gcc_debug_gpucc : 0x146)
-#define GCC_DEBUG_DIV           0x62004         /* [3:0] divider - 1; both controllers divide by 2 */
-#define GCC_DEBUG_CBCR          0x62008
-#define GCC_XO_DIV4_CBCR        0x6200c         /* the counter's time base: the crystal / 4, 4.8 MHz */
-#define GCC_MEASURE_CTL         0x62038         /* [19:0] how many ticks of the time base to count for */
+#define GCC_DEBUG_DIV           (adreno_sm7150_clocks() ? 0x62000u : 0x62004u) /* [3:0] divider - 1 */
+#define GCC_DEBUG_CBCR          (adreno_sm7150_clocks() ? 0x62004u : 0x62008u)
+#define GCC_XO_DIV4_CBCR        (adreno_sm7150_clocks() ? 0x43008u : 0x6200cu) /* the counter's time base: crystal / 4, 4.8 MHz */
+#define GCC_MEASURE_CTL         (adreno_sm7150_clocks() ? 0x62024u : 0x62038u) /* [19:0] ticks of the time base to count */
 #define MEASURE_RUN             (1u << 20)
 #define MEASURE_CLEAR           (1u << 21)
-#define GCC_MEASURE_STATUS      0x6203c         /* [24:0] the count */
+#define GCC_MEASURE_STATUS      (adreno_sm7150_clocks() ? 0x62028u : 0x6203cu) /* [24:0] the count */
 #define MEASURE_DONE            (1u << 25)
 #define MEASURE_BRIEF           0x1000          /* ticks: a millisecond */
 #define MEASURE_FULL            0x20000         /* 27 ms */
@@ -65,15 +68,34 @@
 #define GPUCC_DEBUG_DIV         0x10fc
 #define GPUCC_DEBUG_CBCR        0x1100
 #define GPUCC_DEBUG_MUX         0x1568          /* [7:0] which of the GPU's clocks */
-#define GPUCC_DEBUG_CXO_AON     0x0b
-#define GPUCC_DEBUG_GX_GFX3D    0x0d            /* the 3D core's own clock */
-#define GPUCC_DEBUG_GX_GMU      0x11
-#define GPUCC_DEBUG_AHB         0x12
-#define GPUCC_DEBUG_CX_GMU      0x1a
-#define GPUCC_DEBUG_CXO         0x1b
-#define GPUCC_DEBUG_HUB_CX_INT  0x1c
-#define GPUCC_DEBUG_CB          0x26
-#define GPUCC_DEBUG_HUB_AON     0x27
+enum {
+	GPUCC_DEBUG_SEL_CXO_AON, GPUCC_DEBUG_SEL_GX_GFX3D, GPUCC_DEBUG_SEL_GX_GMU, GPUCC_DEBUG_SEL_AHB,
+	GPUCC_DEBUG_SEL_CX_GMU, GPUCC_DEBUG_SEL_CXO, GPUCC_DEBUG_SEL_HUB_CX_INT, GPUCC_DEBUG_SEL_CB,
+	GPUCC_DEBUG_SEL_HUB_AON, GPUCC_DEBUG_SEL_CRC_AHB, GPUCC_DEBUG_SEL_CX_APB, GPUCC_DEBUG_SEL_CX_SNOC,
+};
+static inline uint32_t
+GPUCC_DEBUG_SELECT(unsigned which)
+{
+	static const uint8_t yupik[] = { 0x0b, 0x0d, 0x11, 0x12, 0x1a, 0x1b, 0x1c, 0x26, 0x27, 0, 0, 0 };
+	static const uint8_t sm7150[] = { 0x0b, 0x0c, 0x10, 0x11, 0x19, 0x0a, 0, 0, 0, 0x12, 0x15, 0x16 };
+
+	if (which >= sizeof(sm7150)) {
+		return 0;
+	}
+	return adreno_sm7150_clocks() ? sm7150[which] : yupik[which];
+}
+#define GPUCC_DEBUG_CXO_AON     GPUCC_DEBUG_SELECT(GPUCC_DEBUG_SEL_CXO_AON)
+#define GPUCC_DEBUG_GX_GFX3D    GPUCC_DEBUG_SELECT(GPUCC_DEBUG_SEL_GX_GFX3D)    /* the 3D core's own clock */
+#define GPUCC_DEBUG_GX_GMU      GPUCC_DEBUG_SELECT(GPUCC_DEBUG_SEL_GX_GMU)
+#define GPUCC_DEBUG_AHB         GPUCC_DEBUG_SELECT(GPUCC_DEBUG_SEL_AHB)
+#define GPUCC_DEBUG_CX_GMU      GPUCC_DEBUG_SELECT(GPUCC_DEBUG_SEL_CX_GMU)
+#define GPUCC_DEBUG_CXO         GPUCC_DEBUG_SELECT(GPUCC_DEBUG_SEL_CXO)
+#define GPUCC_DEBUG_HUB_CX_INT  GPUCC_DEBUG_SELECT(GPUCC_DEBUG_SEL_HUB_CX_INT)
+#define GPUCC_DEBUG_CB          GPUCC_DEBUG_SELECT(GPUCC_DEBUG_SEL_CB)
+#define GPUCC_DEBUG_HUB_AON     GPUCC_DEBUG_SELECT(GPUCC_DEBUG_SEL_HUB_AON)
+#define GPUCC_DEBUG_CRC_AHB     GPUCC_DEBUG_SELECT(GPUCC_DEBUG_SEL_CRC_AHB)
+#define GPUCC_DEBUG_CX_APB      GPUCC_DEBUG_SELECT(GPUCC_DEBUG_SEL_CX_APB)
+#define GPUCC_DEBUG_CX_SNOC     GPUCC_DEBUG_SELECT(GPUCC_DEBUG_SEL_CX_SNOC)
 
 /* ---- the GMU (a6xx_gmu.xml) ---- */
 
@@ -102,6 +124,16 @@
 #define GMU_DCACHE_CONFIG       GMU_WORD(0x4c01)
 #define GMU_SYS_BUS_CONFIG      GMU_WORD(0x4c0f)
 #define GMU_PWR_COL_INTER_FRAME_CTRL GMU_WORD(0x50c0)
+#define GMU_PWR_COL_INTER_FRAME_HYST GMU_WORD(0x50c1)   /* legacy IFPC/SPTP hysteresis */
+#define GMU_PWR_COL_SPTPRAC_HYST GMU_WORD(0x50c2)
+#define GMU_BOOT_SLUMBER_OPTION GMU_WORD(0x23f8)        /* legacy: 0 boot, 1 slumber */
+#define GMU_GX_VOTE_IDX         GMU_WORD(0x23f9)
+#define GMU_MX_VOTE_IDX         GMU_WORD(0x23fa)
+#define GMU_DCVS_ACK_OPTION     GMU_WORD(0x23fc)
+#define GMU_DCVS_PERF_SETTING   GMU_WORD(0x23fd)
+#define GMU_DCVS_BW_SETTING     GMU_WORD(0x23fe)
+#define GMU_DCVS_RETURN         GMU_WORD(0x23ff)
+#define GMU_CX_GMU_POWER_COUNTER_ENABLE GMU_WORD(0x5040)
 #define GMU_RPMH_CTRL           GMU_WORD(0x50e8)
 #define GMU_RPMH_CTRL_ALL       0xf11           /* the RPMh interface, and every vote the firmware may cast */
 #define GMU_CX_FAL_INTF         GMU_WORD(0x50f0)
@@ -120,7 +152,15 @@
 #define GMU_AHB_FENCE_RANGE_0   GMU_WORD(0x9311)
 #define GMU_PWR_COL_KEEPALIVE   GMU_WORD(0x50c3)        /* a6xx_gmu.xml; 1: the GMU keeps the core powered, whatever it makes of it */
 #define GMU_AHB_FENCE_STATUS_CLR GMU_WORD(0x9314)       /* the bits of ahb_fence_status written here are forgotten */
-#define GMU_CHIP                (adreno_profile ? adreno642_gmu_chip_id(adreno_profile->chip_id) : 0x06035000)
+static inline uint32_t
+adreno_gmu_chip_id(uint32_t chip)
+{
+	if (adreno_legacy_gmu()) {
+		return (chip & 0xffff0000u) | ((chip >> 8 & 0xfu) << 12) | ((chip & 0xfu) << 8);
+	}
+	return adreno642_gmu_chip_id(chip);
+}
+#define GMU_CHIP                (adreno_profile ? adreno_gmu_chip_id(adreno_profile->chip_id) : 0x06035000)
 #define GMU_STARTED_MASK        0x1ff           /* of fw_init_result, for firmware newer than core 0x20010004 */
 #define GMU_STARTED             0x100
 #define GMU_FAILED              0xe00
@@ -149,6 +189,20 @@
 
 #define PDC_GPU_ENABLE          (4 * 0x1140)
 #define PDC_GPU_SEQ_START_ADDR  (4 * 0x1148)
+#define PDC_GPU_TCS1_CONTROL    (4 * 0x1572)
+#define PDC_GPU_TCS1_CMD_ENABLE_BANK (4 * 0x1573)
+#define PDC_GPU_TCS1_CMD_WAIT_FOR_CMPL_BANK (4 * 0x1574)
+#define PDC_GPU_TCS1_CMD0_MSGID (4 * 0x1575)
+#define PDC_GPU_TCS1_CMD0_ADDR  (4 * 0x1576)
+#define PDC_GPU_TCS1_CMD0_DATA  (4 * 0x1577)
+#define PDC_GPU_TCS3_CONTROL    (4 * 0x15d6)
+#define PDC_GPU_TCS3_CMD_ENABLE_BANK (4 * 0x15d7)
+#define PDC_GPU_TCS3_CMD_WAIT_FOR_CMPL_BANK (4 * 0x15d8)
+#define PDC_GPU_TCS3_CMD0_MSGID (4 * 0x15d9)
+#define PDC_GPU_TCS3_CMD0_ADDR  (4 * 0x15da)
+#define PDC_GPU_TCS3_CMD0_DATA  (4 * 0x15db)
+#define PDC_GPU_SEQ_MEM_0       (4 * 0x0000)
+#define PDC_CMD_BYTES           (4 * 4)
 #define RSCC_PDC_SEQ_START_ADDR (4 * 0x008)
 #define RSCC_PDC_MATCH_VALUE_LO (4 * 0x009)
 #define RSCC_PDC_MATCH_VALUE_HI (4 * 0x00a)
@@ -167,6 +221,7 @@
 #define GMU_CORE_GRANTED        (1u << 31)      /* of gmu2host_intr_info */
 
 #define GBIF_QSB_SIDE0          (4 * 0x03)      /* of the bus interface (step 6) */
+#define RBBM_VBIF_CLIENT_QOS_CNTL GPU_WORD(0x0010)
 #define RBBM_GBIF_CLIENT_QOS_CNTL GPU_WORD(0x0011)
 #define RBBM_GBIF_HALT          GPU_WORD(0x0016)
 #define RBBM_GBIF_HALT_ACK      GPU_WORD(0x0017)
@@ -192,6 +247,8 @@
 #define UCHE_WRITE_RANGE_MAX    GPU_WORD(0x0e05)
 #define UCHE_WRITE_THRU_BASE    GPU_WORD(0x0e07)
 #define UCHE_TRAP_BASE          GPU_WORD(0x0e09)
+#define UCHE_GMEM_RANGE_MIN     GPU_WORD(0x0e0b)
+#define UCHE_GMEM_RANGE_MAX     GPU_WORD(0x0e0d)
 #define UCHE_CACHE_WAYS         GPU_WORD(0x0e17)
 #define UCHE_FILTER_CNTL        GPU_WORD(0x0e18)
 #define UCHE_CLIENT_PF          GPU_WORD(0x0e19)

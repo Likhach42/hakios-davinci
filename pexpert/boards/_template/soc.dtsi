@@ -182,6 +182,7 @@
 		rscc = <0x03de0000>;            // qcom,kgsl-3d0, reg "rscc"
 		smmu = <0x03da0000>;            // the GPU's SMMU (kgsl-smmu)
 		pdc = <0x0b290000>;             // qcom,gmu, reg "kgsl_gmu_pdc_cfg"
+		pdc-seq = <0x00000000>;         // optional: the legacy (A6xx gen1) PDC sequencer program memory, kgsl_gmu_pdc_seq
 		qfprom = <0x00780000>;          // the fuses (qfprom), where the board's gpu { } speed-fuse and gaming-fuse are
 		tsens = <0x0c265000>;           // optional: the TSENS controller with the GPU's sensors, read once a minute
 	};
