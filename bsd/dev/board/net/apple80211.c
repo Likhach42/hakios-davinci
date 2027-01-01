@@ -52,6 +52,7 @@
 #include <sys/systm.h>
 
 #include "log.h"
+#include "awdl.h"
 
 #define SIOCSA80211             0x802869c8u     /* _IOW('i', 200, struct apple80211req) */
 #define SIOCGA80211             0xc02869c9u     /* _IOWR('i', 201, struct apple80211req) */
@@ -215,6 +216,7 @@ struct join_asked {
 
 #define CIPHER_PMK              6
 #define CIPHER_PASSPHRASE       10
+#define AUTH_WPA3_SAE           0x1000u
 
 /*
  * The kind of authentication a join asks for (auth_upper), a bit each. 2 and 8 are WPA and WPA2 with a passphrase
@@ -230,7 +232,6 @@ static const struct {
 	uint32_t bits;
 	const char *name, *why;
 } auth_unbuilt[] = {
-	{ 0x1000, "WPA3 Personal (SAE)", "the radio's firmware leaves SAE's exchange to the host, and the station has none" },
 	{ 0x0400, "WPA2 with a passphrase and SHA-256 (PSK-SHA256)", "the station's handshake is HMAC-SHA1's alone, and the "
 	  "protected management frames this kind comes with are not done" },
 	{ 0x1 | 0x4 | 0x80 | 0x800 | 0x4000 | 0x8000, "an enterprise network (802.1X)", "the station has no EAP" },
@@ -492,18 +493,22 @@ get(struct apple80211req *request)
 	}
 	case 12: {
 		/*
-		 * What the card can do, a bit each (apple80211_var.h: APPLE80211_CAP_*): the 13 bytes are the
-		 * bits alone, from the first (the framework hands in a buffer that begins after the old
-		 * header's version word). AES, AES-CCM, power management, short slot and preamble, WPA2, WME,
-		 * short guard interval at 20 MHz. Read wrong, the framework sees no WPA2 and builds no join
-		 * for a WPA2 network ("Unable to join"). Not 52 (protected management frames) nor 75 (SAE): the
-		 * station does neither, and with them Darwin would build joins of the kinds set_join() refuses.
+		 * What the card can do, a bit each (apple80211_var.h: APPLE80211_CAP_*): the bits alone,
+		 * from the first (the framework hands in a buffer that begins after the old header's version
+		 * word). Darwin 26/27 asks for 23 bytes; return that whole extent, zero-padded, or the
+		 * framework's interface discovery is left incomplete. Protected management frames (52) and
+		 * WPA3 Personal (SAE, 75), and AWDL (32) when awdl0 is up.
 		 */
-		uint8_t bits[13] = { 0 };
+		uint8_t bits[64] = { 0 };
 		static const uint8_t has[] = { 2, 3, 6, 9, 10, 14, 17, 19 };
 
 		for (unsigned i = 0; i < sizeof(has); i++) {
 			bits[has[i] / 8] |= (uint8_t)(1u << (has[i] % 8));
+		}
+		bits[6] |= 0x10;
+		bits[9] |= 8;
+		if (darwin_awdl_up()) {
+			bits[32 / 8] |= 1u;     /* APPLE80211_CAP_AWDL / AirLink */
 		}
 		return give(request, bits, sizeof(bits));
 	}
@@ -901,10 +906,15 @@ set_join(const struct apple80211req *request, char *said, size_t said_size)
 	if (asked->key_length == 0) {
 		what->security = DARWIN_STA_OPEN;
 	} else if (asked->key_cipher == CIPHER_PASSPHRASE && asked->key_length >= 8 && asked->key_length <= 63) {
-		what->security = DARWIN_STA_WPA2_PSK;
+		what->security = (asked->auth_upper & AUTH_WPA3_SAE) != 0 ? DARWIN_STA_WPA3_SAE : DARWIN_STA_WPA2_PSK;
 		what->passphrase_length = (uint8_t)asked->key_length;
 		memcpy(what->passphrase, asked->key, asked->key_length);
 	} else if (asked->key_cipher == CIPHER_PMK && asked->key_length == sizeof(what->pmk)) {
+		if ((asked->auth_upper & AUTH_WPA3_SAE) != 0) {
+			darwin_say("apple80211: A JOIN OF WPA3 WITH A 32-BYTE PMK IS REFUSED: SAE needs the passphrase\n");
+			error = EINVAL;
+			goto out;
+		}
 		what->security = DARWIN_STA_WPA2_PSK;
 		memcpy(what->pmk, asked->key, sizeof(what->pmk));
 	} else {

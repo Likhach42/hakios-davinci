@@ -33,13 +33,25 @@
  * as IO80211Family and IONetworkingFamily name theirs; none has anything but properties.
  */
 
+#include <IOKit/IOBufferMemoryDescriptor.h>
+#include <IOKit/IOKitKeys.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOService.h>
 #include <IOKit/IOUserClient.h>
 #include <libkern/c++/OSData.h>
 #include <libkern/c++/OSNumber.h>
+#include <libkern/libkern.h>
+#include <kern/clock.h>
 #include <sys/board/services.h>
+
+extern "C" void DarwinWLANStart(const char * interface, const uint8_t * address);
+extern "C" void DarwinWLANAwdlStart(const char * interface, const uint8_t * address);
+class IO80211Controller;
+static IO80211Controller *gDarwinController;
+static uint8_t gDarwinAwdlMAC[6];
+static bool gDarwinAwdlPending;
+static bool gDarwinAwdlPublished;
 
 class IONetworkController : public IOService
 {
@@ -79,6 +91,203 @@ public:
 };
 
 OSDefineMetaClassAndStructors(DarwinWLAN, IONetworkInterface);
+
+class IO80211P2PInterface : public IONetworkInterface
+{
+	OSDeclareDefaultStructors(IO80211P2PInterface);
+};
+
+OSDefineMetaClassAndStructors(IO80211P2PInterface, IONetworkInterface);
+
+struct DarwinAwdlEvent {
+	uint32_t marker;
+	uint16_t flags, sequence;
+	uint64_t seconds, microseconds;
+	uint16_t length, padding;
+	uint32_t code;
+	char name[16];
+};
+
+struct DarwinAwdlAction {
+	uint8_t source[6], bssid[6];
+	uint32_t version, channel, channelFlags;
+	uint32_t flags, dwell, lifetime, token, rate;
+	int32_t rssi;
+	uint32_t macTime, reserved;
+	uint64_t tsf;
+	int32_t hasChain, chain;
+};
+
+class DarwinAwdlClient : public IOUserClient
+{
+	OSDeclareDefaultStructors(DarwinAwdlClient);
+	enum { capacity = 65536 };
+	IOBufferMemoryDescriptor *ring;
+	IOBufferMemoryDescriptor *state;
+	OSAsyncReference64 notify;
+	uint32_t writeOffset;
+	uint16_t sequence;
+	bool listening;
+	DarwinAwdlClient *next;
+	void halt();
+	IOReturn initialize();
+public:
+	virtual bool initWithTask(task_t, void *, UInt32, OSDictionary *) APPLE_KEXT_OVERRIDE;
+	virtual IOReturn externalMethod(uint32_t, IOExternalMethodArguments *, IOExternalMethodDispatch *,
+	    OSObject *, void *) APPLE_KEXT_OVERRIDE;
+	virtual IOReturn clientMemoryForType(UInt32, IOOptionBits *, IOMemoryDescriptor **) APPLE_KEXT_OVERRIDE;
+	virtual IOReturn clientClose() APPLE_KEXT_OVERRIDE;
+	virtual void free() APPLE_KEXT_OVERRIDE;
+};
+
+OSDefineMetaClassAndStructors(DarwinAwdlClient, IOUserClient);
+static IOLock *gDarwinAwdlEventLock;
+static DarwinAwdlClient *gDarwinAwdlListeners;
+
+bool
+DarwinAwdlClient::initWithTask(task_t task, void *security, UInt32 type, OSDictionary *properties)
+{
+	if (type || !IOUserClient::initWithTask(task, security, type, properties)) {
+		return false;
+	}
+	return setProperty(kIOUserClientEntitlementsKey, "com.apple.wifi_awdl.event_monitor") &&
+	       setProperty(kIOUserClientDefaultLockingSetPropertiesKey, true) &&
+	       setProperty(kIOUserClientDefaultLockingKey, true) &&
+	       setProperty(kIOUserClientDefaultLockingSingleThreadExternalMethodKey, true);
+}
+
+IOReturn
+DarwinAwdlClient::initialize()
+{
+	const IOOptionBits options = (IOOptionBits)kIODirectionInOut | (IOOptionBits)kIOMemoryKernelUserShared;
+
+	if (listening) {
+		return kIOReturnBusy;
+	}
+	if (ring == NULL) {
+		ring = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, options, capacity, page_size);
+	}
+	if (state == NULL) {
+		state = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, options, page_size, page_size);
+	}
+	if (ring == NULL || state == NULL) {
+		return kIOReturnNoMemory;
+	}
+	bzero(ring->getBytesNoCopy(), capacity);
+	bzero(state->getBytesNoCopy(), page_size);
+	writeOffset = sequence = 0;
+	return kIOReturnSuccess;
+}
+
+void
+DarwinAwdlClient::halt()
+{
+	if (gDarwinAwdlEventLock == NULL) {
+		return;
+	}
+	IOLockLock(gDarwinAwdlEventLock);
+	if (listening) {
+		DarwinAwdlClient **p = &gDarwinAwdlListeners;
+		while (*p != NULL && *p != this) {
+			p = &(*p)->next;
+		}
+		if (*p == this) {
+			*p = next;
+		}
+		listening = false;
+		next = NULL;
+		releaseAsyncReference64(notify);
+		bzero(notify, sizeof(notify));
+	}
+	IOLockUnlock(gDarwinAwdlEventLock);
+}
+
+IOReturn
+DarwinAwdlClient::clientClose()
+{
+	halt();
+	terminate();
+	return kIOReturnSuccess;
+}
+
+void
+DarwinAwdlClient::free()
+{
+	halt();
+	OSSafeReleaseNULL(state);
+	OSSafeReleaseNULL(ring);
+	IOUserClient::free();
+}
+
+IOReturn
+DarwinAwdlClient::clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory)
+{
+	if (ring == NULL || state == NULL || (type != 1 && type != 2)) {
+		return kIOReturnBadArgument;
+	}
+	*options = type == 1 ? kIOMapReadOnly : 0;
+	*memory = type == 1 ? ring : state;
+	(*memory)->retain();
+	return kIOReturnSuccess;
+}
+
+IOReturn
+DarwinAwdlClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args, IOExternalMethodDispatch *,
+    OSObject *, void *)
+{
+	switch (selector) {
+	case 0: {
+		uint32_t command = 0, request = 0;
+		IOMemoryDescriptor *input = args->structureInputDescriptor;
+		if (input == NULL || input->getLength() != 0x3c30 || input->prepare() != kIOReturnSuccess) {
+			return kIOReturnBadArgument;
+		}
+		bool read = input->readBytes(0, &command, 4) == 4 && input->readBytes(0x3c18, &request, 4) == 4;
+		input->complete();
+		if (!read || command != 0xc02869c9 || request != 43) {
+			return kIOReturnUnsupported;
+		}
+		static const char version[] = "hakios: ath10k for the WCN3998";
+		if (args->structureOutput == NULL || args->structureOutputSize < sizeof(version)) {
+			return kIOReturnNoSpace;
+		}
+		memcpy(args->structureOutput, version, sizeof(version));
+		args->structureOutputSize = sizeof(version);
+		return kIOReturnSuccess;
+	}
+	case 1:
+	case 5:
+	case 7:
+		if (args->structureOutput == NULL || args->structureOutputSize == 0) {
+			return kIOReturnBadArgument;
+		}
+		*(uint8_t *)args->structureOutput = selector == 5;
+		args->structureOutputSize = 1;
+		return kIOReturnSuccess;
+	case 2:
+		if (state == NULL || ring == NULL || args->asyncWakePort == MACH_PORT_NULL || args->asyncReference == NULL ||
+		    args->asyncReferenceCount < 3 || args->asyncReferenceCount > kOSAsyncRef64Count) {
+			return kIOReturnBadArgument;
+		}
+		halt();
+		IOLockLock(gDarwinAwdlEventLock);
+		memcpy(notify, args->asyncReference, args->asyncReferenceCount * sizeof(notify[0]));
+		next = gDarwinAwdlListeners;
+		gDarwinAwdlListeners = this;
+		listening = true;
+		IOLockUnlock(gDarwinAwdlEventLock);
+		IOLog("DarwinWLAN: awdl0 event listener registered\n");
+		return kIOReturnSuccess;
+	case 3:
+		return initialize();
+	case 4:
+		halt();
+		return kIOReturnSuccess;
+	default:
+		return kIOReturnUnsupported;
+	}
+}
+
 
 /* There is none (see the top); that somebody asked shows that the service was found. */
 IOReturn
@@ -152,6 +361,8 @@ DarwinWLANStart(const char * interface, const uint8_t * address)
 	controller->setProperty("IOBuiltin", true);
 	OSSafeReleaseNULL(match);
 	controller = (IO80211Controller *) publish(controller, node != NULL ? node : platform, "DarwinWLANController");
+	gDarwinController = controller;
+	controller->retain();
 	OSSafeReleaseNULL(node);
 	if (controller == NULL) {
 		wlan->release();
@@ -184,4 +395,51 @@ DarwinWLANStart(const char * interface, const uint8_t * address)
 		wlan->release();
 	}
 	controller->release();
+	if (gDarwinAwdlPending) {
+		gDarwinAwdlPending = false;
+		DarwinWLANAwdlStart("awdl0", gDarwinAwdlMAC);
+	}
+}
+/* Publish awdl0 as an AirLink virtual interface under the same IO80211Controller. */
+extern "C" void
+DarwinWLANAwdlStart(const char * interface, const uint8_t * address)
+{
+	IO80211P2PInterface *peer;
+	OSData * mac;
+
+	if (interface == NULL || address == NULL || strcmp(interface, "awdl0") != 0) {
+		return;
+	}
+	if (gDarwinController == NULL) {
+		memcpy(gDarwinAwdlMAC, address, 6);
+		gDarwinAwdlPending = true;
+		return;
+	}
+	if (gDarwinAwdlPublished) {
+		return;
+	}
+	if (gDarwinAwdlEventLock == NULL) {
+		gDarwinAwdlEventLock = IOLockAlloc();
+	}
+	peer = OSTypeAlloc(IO80211P2PInterface);
+	if (peer == NULL || !peer->init()) {
+		OSSafeReleaseNULL(peer);
+		return;
+	}
+	peer->setProperty("IOInterfaceName", interface);
+	peer->setProperty("BSD Name", interface);
+	peer->setProperty("IOInterfaceNamePrefix", "awdl");
+	peer->setProperty("IOInterfaceUnit", 0ULL, 32);
+	peer->setProperty("IOInterfaceType", 6ULL, 32);
+	peer->setProperty("IOBuiltin", true);
+	peer->setProperty("IO80211VirtualInterfaceRole", "AirLink");
+	peer->setProperty("IOUserClientClass", "DarwinAwdlClient");
+	if ((mac = OSData::withBytes(address, 6)) != NULL) {
+		peer->setProperty("IOMACAddress", mac);
+		mac->release();
+	}
+	if (publish(peer, gDarwinController, "DarwinAWDL") != NULL) {
+		gDarwinAwdlPublished = true;
+	}
+	peer->release();
 }

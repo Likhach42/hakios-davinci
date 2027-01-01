@@ -108,6 +108,8 @@ printed_has(const char *text)
 #define set apple80211_set
 #define printf driver_printf
 #include "board/apple80211.c"
+
+bool darwin_awdl_up(void) { return false; }
 #undef get
 #undef set
 #undef printf
@@ -125,7 +127,7 @@ request(bool is_set, int32_t type, void *buffer, uint32_t length, struct apple80
 {
 	struct apple80211req request = { .req_if_name = "en0", .req_type = type, .req_len = length,
 		                         .req_data = (user_addr_t)(uintptr_t)buffer };
-	int error = darwin_apple80211_ioctl(is_set ? SIOCSA80211 : SIOCGA80211, &request);
+	int error = darwin_apple80211_ioctl(is_set ? SIOCSA80211 : SIOCGA80211, &request, false);
 
 	if (out != NULL) {
 		*out = request;
@@ -557,7 +559,7 @@ refusals(void)
 {
 	uint8_t buffer[64];
 
-	CHECK(darwin_apple80211_ioctl(0xc0206911, buffer) == EOPNOTSUPP, "another ioctl");
+	CHECK(darwin_apple80211_ioctl(0xc0206911, buffer, false) == EOPNOTSUPP, "another ioctl");
 	CHECK(request(false, 999, buffer, sizeof(buffer), NULL) == EOPNOTSUPP, "a get not built");
 	CHECK(request(true, 999, buffer, sizeof(buffer), NULL) == EOPNOTSUPP, "a set not built");
 	CHECK(request(false, 1, buffer, sizeof(buffer), NULL) == ENXIO, "the name of no network");
@@ -666,9 +668,7 @@ static void
 join_kinds_not_built(void)
 {
 	static const struct { uint16_t upper; const char *said; } refused[] = {
-		{ 0x1000, "A JOIN OF WPA3 Personal (SAE) IS REFUSED (authentication 0x1000)" },
 		{ 0x0400, "A JOIN OF WPA2 with a passphrase and SHA-256 (PSK-SHA256) IS REFUSED (authentication 0x400)" },
-		{ 0x1400, "A JOIN OF WPA3 Personal (SAE) IS REFUSED (authentication 0x1400)" },
 		{ 0x0004, "A JOIN OF an enterprise network (802.1X) IS REFUSED (authentication 0x4)" },
 		{ 0x0800, "A JOIN OF an enterprise network (802.1X) IS REFUSED (authentication 0x800)" },
 	};
@@ -698,29 +698,32 @@ join_kinds_not_built(void)
 	CHECK(request(false, 21, NULL, 0, &answered) == 0 && answered.req_val == 1, "the join before stays as it went: %d",
 	    answered.req_val);
 
-	/* a network that takes both: Darwin may ask for either, and the station joins it with the passphrase */
+	/* WPA3 Personal (SAE) is joined with the passphrase */
 	assoc.key_length = 12;
+	assoc.auth_upper = 0x1000;
+	CHECK(request(true, 20, &assoc, sizeof(assoc), NULL) == 0 && joins == 2 && asked_join.security == DARWIN_STA_WPA3_SAE &&
+	    asked_join.passphrase_length == 12, "SAE with a passphrase");
 	assoc.auth_upper = 0x1000 | 0x8;
-	CHECK(request(true, 20, &assoc, sizeof(assoc), NULL) == 0 && joins == 2 && asked_join.security == DARWIN_STA_WPA2_PSK &&
-	    asked_join.passphrase_length == 12, "SAE or WPA2: WPA2");
+	CHECK(request(true, 20, &assoc, sizeof(assoc), NULL) == 0 && joins == 3 && asked_join.security == DARWIN_STA_WPA3_SAE &&
+	    asked_join.passphrase_length == 12, "SAE or WPA2: SAE");
 	assoc.auth_upper = 0x0400 | 0x8;
-	CHECK(request(true, 20, &assoc, sizeof(assoc), NULL) == 0 && joins == 3, "PSK-SHA256 or WPA2: WPA2");
+	CHECK(request(true, 20, &assoc, sizeof(assoc), NULL) == 0 && joins == 4, "PSK-SHA256 or WPA2: WPA2");
 	/* a kind whose number is not known is left to the station, as before */
 	assoc.auth_upper = 0x2000;
-	CHECK(request(true, 20, &assoc, sizeof(assoc), NULL) == 0 && joins == 4, "a kind not known");
+	CHECK(request(true, 20, &assoc, sizeof(assoc), NULL) == 0 && joins == 5, "a kind not known");
 
 	/* a key of a kind the station does not take (WEP's 104 bits): refused, and said */
 	assoc.auth_upper = 0;
 	assoc.key_cipher = 2;
 	assoc.key_length = 13;
-	CHECK(request(true, 20, &assoc, sizeof(assoc), NULL) == EINVAL && joins == 4, "WEP");
+	CHECK(request(true, 20, &assoc, sizeof(assoc), NULL) == EINVAL && joins == 5, "WEP");
 	CHECK(strstr(log_text, "A JOIN WITH A KEY OF KIND 2 (13 bytes) IS REFUSED") != NULL, "and said: %s", log_text);
 }
 
 /*
  * a join as Darwin 27 asks for it -- 656 bytes, the kinds as words from 8 on -- is read as 27 lays it out: WPA2 with the
  * key IO80211 made of the passphrase (32 bytes, kind 6) or with the passphrase as typed, the name and the access point
- * where 27 puts them, SAE still refused; and its end is told with the block 27's framework reads, all 0, so that it
+ * where 27 puts them, SAE joined; and its end is told with the block 27's framework reads, all 0, so that it
  * asks ASSOCIATE_RESULT
  */
 static void
@@ -766,14 +769,14 @@ join_darwin27(void)
 	    strstr(log_text, "secretpass1") == NULL, "neither the name nor the passphrase in the log");
 
 	assoc.auth_upper = 0x1000;
-	CHECK(request(true, 20, &assoc, sizeof(assoc), NULL) == EINVAL && joins == 2, "SAE alone: refused");
-	CHECK(strstr(log_text, "A JOIN OF WPA3 Personal (SAE) IS REFUSED (authentication 0x1000)") != NULL, "and said: %s",
-	    log_text);
+	CHECK(request(true, 20, &assoc, sizeof(assoc), NULL) == 0 && joins == 3 && asked_join.security == DARWIN_STA_WPA3_SAE,
+	    "SAE alone: joined");
 	assoc.auth_upper = 0x1000 | 0x8;
-	CHECK(request(true, 20, &assoc, sizeof(assoc), NULL) == 0 && joins == 3, "SAE or WPA2: WPA2");
+	CHECK(request(true, 20, &assoc, sizeof(assoc), NULL) == 0 && joins == 4 && asked_join.security == DARWIN_STA_WPA3_SAE,
+	    "SAE or WPA2: SAE");
 	assoc.auth_upper = 8;
 	assoc.ssid_length = 33;
-	CHECK(request(true, 20, &assoc, sizeof(assoc), NULL) == EINVAL && joins == 3, "a name of 33 bytes");
+	CHECK(request(true, 20, &assoc, sizeof(assoc), NULL) == EINVAL && joins == 4, "a name of 33 bytes");
 
 	darwin_apple80211_event(DARWIN_STA_JOIN_DONE, 0);
 	CHECK(fake_last_event.event_code == EVENT_ASSOC_DONE &&
@@ -792,15 +795,16 @@ join_darwin27(void)
 static void
 capabilities(void)
 {
-	uint8_t bits[16];
+	uint8_t bits[80];
 	struct apple80211req answered;
 
 	memset(bits, FILL, sizeof(bits));
 	CHECK(request(false, 12, bits, sizeof(bits), &answered) == 0, "answered");
-	CHECK(untouched(bits, 13, sizeof(bits)), "13 bytes, no more");
+	CHECK(untouched(bits, 64, sizeof(bits)), "64 bytes, no more");
 	CHECK((bits[3 / 8] & 1u << 3 % 8) != 0, "WPA2 (3)");
-	CHECK((bits[52 / 8] & 1u << 52 % 8) == 0 && (bits[75 / 8] & 1u << 75 % 8) == 0, "not 52 (MFP) nor 75 (SAE): %#x %#x",
+	CHECK((bits[52 / 8] & 1u << 52 % 8) != 0 && (bits[75 / 8] & 1u << 75 % 8) != 0, "52 (MFP) and 75 (SAE): %#x %#x",
 	    bits[52 / 8], bits[75 / 8]);
+	CHECK((bits[32 / 8] & 1u) == 0, "AWDL bit only when awdl0 is up");
 }
 
 /* the country read (the code and a NUL), and the one wifid's locale sets (a version, then the code) passed to the radio;
