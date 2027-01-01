@@ -292,10 +292,8 @@ $CC -c out/stubs.s -o out/stubs.o
 # The archive at the name the kernel asks for.  Members are extracted in place when the kernel links:
 # the kernel's build gives it -force_load, so the strong lx_start/lx_prepare/lx_stop/lx_transmit win over
 # the weak stand-ins in board/lx.c, and the driver's objects come with them.
-# relocatable Mach-O object (ld64.lld -r) as the new kernel build links directly, exported symbols restricted
-printf '_lx_prepare\n_lx_start\n_lx_stop\n_lx_transmit\n' > out/exported.txt
 rm -f out/ath11k.o
-"$LD" -r -arch arm64 -exported_symbols_list out/exported.txt $OBJECTS out/stubs.o -o out/ath11k.o || exit 1
+llvm-ar crs out/ath11k.o $OBJECTS out/stubs.o
 echo "lx/build.sh: out/ath11k.o: $(llvm-size out/ath11k.o | awk 'NR == 2 { print $1 + $2 }') bytes of code and data from" \
 	"$(echo $DRIVER | wc -w) of the driver's files; $(wc -l < out/stubs.txt) functions of the others are stubs (out/stubs.txt);" \
 	"asks the kernel for $(llvm-nm -u --format=just-symbols out/ath11k.o | grep -vc 'section\$') names"

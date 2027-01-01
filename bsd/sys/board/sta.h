@@ -42,7 +42,7 @@ struct darwin_sta_scan {
 	uint16_t dwell_ms;                      /* on each channel; 0: the radio's own */
 };
 
-enum { DARWIN_STA_OPEN, DARWIN_STA_WPA2_PSK };
+enum { DARWIN_STA_OPEN, DARWIN_STA_WPA2_PSK, DARWIN_STA_WPA3_SAE };
 
 struct darwin_sta_join {
 	uint8_t ssid[32], ssid_length;
