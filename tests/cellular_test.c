@@ -29,6 +29,8 @@ nap(unsigned ms)
 #define now_us() clock_us
 #define sleep_ms(ms) nap(ms)
 #include "board/cellular.c"
+
+void darwin_bb_bridge_ready(void) { }
 #undef sleep_ms
 
 /* ---- the other parts of the modem's driver ------------------------------------------------------------------------------------ */

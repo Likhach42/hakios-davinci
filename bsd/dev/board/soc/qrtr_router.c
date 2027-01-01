@@ -15,9 +15,23 @@
 #include <sys/systm.h>
 #include "kernel.h"
 #include "qrtr_router.h"
+#include <sys/board/bb_bridge.h>
 
 
 _Static_assert(__offsetof(struct darwin_qrtr_router, ops) == 0, "darwin_qrtr_open() finds the router by its ops");
+
+/* The CommCenter bridge's hooks; weak here so a kernel or test without it links. */
+__attribute__((weak)) void
+darwin_bb_bridge_server(uint32_t service, uint32_t instance_word, uint32_t node, uint32_t port, int arrived)
+{
+	(void)service; (void)instance_word; (void)node; (void)port; (void)arrived;
+}
+__attribute__((weak)) int
+darwin_bb_bridge_qrtr(uint32_t dst_port, uint32_t src_node, uint32_t src_port, const void *body, uint32_t size)
+{
+	(void)dst_port; (void)src_node; (void)src_port; (void)body; (void)size;
+	return 0;
+}
 
 #define QRTR_LOOKUPS_SAID       16u             /* lookups and stray datagrams written to the log, of each link */
 #define QRTR_STRAYS_SAID        64u
@@ -252,6 +266,9 @@ qrtr_server_came(struct darwin_qrtr_router *router, const uint32_t words[4])
 	    server.service, server.service, server.instance & 0xff, server.instance >> 8, server.node, server.port,
 	    place < 0 ? ": NO ROOM TO REMEMBER IT" : "");
 	qrtr_tell(router, &server, true);
+	if (server.port != 0) {
+		darwin_bb_bridge_server(server.service, server.instance, server.node, server.port, 1);
+	}
 }
 
 /* One of their servers gone, or (bye) all of that node's. */
@@ -271,6 +288,7 @@ qrtr_servers_gone(struct darwin_qrtr_router *router, bool bye, uint32_t node, ui
 			router->link->say("%s: qrtr: service %u at node %u port %u has gone\n", router->link->who, server.service,
 			    server.node, server.port);
 			qrtr_tell(router, &server, false);
+			darwin_bb_bridge_server(server.service, server.instance, server.node, server.port, 0);
 		}
 	}
 }
@@ -471,7 +489,10 @@ darwin_qrtr_input(struct darwin_qrtr_router *router, const uint8_t *data, uint32
 
 		qrtr_control_out(router, header.to_port, header.from_node, header.from_port, &resume);
 	}
-	if (header.type == QRTR_RESUME_TX) {
+	if (header.type == QRTR_DATA && darwin_bb_bridge_qrtr(header.to_port, header.from_node, header.from_port,
+	    data + at, header.size)) {
+		/* (the CommCenter bridge took it) */
+	} else if (header.type == QRTR_RESUME_TX) {
 		/* (we never ask for one: GLINK's intents hold us back already) */
 	} else if (qrtr_is_control(&header)) {
 		struct qrtr_control control = { 0 };
@@ -482,6 +503,91 @@ darwin_qrtr_input(struct darwin_qrtr_router *router, const uint8_t *data, uint32
 		qrtr_deliver(router, &header, data + at);
 	}
 	lck_mtx_unlock(router->calling);
+}
+
+/* ---- the CommCenter bridge's raw QRTR endpoint ------------------------------------------------ */
+
+int
+darwin_qrtr_bridge_send(struct darwin_qrtr_router *router, uint32_t from_port, uint32_t node, uint32_t port,
+    const void *body, uint32_t size)
+{
+	uint32_t from = from_port == 0xfffeu ? QRTR_CONTROL : from_port;
+	uint32_t to_p = port == 0xfffeu ? QRTR_CONTROL : port;
+	uint32_t to_n = node == 0xffffu ? ~0u : node;
+
+	if (!router->link->channel[router->channel].open) {
+		return ENXIO;
+	}
+	if (size == 0 || size > DARWIN_QRTR_MAX || body == NULL) {
+		return EMSGSIZE;
+	}
+	return qrtr_transmit(router, QRTR_DATA, from, to_n, to_p, body, size);
+}
+
+void
+darwin_qrtr_bridge_del_client(struct darwin_qrtr_router *router, uint32_t local_port)
+{
+	struct qrtr_control gone = { .command = QRTR_DEL_CLIENT, .words = { QRTR_US, local_port } };
+	uint32_t peer;
+
+	if (local_port < 0x4300u || local_port >= 0x4300u + 96u) {
+		return;
+	}
+	lck_mtx_lock(router->lock);
+	peer = router->peer;
+	lck_mtx_unlock(router->lock);
+	if (peer != 0 && router->link->channel[router->channel].open) {
+		qrtr_control_out(router, local_port, peer, QRTR_CONTROL, &gone);
+	}
+}
+
+int
+darwin_qrtr_bridge_offer(struct darwin_qrtr_router *router, uint32_t service, uint32_t instance_word, uint32_t port)
+{
+	int slot = -1;
+	uint32_t node;
+
+	lck_mtx_lock(router->lock);
+	for (unsigned i = 0; i < countof(router->offered); i++) {
+		if (router->offered[i].there && router->offered[i].service == service &&
+		    router->offered[i].instance == instance_word && router->offered[i].port == port) {
+			slot = (int)i;
+			break;
+		}
+		if (!router->offered[i].there && slot < 0) {
+			slot = (int)i;
+		}
+	}
+	if (slot >= 0) {
+		router->offered[slot] = (struct darwin_qrtr_server){ service, instance_word, QRTR_US, port, true };
+	}
+	node = router->peer;
+	lck_mtx_unlock(router->lock);
+	if (slot < 0) {
+		return ENOSPC;
+	}
+	if (node != 0 && router->link->channel[router->channel].open) {
+		qrtr_announce(router, node, 0, 0);
+	}
+	return 0;
+}
+
+void
+darwin_qrtr_bridge_tell_servers(struct darwin_qrtr_router *router)
+{
+	struct darwin_qrtr_server copy[64];
+	unsigned n = 0;
+
+	lck_mtx_lock(router->lock);
+	for (unsigned i = 0; i < countof(router->servers) && n < countof(copy); i++) {
+		if (router->servers[i].there && router->servers[i].port != 0) {
+			copy[n++] = router->servers[i];
+		}
+	}
+	lck_mtx_unlock(router->lock);
+	for (unsigned i = 0; i < n; i++) {
+		darwin_bb_bridge_server(copy[i].service, copy[i].instance, copy[i].node, copy[i].port, 1);
+	}
 }
 
 /* ---- the link, up and down ------------------------------------------------------------------------------ */

@@ -12,17 +12,51 @@ include $(MakeInc_def)
 EXPINC_SUBDIRS = uapi
 
 EXPORT_MI_LIST = \
+	alioth_call_route.h \
+	audio.h \
 	battery.h \
+	bb_bridge.h \
+	bt.h \
+	cammotor.h \
+	coachz_bb_channels.h \
+	coachz_bb_control.h \
+	coachz_bb_data.h \
+	coachz_bb_pdp.h \
+	coachz_bb_qmux.h \
+	coachz_bb_sahara.h \
 	cpu.h \
+	darwin.uim_status.h \
+	darwin.wds_binding.h \
+	darwin_imsrtp_abi.h \
 	display.h \
 	drivers.h \
 	gpu.h \
 	hid.h \
+	input.h \
+	ipa.h \
 	irq.h \
 	loader.h \
+	loc.h \
+	lx.h \
+	motion.h \
+	nas.h \
+	net.h \
+	nfc.h \
+	qmi.h \
+	qrtr.h \
 	services.h \
+	sta.h \
 	storage.h \
 	trace.h \
+	umi_baseband.h \
+	umi_bb_pending.h \
+	umi_ims_protocol.h \
+	umi_voice_audio.h \
+	umi_voice_audio_apr.h \
+	umi_voice_audio_control.h \
+	umi_voice_audio_session.h \
+	umi_voice_route.h \
+	var_template.h \
 	vm.h
 
 EXPORT_MI_DIR = sys/board

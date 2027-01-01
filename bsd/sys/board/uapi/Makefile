@@ -9,8 +9,13 @@ include $(MakeInc_def)
 # The half of a device's interface that programs see (bsd/sys/board/uapi in the kernel's tree, bsd/sys/board/uapi in the repository),
 # for the parts of the kernel that answer them.
 EXPORT_MI_LIST = \
+	audio.h \
+	camera.h \
 	gpu.h \
-	hid.h
+	hid.h \
+	input.h \
+	motion.h \
+	phone.h
 
 EXPORT_MI_DIR = sys/board/uapi
 

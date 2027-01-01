@@ -207,7 +207,9 @@ hellos(void)
 	says(&b, QRTR_NEW_LOOKUP, 14, 0, 0, 0);
 	CHECK(sent_count == 2 && sent[0].control.words[0] == 0 && sent[1].control.words[0] == 0 && sent[1].link == &link_b, "another instance, another "
 	    "link: the end only");
-	CHECK(darwin_qrtr_offer(port, 1, 1) && darwin_qrtr_offer(port, 2, 1) && !darwin_qrtr_offer(port, 3, 1), "four, not five");
+	CHECK(darwin_qrtr_offer(port, 1, 1) && darwin_qrtr_offer(port, 2, 1) && darwin_qrtr_offer(port, 3, 1) &&
+	    darwin_qrtr_offer(port, 4, 1) && darwin_qrtr_offer(port, 5, 1) && darwin_qrtr_offer(port, 6, 1) &&
+	    !darwin_qrtr_offer(port, 7, 1), "eight in all, not nine");
 	darwin_qrtr_withdraw_all(&a);
 	sent_count = 0;
 	says(&a, QRTR_NEW_LOOKUP, 0, 0, 0, 0);

@@ -98,6 +98,8 @@ darwin_net_link_state_unit(unsigned unit, bool up)
 #pragma GCC diagnostic ignored "-Wformat"
 #include "board/cell.c"
 
+int umi_bb_data_input(uint32_t mux, const uint8_t *ip, uint32_t length) { (void)mux; (void)ip; (void)length; return 0; }
+
 static int failures;
 #define CHECK(cond, ...) do { if (!(cond)) { failures++; fprintf(stderr, "FAIL %s:%d: %s: ", __FILE__, __LINE__, #cond); \
 	fprintf(stderr, __VA_ARGS__); fprintf(stderr, "\n"); } } while (0)

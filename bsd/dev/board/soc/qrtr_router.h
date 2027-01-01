@@ -61,7 +61,7 @@ struct darwin_qrtr_router {
 	struct darwin_qrtr_port ports[24];      /* (the modem's driver has 15 open, and one more for each of 4 files on their way) */
 	uint32_t next_port;
 	struct darwin_qrtr_server servers[64];  /* theirs */
-	struct darwin_qrtr_server offered[4];   /* ours, told of on hello and on a lookup of theirs */
+	struct darwin_qrtr_server offered[8];   /* ours, told of on hello and on a lookup of theirs */
 	uint32_t peer;                          /* the other side's node; 0: it has not said */
 	uint32_t in, out, hellos, lookups;
 	uint32_t hello_answered;                /* the opening of the channel (its count) whose hello has been answered; 0: none */
@@ -72,9 +72,16 @@ extern struct darwin_qrtr_port *darwin_qrtr_open(const struct darwin_qrtr_ops *o
 extern int darwin_qrtr_send(struct darwin_qrtr_port *port, uint32_t node, uint32_t to, const void *data, size_t length);
 extern int darwin_qrtr_lookup(struct darwin_qrtr_port *port, uint32_t service, uint32_t version, uint32_t instance);
 extern void darwin_qrtr_close(struct darwin_qrtr_port *port);
+/* CommCenter bridge's raw QRTR endpoint: ports 0x4300.. on this node, and host services announced. */
+extern int darwin_qrtr_bridge_send(struct darwin_qrtr_router *router, uint32_t from_port, uint32_t node, uint32_t port,
+    const void *body, uint32_t size);
+extern void darwin_qrtr_bridge_del_client(struct darwin_qrtr_router *router, uint32_t local_port);
+extern int darwin_qrtr_bridge_offer(struct darwin_qrtr_router *router, uint32_t service, uint32_t instance_word, uint32_t port);
+extern void darwin_qrtr_bridge_tell_servers(struct darwin_qrtr_router *router);
+
 #define DARWIN_QRTR_OPS         { .open = darwin_qrtr_open, .send = darwin_qrtr_send, .lookup = darwin_qrtr_lookup, .close = darwin_qrtr_close }
 
-/* A service of ours at one of our ports, told of from now on. False: there are four already. */
+/* A service of ours at one of our ports, told of from now on. False: there are eight already. */
 extern bool darwin_qrtr_offer(const struct darwin_qrtr_port *port, uint32_t service, uint32_t instance);
 extern void darwin_qrtr_withdraw_all(struct darwin_qrtr_router *router);
 

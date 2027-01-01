@@ -19,8 +19,14 @@ void darwin_audio_set_sink(const char *name, darwin_audio_sink_t sink);
 /* The volume Darwin has set last (DARWIN_AUDIO_SET_VOLUME): false if it has set none; *generation counts the settings. */
 bool darwin_audio_volume(uint32_t *below, bool *muted, uint32_t *generation);
 /* The call volume Darwin has set last (DARWIN_AUDIO_SET_CALL_VOLUME): false if none; *percent is 0..100. */
+#ifdef __cplusplus
+extern "C" {
+#endif
 bool darwin_audio_call_volume(uint32_t *percent, bool *muted, uint32_t *generation);
 void darwin_audio_set_call_volume(uint32_t percent, bool muted);
+#ifdef __cplusplus
+}
+#endif
 /* The route Darwin has set last (DARWIN_AUDIO_SET_ROUTE): DARWIN_AUDIO_ROUTE_SPEAKER until it sets one (audio_routes=1 only). */
 uint32_t darwin_audio_route(void);
 void darwin_haptic_pretend(uint32_t peak); /* a test's stand-in for Darwin's waveform: as if a write of this loudness came */

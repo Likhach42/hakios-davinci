@@ -93,6 +93,7 @@
 #include "cache.h"
 #include <sys/board/ipa.h>
 #include <sys/board/qrtr.h>
+#include <sys/board/bb_bridge.h>
 #include <sys/sysctl.h>
 
 /* What the Wi-Fi's DSP and this one both use (bsd/dev/board/net/wifi.c). */
@@ -543,6 +544,8 @@ step_cellular(void)
 	    "or modem_nas_wait seconds (default 90) are over");
 	step_did("asked the modem to go online");
 	hold(false);
+	darwin_bb_bridge_start();
+	darwin_qrtr_bridge_tell_servers(&qrtr);
 	there = darwin_cellular_start(&qrtr, keep);
 	if (ipa_loaded) {
 		darwin_ipa_firmware_tell("at the end of step 11");
@@ -551,6 +554,31 @@ step_cellular(void)
 		show_words("the modem's item now", &words);
 	}
 	return there;
+}
+
+/* CommCenter bridge's raw QRTR endpoint (sys/board/bb_bridge.h). */
+int
+darwin_mpss_bb_send_qrtr(uint32_t local_port, uint32_t node, uint32_t port, const void *body, uint32_t size)
+{
+	return darwin_qrtr_bridge_send(&qrtr, local_port, node, port, body, size);
+}
+
+void
+darwin_mpss_bb_release_client(uint32_t local_port)
+{
+	darwin_qrtr_bridge_del_client(&qrtr, local_port);
+}
+
+int
+darwin_mpss_bb_announce(uint32_t service, uint32_t version, uint32_t instance, uint32_t port)
+{
+	uint32_t vi = (version & 0xffu) | (instance << 8);
+	int rc = darwin_qrtr_bridge_offer(&qrtr, service, vi, port);
+
+	if (rc == 0) {
+		printf("mpss: qrtr: host service %u (%#x), vi %#x, port %#x announced\n", service, service, vi, port);
+	}
+	return rc;
 }
 
 /* The questions end before the link does. */
