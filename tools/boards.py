@@ -163,6 +163,8 @@ BOARD_SCHEMA = {
     'bt_wcn6750': {'serial_engine': (int, True), 'wrapper': (int, True), 'supplies': ([str], False)},
     'speaker': {'sda': (int, True), 'scl': (int, True), 'addresses': ([int], True), 'interrupts': ([int], True),
                 'sound_pins': ([int], True), 'sound_function': (int, True), 'tdm': (int, False), 'reset': (int, False)},
+    'nfc': {'sda': (int, True), 'scl': (int, True), 'address': (int, True), 'enable': (int, True),
+            'firmware': (int, True), 'irq': (int, True), 'clkreq': (int, False)},
     'buttons': {'pon': (int, True), 'volume_up': (int, True), 'pon_name': (str, False), 'volume_up_name': (str, False)},
     'rtc': {'peripheral': (int, True), 'name': (str, False)},
     'adsp': {'firmware': (str, True), 'memory': (int, True), 'memory_size': (int, True),
@@ -209,7 +211,7 @@ FEATURE_NEEDS = {'bluetooth-wcn-uart': ('pins', 'clocks', 'rpmh', 'spmi'), 'virt
                  'imu-lsm6dso': ('pins',), 'imu-bmi160': ('pins',),
                  'adsp': ('rpmh', 'ipc'), 'wifi-wcn6750': ('rpmh', 'pins', 'spmi', 'ipc', 'smmu'), 'mic-wcd938x': ('pins', 'lpass'), 'mic-wcd937x': ('pins', 'lpass'),
                  'modem-sm7325': ('ipc', 'rpmh', 'smmu', 'ipa'),
-                 'bluetooth-wcn6750': ('pins', 'clocks', 'rpmh')}
+                 'bluetooth-wcn6750': ('pins', 'clocks', 'rpmh'), 'nfc-nxp': ('pins',)}
 # ... and the streams of the SMMU that a part's DMA comes in on: each [stream ID, mask], from the device tree's iommus
 STREAMS_OF = {'speaker-aw88261': ('audio_stream',), 'wifi-wcn6750': ('wifi_stream',), 'camera-sm7325': ('camera_stream',),
               'modem-sm7325': ('ipa_stream', 'ipa_uc_stream')}
@@ -247,6 +249,7 @@ FEATURE_BOOTARGS = {
     'mic-wcd937x': 'mic=N with adsp=1',
     'modem-sm7325': 'modem=1',
     'bluetooth-wcn6750': 'bt=-1 looks; bt=1 identifies the controller; bt=2 is Bluetooth for Darwin',
+    'nfc-nxp': 'nfc=1 looks; nfc=2 is the reader /dev/darwin-nfc',
 }
 # features that are a driver of one part as one phone has it wired, by the first word of their names
 PART_DRIVERS = ('bluetooth', 'touch', 'speaker', 'haptic', 'imu', 'torch', 'camera', 'wifi', 'mic', 'modem')
@@ -255,7 +258,7 @@ FEATURE_NEEDS_OF_BOARD = {'bluetooth-wcn-uart': 'bluetooth', 'gpu-a660': 'gpu', 
                           'haptic-aw86927': 'haptic', 'haptic-pm6150': 'haptic', 'speaker-aw88261': 'speaker', 'speaker-tfa9874': 'speaker', 'mic-wcd938x': 'mic', 'mic-wcd937x': 'mic', 'touch-goodix': 'touch',
                           'touch-ft3658u': 'touch', 'touch-spi': 'touch', 'touch-synaptics': 'touch', 'touch-ft5x06': 'touch_i2c', 'touch-goodix-i2c': 'touch_i2c', 'camera-sm7325': 'camera', 'imu-lsm6dso': 'imu',
                           'imu-bmi160': 'imu', 'bluetooth-wcn6750': 'bt_wcn6750',
-                          'modem-sm7325': 'modem'}
+                          'modem-sm7325': 'modem', 'nfc-nxp': 'nfc'}
 # the feature to begin with, by the maker the phone's tree names
 TOUCH_FEATURE_OF = {'goodix': '"touch-goodix"', 'focaltech': '"touch-ft3658u"', 'novatek': '"touch-spi"', 'synaptics': '"touch-spi"'}
 # ... and what a controller's driver uses of [touch] beyond what every one needs
@@ -1166,6 +1169,11 @@ def table_text(socs, boards):
         if clock:
             name = f', .name = {c_string(clock["name"])}' if 'name' in clock else ''
             out.append(f'\t\t.rtc = {{ .peripheral = {clock["peripheral"]:#05x}{name} }},')
+        nfc = board.get('nfc')
+        if nfc:
+            out.append(f'\t\t.nfc = {{ .sda = {nfc["sda"]}, .scl = {nfc["scl"]}, .address = {nfc["address"]:#04x}, '
+                       f'.enable = {nfc["enable"]}, .firmware = {nfc["firmware"]}, .interrupt = {nfc["irq"]}, '
+                       f'.clkreq = {nfc.get("clkreq", -1)} }},')
         motor = board.get('haptic')
         if motor:
             if 'peripheral' in motor:

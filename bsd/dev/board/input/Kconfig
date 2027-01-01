@@ -81,4 +81,11 @@ config HAPTIC
 	help
 	  The haptic driver chip on I2C and the motor Darwin plays (bsd/dev/board/input/haptic.c, haptic=).
 
+config NFC_NXP
+	bool "NXP NCI NFC controller on I2C"
+	default y
+	select QCOM_TLMM
+	help
+	  An NXP NCI NFC controller on I2C (bsd/dev/board/input/nfc.c, nfc=): the reader /dev/darwin-nfc.
+
 endmenu

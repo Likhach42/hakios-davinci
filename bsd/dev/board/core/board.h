@@ -76,6 +76,7 @@ enum {
 	DARWIN_HAS_HAPTIC_PM6150   = 1u << 27, /* the PM6150's vibrator LDO on SPMI (bsd/dev/board/input/haptic.c) */
 	DARWIN_HAS_SPEAKER_TFA9874 = 1u << 28, /* an NXP TFA9874 speaker amplifier on the primary MI2S (bsd/dev/board/sound/speaker.c) */
 	DARWIN_HAS_MIC_WCD937X     = 1u << 29, /* the microphones and earpiece on a WCD937x codec (bsd/dev/board/sound/mic.c) */
+	DARWIN_HAS_NFC_NXP         = 1u << 30, /* an NXP NCI NFC controller on I2C (bsd/dev/board/input/nfc.c) */
 };
 
 /* how the panel's light is set (bsd/dev/board/video/backlight.c) */
@@ -330,6 +331,16 @@ struct darwin_board {
 		uint16_t analog_mv;             /* what the analog supply is asked for, in millivolts; 0 without one */
 		uint32_t max_x, max_y;          /* the largest coordinates the controller reports */
 	} touch_i2c;
+
+	/* an NXP NCI NFC controller on I2C (board: nfc { }) */
+	struct {
+		uint8_t sda, scl;
+		uint8_t address;
+		uint8_t enable;
+		uint8_t firmware;
+		uint8_t interrupt;
+		int16_t clkreq;
+	} nfc;
 
 	/* Bluetooth H4 wiring (board: bluetooth { }); GCC offsets are explicit, including the RCG. */
 	struct {

@@ -73,6 +73,7 @@ void darwin_speaker_init(void);        /* speaker_probe=N: a look at the speaker
 void darwin_haptic_init(void);         /* haptic=N: the vibration motor */
 void darwin_imu_init(void);            /* sensors=N: the motion sensor, the phone's orientation */
 void darwin_torch_init(void);          /* torch=N: the flashlight */
+void darwin_nfc_init(void);            /* nfc=N: the NFC controller and its reader device */
 void darwin_camera_init(void);         /* cam=N: the cameras */
 void darwin_bt_uart_init(void);        /* bt=1: a Bluetooth controller of the WCN family on a UART */
 void darwin_bt_wcn6750_init(void);     /* bt=N: a WCN6750 wired as redwood's, for bluetoothd */
@@ -108,6 +109,7 @@ void darwin_ft5x06_quiesce(void);
 void darwin_goodix_i2c_quiesce(void);
 void darwin_touch_spi_quiesce(void);
 void darwin_torch_quiesce(void);
+void darwin_nfc_quiesce(void);
 void darwin_backlight_quiesce(void);
 void darwin_display_quiesce(void);
 void darwin_thermal_quiesce(void);

@@ -196,6 +196,7 @@ darwin_drivers_init(void)
 	}
 	if (CONFIG_TORCH) {
 		darwin_torch_init();  /* boot-arg torch=N: the flashlight */
+	darwin_nfc_init();             /* boot-arg nfc=N: the NFC controller and its reader device */
 	}
 	if (CONFIG_CAMERA_SM7325) {
 		darwin_camera_init();  /* boot-arg cam=N: the cameras */
@@ -266,6 +267,7 @@ static const struct {
 	PUT_AWAY(goodix_i2c),          /* ... the Goodix I2C touch screen's bus and supplies put away */
 	PUT_AWAY(touch_spi),
 	PUT_AWAY(torch),               /* the flashlight off, if it was lit */
+	PUT_AWAY(nfc),                 /* the NFC controller off if it was switched on */
 	PUT_AWAY(backlight),           /* the panel's light back where the loader expects it */
 	PUT_AWAY(display),             /* the panel back on the firmware's framebuffer, the frame on it copied there (iokit/Kernel/MiniIOMobileFramebuffer.cpp) */
 	PUT_AWAY(thermal),             /* the processors' groups back at the rows they were found at */

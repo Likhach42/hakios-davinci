@@ -9,7 +9,7 @@
 	soc = "sm7150";
 
 	// Boot features that the new tree already provides for this board.
-	features = "adsp", "battery-uefi", "buttons-pmic", "cpufreq-epss", "display-scan", "touch-goodix-i2c", "torch-pm6150l", "haptic-pm6150", "speaker-tfa9874", "mic-wcd937x";
+	features = "adsp", "battery-uefi", "buttons-pmic", "cpufreq-epss", "display-scan", "touch-goodix-i2c", "torch-pm6150l", "haptic-pm6150", "speaker-tfa9874", "mic-wcd937x", "nfc-nxp";
 
 	uefi {
 		fd-base = <0x9FC00000>;
@@ -99,6 +99,17 @@
 	mic {
 		codec-reset = <6>;
 		codec-reset-lpi;
+	};
+
+	// NXP NCI NFC controller on I2C2.
+	nfc {
+		sda = <34>;
+		scl = <35>;
+		address = <0x28>;
+		enable = <67>;
+		firmware = <36>;
+		irq = <37>;
+		clkreq = <31>;
 	};
 
 	// PM6150 vibrator LDO on SPMI (ERM).
