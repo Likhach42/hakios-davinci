@@ -1156,7 +1156,12 @@ def table_text(socs, boards):
                     '\t\t},']
         pins = soc.get('pins')
         if pins:
-            out.append(f'\t\t.pins = {{ .tlmm = {pins["tlmm"]:#010x} }},')
+            fields = f'.tlmm = {pins["tlmm"]:#010x}'
+            if 'tlmm_south' in pins:
+                fields += f', .tlmm_south = {pins["tlmm_south"]:#010x}'
+            if 'tlmm_west' in pins:
+                fields += f', .tlmm_west = {pins["tlmm_west"]:#010x}'
+            out.append(f'\t\t.pins = {{ {fields} }},')
         camera = soc.get('camera')
         if camera:
             out += ['\t\t.camera = {',

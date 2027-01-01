@@ -980,6 +980,10 @@ class Generate(Sandbox):
         self.assertEqual(self.problems(), '')
         table = boards.table_text(*boards.load())
         self.assertIn('.pins = { .tlmm = 0x0f100000 },', table)
+        # an SoC with more than one TLMM tile carries every tile's base for the drivers that pick one
+        self.soc('\t\ttlmm = <0xf100000>;\n\t};', '\t\ttlmm = <0xf100000>;\n\t\ttlmm-south = <0xf400000>;\n\t\ttlmm-west = <0xf700000>;\n\t};')
+        table = boards.table_text(*boards.load())
+        self.assertIn('.pins = { .tlmm = 0x0f100000, .tlmm_south = 0x0f400000, .tlmm_west = 0x0f700000 },', table)
         for line in ('.serial_engine = 0x00a94000,', '.m_ahb_clock = 0x18004, .s_ahb_clock = 0x18008, .se_clock = 0x185fc,',
                      '.vote_register = 0x52008, .vote = { 18, 19, 20, 21, 27 },', '.data_in = 52, .data_out = 53, .clock = 54, .chip_select = 55,',
                      '.interrupt = 81, .reset = 105,', '.analog_enable = 107, .vendor_pin = { 68, 96 },', '.io_supply = "ldoc2",',
