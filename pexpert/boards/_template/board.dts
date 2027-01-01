@@ -24,7 +24,7 @@
 	// gpu-a660        an Adreno of the A660 family (642, 642L, 643, 660 ...) behind a GMU (gpu=1); needs gpu { }
 	// and these, each a driver of one part wired the way one phone has it -- list one only if your phone
 	// has that part on the same pins and bus (bsd/dev/board/core/board.h, doc/drivers/drivers.md):
-	// touch-goodix, touch-ft3658u, touch-spi, touch-synaptics, touch-ft5x06, touch-goodix-i2c, speaker-aw88261, haptic-aw86927, imu-lsm6dso, imu-bmi160, torch-pm8350c,
+	// touch-goodix, touch-ft3658u, touch-spi, touch-synaptics, touch-ft5x06, touch-goodix-i2c, speaker-aw88261, haptic-aw86927, imu-lsm6dso, imu-bmi160, torch-pm8350c, torch-pm6150l,
 	// camera-sm7325, wifi-wcn6750, mic-wcd938x, modem-sm7325, bluetooth-wcn-uart, bluetooth-wcn6750
 	// doc/features.md has what each needs written down first; tools/boards.py status NAME says it for
 	// this board.
@@ -217,6 +217,8 @@
 	// torch {
 		// flash = <0x2ee>;             // qcom,flash_led@ee00 (qcom,pm8350c-flash-led) under qcom,pm8350c@2
 		// alarm = <0x20a>;             // qcom,temp-alarm@a00 of the same PMIC
+		// channel = <1>;               // PM6150L's three-channel module: LED channel driven, 1 to 3
+		// mask = <3>;                  // ... and the channels lit, a bit each (0: channel alone)
 	// };
 
 	// The audio DSP, for the feature "adsp".

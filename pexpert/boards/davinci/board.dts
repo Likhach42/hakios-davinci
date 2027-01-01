@@ -9,7 +9,7 @@
 	soc = "sm7150";
 
 	// Boot features that the new tree already provides for this board.
-	features = "adsp", "battery-uefi", "buttons-pmic", "cpufreq-epss", "display-scan", "touch-goodix-i2c";
+	features = "adsp", "battery-uefi", "buttons-pmic", "cpufreq-epss", "display-scan", "touch-goodix-i2c", "torch-pm6150l";
 
 	uefi {
 		fd-base = <0x9FC00000>;
@@ -58,6 +58,15 @@
 		coordinates = <1079 2339>;
 		analog-supply = "ldoc6";
 		analog-millivolts = <3000>;
+	};
+
+
+	// PM6150L three-channel flash LED module (channel 2, both LEDs) and its temperature alarm.
+	torch {
+		flash = <0x5d3>;
+		alarm = <0x424>;
+		channel = <1>;
+		mask = <3>;
 	};
 
 	// PM6150's RTC.

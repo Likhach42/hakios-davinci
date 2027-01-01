@@ -72,6 +72,7 @@ enum {
 	DARWIN_HAS_CPUFREQ_SCMI = 1u << 16,     /* CPU performance queries via SCMI */
 	DARWIN_HAS_TOUCH_SYNAPTICS = 1u << 23,  /* a Synaptics TCM touch screen on SPI, wired as touch { } says (bsd/dev/board/input/synaptics.c) */
 	DARWIN_HAS_TOUCH_GOODIX_I2C = 1u << 25, /* a Goodix GT9886-family touch screen on I2C (bsd/dev/board/input/goodix_i2c.c) */
+	DARWIN_HAS_TORCH_PM6150L   = 1u << 26, /* the three-channel flash LED module of a PM6150L (bsd/dev/board/video/torch.c) */
 };
 
 /* how the panel's light is set (bsd/dev/board/video/backlight.c) */
@@ -376,6 +377,8 @@ struct darwin_board {
 	struct {
 		uint16_t flash;                 /* the flash LED module */
 		uint16_t temp_alarm;            /* that PMIC's temperature alarm, which the driver watches while the light is on */
+		uint8_t channel;                /* LED channel driven (PM6150L: 1 to 3; 0: default) */
+		uint8_t mask;                   /* channels lit, a bit each (PM6150L: 0: the channel alone) */
 	} torch;
 
 	/* the audio DSP (board: adsp { }) */

@@ -37,6 +37,7 @@ the two the same. What each key means is in `pexpert/boards/_template/soc.dtsi` 
 | `touch-synaptics` | `pins { }`; `clocks { }`; `rpmh { }` | `touch { }`: `serial-engine`, `clocks`, `vote-register`, `votes`, `bus-pins`, `interrupt`, `reset`, `analog-supply`, `analog-enable` | `touchscreen=-1 logs; touchscreen=1` |
 | `touch-spi` | `pins { }`; `clocks { }`; `rpmh { }` | `touch { }`: `serial-engine`, `clocks`, `vote-register`, `votes`, `bus-pins`, `interrupt` | `touchscreen=-1 looks; touchscreen=1` |
 | `touch-goodix-i2c` | `pins { }` | `touch-i2c { }`: `sda`, `scl`, `interrupt`, `reset`, `address`, `contacts`, `coordinates` | `touchscreen=-1 looks; touchscreen=1` |
+| `torch-pm6150l` | `spmi { }` | `torch { }`: `flash`, `alarm` | `torch=1 looks; torch=3 is the light for Darwin` |
 
 The brightness (`backlight { }`), the thermal floors (`thermal { }`), the PMIC's clock (`rtc { }`, which
 needs `spmi { }` in the SoC file) and the partition that may be written (`storage { }`) are not
