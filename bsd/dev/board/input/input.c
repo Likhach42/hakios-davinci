@@ -93,12 +93,25 @@ static struct darwin_touch touch_queue[TOUCH_QUEUE];
 static uint32_t touch_head, touch_tail;        /* read from head, add at tail */
 
 /*
- * The way out when nothing else is at hand: five fingers held on the screen for a second and a
- * half end the run -- control goes back to the loader, as when loader_return_after expires.
- * Only a driver's fingers count, not samples a program writes to the device.
+ * The way out when nothing else is at hand: all of the touch screen's fingers held for a second
+ * and a half end the run -- control goes back to the loader, as when loader_return_after
+ * expires. A touch driver says how many fingers its screen has (darwin_input_set_exit_fingers):
+ * five by default, ten on a ten-finger screen, so that an ordinary multi-touch gesture does not
+ * end the run. Only a driver's fingers count, not samples a program writes to the device.
  */
 #define EXIT_FINGERS    5
 #define EXIT_HOLD_MS    1500
+
+static uint32_t exit_fingers = EXIT_FINGERS;
+
+void
+darwin_input_set_exit_fingers(uint32_t fingers)
+{
+	/* (at the touch driver's start, before anyone touches the screen: no lock needed) */
+	if (fingers >= 5 && fingers <= 32) {
+		exit_fingers = fingers;
+	}
+}
 
 static thread_call_t exit_call;
 static uint32_t fingers_down;           /* one bit for each finger a driver says is down */
@@ -106,7 +119,7 @@ static uint32_t fingers_down;           /* one bit for each finger a driver says
 static void
 exit_hold_elapsed(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
 {
-	printf("\n--- %d fingers held on the screen for %d ms: back to the loader ---\n", EXIT_FINGERS, EXIT_HOLD_MS);
+	printf("\n--- %u fingers held on the screen for %d ms: back to the loader ---\n", exit_fingers, EXIT_HOLD_MS);
 	darwin_drivers_stop();
 	loader_return();
 }
@@ -153,10 +166,10 @@ count_fingers(uint32_t type, uint32_t finger)
 		fingers_down &= ~(1u << finger);
 	}
 	now = __builtin_popcount(fingers_down);
-	if (now >= EXIT_FINGERS && before < EXIT_FINGERS) {
+	if (now >= (int)exit_fingers && before < (int)exit_fingers) {
 		clock_interval_to_deadline(EXIT_HOLD_MS, NSEC_PER_MSEC, &deadline);
 		thread_call_enter_delayed(exit_call, deadline);
-	} else if (now < EXIT_FINGERS && before >= EXIT_FINGERS) {
+	} else if (now < (int)exit_fingers && before >= (int)exit_fingers) {
 		thread_call_cancel(exit_call);
 	}
 }

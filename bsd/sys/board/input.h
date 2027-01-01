@@ -11,5 +11,6 @@
 /* A sample of TYPE (DARWIN_TOUCH_*, DARWIN_BUTTON_*), its place in 1/65536 of the display. Not from interrupt context. */
 void darwin_touch_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y);
 void darwin_touch_absent(uint32_t feature); /* the driver of that feature found no controller: the next one is tried (board/drivers.c) */
+void darwin_input_set_exit_fingers(uint32_t fingers);  /* the run ends when this many of a driver's fingers are held */
 
 #endif /* _SYS_BOARD_INPUT_H_ */

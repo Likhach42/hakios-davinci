@@ -86,11 +86,11 @@
 /*
  * The data volume of iOS (an APFS container, written by bsd/miscfs/apfs): darwin's blocks from UFS_VAR_FIRST to its
  * end, given out as /dev/ufs_darwin_var and /dev/rufs_darwin_var with ufs_write=1 -- past var_store's two slots
- * (blocks 2097152..3145727), from 12 GiB: 8 GiB of a partition of 20. Its writes go through this kernel's own driver
+ * (blocks 2097152..3145727), from block 1180672 (davinci's 10 GiB partition). Its writes go through this kernel's own driver
  * into that window and nowhere else (ufshc_set_write_window), or, when that driver is not in, through the loader as
  * /dev/rufs_darwin's do.
  */
-#define UFS_VAR_FIRST      3145728ULL
+#define UFS_VAR_FIRST      1180672ULL
 
 /* iokit/Kernel/BoardMedia.cpp: an IOMedia "disk0" of BYTES */
 #define UFS_VAR_MINOR      BLOCK_MAX_PARTS

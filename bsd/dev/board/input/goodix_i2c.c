@@ -967,6 +967,7 @@ darwin_goodix_i2c_init(void)
 		say("goodix: disabled: touch-i2c { } contacts %u and coordinates %u x %u are out of range\n", contacts, panel_x, panel_y);
 		return;
 	}
+	darwin_input_set_exit_fingers(contacts);
 	PE_parse_boot_argn("touch_flip", &flip, sizeof(flip));
 	PE_parse_boot_argn("goodix_trace", &trace, sizeof(trace));
 	PE_parse_boot_argn("goodix_steps", &steps, sizeof(steps));

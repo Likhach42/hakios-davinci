@@ -99,9 +99,12 @@ darwin_icc_find(struct darwin_icc_bcm *b, const struct cmd_db_header *db, uint32
 	b->unit = (uint32_t)aux[0] | (uint32_t)aux[1] << 8 | (uint32_t)aux[2] << 16 | (uint32_t)aux[3] << 24;
 	b->width = (uint16_t)(aux[4] | aux[5] << 8);
 	b->vcd = aux[6];
-	if (b->unit == 0 || b->width == 0) {
+	if (b->enable_mask == 0 && (b->unit == 0 || b->width == 0)) {
 		darwin_say("icc: %s (%#x): unit %u, width %u: no vote can be counted\n", name, entry->address, b->unit, b->width);
 		return false;
+	}
+	if (b->enable_mask != 0 && b->width == 0) {
+		darwin_say("icc: %s (%#x): enable_mask %#x (width %u)\n", name, entry->address, b->enable_mask, b->width);
 	}
 	b->address = entry->address;
 	return true;
