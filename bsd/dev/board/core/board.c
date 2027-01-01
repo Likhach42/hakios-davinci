@@ -11,6 +11,7 @@
  * every device package that was there: a kernel knows the boards it was built with.
  */
 #include <libkern/libkern.h>
+#include <kern/locks.h>
 #include <machine/machine_routines.h>
 #include <pexpert/device_tree.h>
 #include <pexpert/pexpert.h>
@@ -178,3 +179,8 @@ SYSCTL_PROC(_hw_board, OID_AUTO, soc, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCK
 SYSCTL_PROC(_hw_board, OID_AUTO, description, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 2, sysctl_board, "A", "");
 SYSCTL_PROC(_hw_board, OID_AUTO, features, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 3, sysctl_board, "A", "");
 SYSCTL_PROC(_hw_board, OID_AUTO, source, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 4, sysctl_board, "A", "");
+
+/* TrustZone SCM calls are one conversation: ADSP, modem and GPU ask from their own threads, and
+ * concurrent SiP calls are answered SCM_INTERRUPTED (or never) -- all of them take this lock. */
+LCK_GRP_DECLARE(darwin_scm_lock_group, "darwin-scm");
+LCK_MTX_DECLARE(darwin_scm_lock, &darwin_scm_lock_group);
