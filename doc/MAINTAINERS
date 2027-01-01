@@ -216,6 +216,7 @@ F:	iokit/Kernel/BoardGPU.cpp
 F:	iokit/Kernel/BoardGPU.h
 F:	iokit/Kernel/BoardGPUSubmit.cpp
 F:	bsd/sys/board/uapi/gpu.h
+F:	iokit/Kernel/fb_ubwc.h
 F:	iokit/Kernel/MiniIOSurface.cpp
 F:	iokit/Kernel/MiniIOSurface.h
 F:	iokit/Kernel/MiniIOSurfacePrivate.h

@@ -540,11 +540,23 @@ MiniIOSurface::free(void)
 	OSIncrementAtomic(&gSurfacesFreed);
 }
 
+/* boot-arg fb_ubwc=1: the window server's display-size surfaces are compressed (see surfaceCreate; fb_ubwc.h) */
+static bool             gUbwcOn;
+
+void
+MiniIOSurfaceSetCompressed(bool on)
+{
+	gUbwcOn = on;
+}
+
 unsigned
 MiniIOSurfaceSetScanout(uint32_t width, uint32_t height)
 {
-	/* a frame's rows as the window server lays them out (64-byte aligned, as a rule; 256 here) and room to spare */
-	const vm_size_t bytes = PAGE_SIZE + round_page(((width * 4 + 255) & ~255u) * (vm_size_t) height + 65536);
+	/* a frame's rows as the window server lays them out (64-byte aligned, as a rule; 256 here) and room to spare:
+	 * iOS 27 passes an IOSurfaceAllocSize larger than rows*height (a little over 512 KB for a 1170x2532 frame) that
+	 * 64 KB spare did not cover, so every backboardd frame was refused a scanout piece and copied instead; the
+	 * compressed layout needs a little more still. */
+	const vm_size_t bytes = PAGE_SIZE + round_page(((width * 4 + 255) & ~255u) * (vm_size_t) height + (2u << 20));
 	unsigned made = 0;
 
 	if (gScanoutLock != NULL || width == 0 || height == 0) {
@@ -998,8 +1010,30 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 		s->release();
 		return NULL;
 	}
+	/* the window server's frames of the display's size: one piece below 4 GB for the display controller (MiniIOSurfaceSetScanout) */
+	bool scanout = wrapped == NULL && planeCount == 0 && bpe == 4 && gScanoutWidth != 0 && width == gScanoutWidth && height == gScanoutHeight;
+	if (scanout) {
+		char who[32] = "";
+		OSString * region = OSDynamicCast(OSString, props->getObject("IOSurfaceMemoryRegion"));
+
+		proc_selfname(who, sizeof(who));
+		scanout = strcmp(who, "backboardd") == 0 && region != NULL && region->isEqualTo("PurpleGfxMem");
+	}
+	/* fb_ubwc=1: the screen's own surface is compressed (fb_ubwc.h); made linear again below if it got no low piece */
+	struct fb_ubwc_layout ubwcLayout;
+	bool compressed = false;
+
+	memset(&ubwcLayout, 0, sizeof(ubwcLayout));
+	if (gUbwcOn && scanout && (format == FOURCC('B', 'G', 'R', 'A')) && fb_ubwc_layout(width, height, &ubwcLayout)) {
+		compressed = true;
+	}
+	uint32_t bprLinear = bpr;
+
+	if (compressed) {
+		bpr = ubwcLayout.pitch;
+	}
 	if (planeCount == 0) {
-		needed = (uint64_t) bpr * ((height + eh - 1) / eh);
+		needed = compressed ? ubwcLayout.total : (uint64_t) bpr * ((height + eh - 1) / eh);
 		/* the one implicit plane, for the per-plane getters */
 		s->planes[0].width = width;
 		s->planes[0].height = height;
@@ -1089,6 +1123,19 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 			    s->scanoutPhys != 0 ? "in one piece, for the display controller" : "no piece put aside free, as any other",
 			    (unsigned long long) s->scanoutPhys);
 		}
+	}
+	if (compressed && s->scanoutPhys == 0) {
+		/* not in one piece below 4 GB: the display cannot fetch it, so it is linear (the same geometry for these widths) */
+		compressed = false;
+		bpr = bprLinear;
+		s->planes[0].bytesPerRow = bpr;
+		s->planes[0].size = (uint32_t) ((uint64_t) bpr * height);
+	}
+	s->compressed = compressed;
+	if (compressed) {
+		s->ubwc = ubwcLayout;
+	} else {
+		memset(&s->ubwc, 0, sizeof(s->ubwc));
 	}
 	if (s->memory == NULL) {
 		s->memory = surfaceMemory((vm_size_t) PAGE_SIZE + (wrapped ? 0 : alloc));
@@ -1485,6 +1532,9 @@ MiniIOSurfaceStart(IOService * provider)
 bool
 MiniIOSurface::refreshSnapshot(void)
 {
+	if (compressed) {
+		return false;                   /* (its rows are UBWC, not pixels: nothing is copied from them) */
+	}
 	IOLockLock(snapshotLock);
 	uint32_t seed = cpuSeed();
 	bool changed = writers == 0 && seed != snapshotSeed;

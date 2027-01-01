@@ -248,6 +248,8 @@ static TUNABLE(uint32_t, gFlip, "fb_flip", 1);
 #define SSPP_SRC_SIZE           0x00
 #define SSPP_SRC_XY             0x08
 #define SSPP_SRC_YSTRIDE0       0x24
+#define SSPP_SRC_FORMAT         0x30
+#define SSPP_SRC_OP_MODE        0x38
 #define SSPP_SW_PIX_EXT         0x100                   /* C0, C1C2, C3 at 0x10 apart: LR, TB, REQ_PIXELS */
 #define QSEED                   0xa00
 #define QSEED_OP_MODE           (QSEED + 0x04)
@@ -270,6 +272,78 @@ static TUNABLE(uint32_t, gFlip, "fb_flip", 1);
  * no such memory, every frame copied).
  */
 static TUNABLE(uint32_t, gScanout, "fb_scanout", 1);
+/*
+ * Boot-arg fb_ubwc=1 (default 0 until the A618's UBWC compression is in place; needs the display scanout path): the
+ * window server's surface of the display's size is made compressed (MiniIOSurface.cpp, fb_ubwc.h): its pixels in UBWC,
+ * the flag plane after them, the display reads both (the pipe's UBWC registers, below; UBWC_STATIC 0x10 and the GPU's
+ * rb_nc_mode_cntl as UBWC 2.0).
+ */
+static TUNABLE(uint32_t, gUbwc, "fb_ubwc", 0);
+/* name=fb_ubwc_swizzle: the UBWC 2.0 swizzle value passed to the display's UBWC registers (default 6). */
+static TUNABLE(uint32_t, gUbwcSwizzle, "fb_ubwc_swizzle", FB_UBWC_SWIZZLE);
+static struct {
+	bool on;                        /* the compressed writes are on the pipe: the next linear frame puts the saved ones back */
+	bool saved;                     /* regs hold the firmware's values */
+	uint32_t regs[FB_UBWC_SAVED];
+	uint32_t format, opmode;        /* the firmware's SRC_FORMAT and SRC_OP_MODE, for fb_ubwc_plan */
+} gUbwcPipe;
+#define SM7150_UBWC_STATIC      0x10u
+static volatile uint32_t * gMdpBaseRegs;        /* the MDP's first page: UBWC decoder version and UBWC_STATIC */
+static unsigned gUbwcLogged;
+
+/* The display's registers for a compressed surface, saved before the first one and put back for a linear one. */
+static void
+ubwcPipeRestore(volatile uint32_t * pipe)
+{
+	if (!gUbwcPipe.on) {
+		return;
+	}
+	for (unsigned i = 0; i < FB_UBWC_SAVED; i++) {
+		pipe[fb_ubwc_saved_regs[i] / 4] = gUbwcPipe.regs[i];
+	}
+	pipe[SSPP_SRC_FORMAT / 4] = gUbwcPipe.format;
+	__builtin_arm_dsb(0xf);
+	gUbwcPipe.on = false;
+}
+
+static void
+ubwcPipeShow(volatile uint32_t * pipe, const struct fb_ubwc_layout * l, uint32_t base)
+{
+	struct fb_ubwc_write w[FB_UBWC_WRITES];
+	unsigned n;
+
+	if (!gUbwcPipe.saved) {
+		for (unsigned i = 0; i < FB_UBWC_SAVED; i++) {
+			gUbwcPipe.regs[i] = pipe[fb_ubwc_saved_regs[i] / 4];
+		}
+		gUbwcPipe.format = pipe[SSPP_SRC_FORMAT / 4];
+		gUbwcPipe.opmode = pipe[FB_UBWC_OP_MODE / 4];
+		gUbwcPipe.saved = true;
+	}
+	n = fb_ubwc_plan(l, base, gUbwcPipe.format, gUbwcPipe.opmode, true, gUbwcSwizzle, w);
+	gUbwcPipe.on = true;
+	for (unsigned i = 0; i < n; i++) {
+		pipe[w[i].off / 4] = w[i].val;
+	}
+	if (gMdpBaseRegs != NULL) {
+		uint32_t was = gMdpBaseRegs[0x144 / 4];
+
+		if (was != SM7150_UBWC_STATIC) {
+			gMdpBaseRegs[0x144 / 4] = SM7150_UBWC_STATIC;
+		}
+		if (gUbwcLogged == 0) {
+			IOLog("MiniIOMobileFramebuffer: fb_ubwc: decoder version %#x, UBWC_STATIC was %#x now %#x, swizzle %u\n",
+			    gMdpBaseRegs[0x58 / 4], was, gMdpBaseRegs[0x144 / 4], gUbwcSwizzle);
+		}
+	}
+	pipe[0x138 / 4] = 1u << 31;
+	if (gUbwcLogged++ < 4) {
+		IOLog("MiniIOMobileFramebuffer: fb_ubwc: frame %u: static ctrl %#x fetch %#x unpack %#x opmode %#x, UBWC error %#x\n",
+		    gUbwcLogged, pipe[FB_UBWC_STATIC_CTRL / 4], pipe[FB_UBWC_FETCH_CONFIG / 4], pipe[FB_UBWC_SRC_UNPACK / 4],
+		    pipe[FB_UBWC_OP_MODE / 4], pipe[0x138 / 4]);
+	}
+	__builtin_arm_dsb(0xf);
+}
 /*
  * Boot-arg fb_planes=1 (the default, with fb_scanout): a frame of several layers -- a video under the window server's frame, a
  * layer over it -- is not put together by the processor: the display controller fetches each from where it is, by a pipe of its
@@ -965,6 +1039,7 @@ IOMobileFramebuffer::flipStart(void)
 	fCtlRegs = (volatile uint32_t *) mapPhysical(board->display.ctl0, 0x1000, kIOMapInhibitCache);
 	fPipePhys = board->display.scanout_pipe;
 	fCtlPhys = board->display.ctl0;
+	gMdpBaseRegs = (volatile uint32_t *) mapPhysical(fPipePhys & ~0xfffffu, 0x1000, kIOMapInhibitCache);
 	fDsppRegs = (volatile uint32_t *) mapPhysical(fPipePhys + 0x50000, 0x1800, kIOMapInhibitCache);
 	if (fDsppRegs == NULL) {
 		IOLog("MiniIOMobileFramebuffer: Night Shift: DSPP0's registers not mapped\n");
@@ -997,6 +1072,7 @@ IOMobileFramebuffer::flipStart(void)
 	 * frame drawn here goes into the firmware's buffer: while one of the window server's is on the panel, at once, or else
 	 * behind the panel's readout, as before flipping.
 	 */
+	MiniIOSurfaceSetCompressed(gUbwc != 0 && gScanout != 0);     /* (fb_ubwc: the screen's surfaces made compressed from now on) */
 	unsigned scanSlots = gScanout ? MiniIOSurfaceSetScanout(fWidth, fHeight) : 0;
 	/*
 	 * (The rest of the firmware's reservation is not this kernel's: the first write into its second frame was an SError:
@@ -1267,6 +1343,9 @@ IOMobileFramebuffer::pipeScaled(MiniIOSurface * s)
 void
 IOMobileFramebuffer::pipeUnscaled(void)
 {
+	if (gUbwcPipe.on) {
+		ubwcPipeRestore(fPipeRegs);
+	}
 	if (!fPipeScaled) {
 		return;
 	}
@@ -1560,6 +1639,18 @@ IOMobileFramebuffer::flipShowSurface(MiniIOSurface * s, uint64_t address)
 	return;
 #endif
 	pipeScaled(held);
+	if (held->compressed) {
+		static unsigned ubwcShown;
+
+		ubwcPipeShow(fPipeRegs, &held->ubwc, (uint32_t) address);
+		if (ubwcShown++ < 4) {
+			IOLog("MiniIOMobileFramebuffer: fb_ubwc: compressed frame %u at %#llx (%ux%u, pitch %u, flags +%u pitch %u)\n",
+			    ubwcShown, (unsigned long long) address, held->info.width, held->info.height, held->ubwc.pitch,
+			    held->ubwc.flag_offset, held->ubwc.flag_pitch);
+		}
+	} else {
+		ubwcPipeRestore(fPipeRegs);
+	}
 	const uint32_t pcc = fPccFlush ? 1u << 13 : 0;
 	fFlushMask = 1u << fFlipBit | (fFlushExtra & planeFlush(~0u)) | pcc;
 	if (!gDisplayDark) {

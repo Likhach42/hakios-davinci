@@ -15,6 +15,7 @@
 #include <sys/board/services.h>
 
 #include "MiniDrivers.h"
+#include "fb_ubwc.h"
 
 #define MINISURF_MAX_PLANES     4
 #define MINISURF_RESULT_MAX     0xa68           /* what IOSurface.framework reserves for a result */
@@ -195,6 +196,9 @@ public:
 	bool                            traced;         /* made by a program of boot-arg surftrace_of: its ports are said too */
 	/* a frame of the window server's for the display: backboardd's, in the region "PurpleGfxMem", 4 bytes a pixel */
 	bool                            displayFrame;
+	/* fb_ubwc: the screen's surface is compressed (pixels in UBWC, flag plane after them) */
+	bool                            compressed;
+	struct fb_ubwc_layout           ubwc;
 	/*
 	 * the GSI: the picture is not in the pixels but held by the GPU -- darwin-gpud's OpenGL ES draws the window server's
 	 * frames into a buffer of Android's that the layer on SurfaceFlinger is given as it is (gsi_gles.h's SURFACE; set by
@@ -284,6 +288,8 @@ void            MiniIOSurfaceDrop(MiniIOSurface * surface);
  * scanout) -- no copy of the frame by the processor. 0 x 0: none such.
  */
 unsigned        MiniIOSurfaceSetScanout(uint32_t width, uint32_t height);
+/* fb_ubwc=1: the window server's display-size surfaces are compressed (fb_ubwc.h; needs fb_scanout) */
+void            MiniIOSurfaceSetCompressed(bool on);
 /* where the display controller fetches SURFACE's first pixel from, or 0 when it cannot (not such a surface) */
 uint64_t        MiniIOSurfaceScanoutAddress(MiniIOSurface * surface);
 /* A Mach send right for the surface in the task (what IOSurfaceCreateMachPort gives); 0 on failure. */
