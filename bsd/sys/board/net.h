@@ -58,7 +58,7 @@ void darwin_net_link_state(bool up);
 void darwin_net_link_state_unit(unsigned unit, bool up);
 
 /* an Apple80211 request (SIOCGA80211, SIOCSA80211) for the interface of a radio: bsd/dev/board/net/apple80211.c */
-errno_t darwin_apple80211_ioctl(u_long command, void *data);
+errno_t darwin_apple80211_ioctl(u_long command, void *data, bool awdl);
 void darwin_virtio_net_init(void);     /* boot-arg virtio_net=1: QEMU's virtio network device */
 
 /* Cellular data plane (en1) & telemetry shared between native MPSS and GSI modem (bsd/dev/board/modem/cell.c, cellular.c, wds.c). */

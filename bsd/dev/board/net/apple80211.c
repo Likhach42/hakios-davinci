@@ -1309,9 +1309,10 @@ darwin_apple80211_summary(void)
 
 /* An Apple80211 request for the radio's interface, from the process that is running now. */
 errno_t
-darwin_apple80211_ioctl(u_long command, void *data)
+darwin_apple80211_ioctl(u_long command, void *data, bool awdl)
 {
 	static unsigned said, scans_said;
+	(void)awdl;
 	struct apple80211req *request = data;
 	char who[32] = "?", what[200] = "";
 	bool is_set = command == SIOCSA80211;
