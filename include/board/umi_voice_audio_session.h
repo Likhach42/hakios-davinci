@@ -51,6 +51,18 @@ static int uva_cmd(uint8_t service, uint16_t port, uint32_t opcode, const void *
  struct uva_reply reply;
  return umi_voice_apr(service, uva_session.apr_port, port, opcode, data, bytes, &reply);
 }
+/* AVCS_CMD_LOAD_TOPO_MODULES 0x1296c on the ADSP CORE service: the DSP loads the firmware modules a non-pass-through
+ * voice topology names before CVP can commit it (q6core.c q6core_load_unload_topo_modules). */
+static int uva_load_topo(uint32_t topology)
+{
+ struct uva_reply reply;
+ int error;
+
+ if (topology == 0 || topology == 0x10f70 || topology == 0x10f77) return 0;
+ error = umi_voice_apr(3, 0, 0, 0x1296c, &topology, sizeof(topology), &reply);
+ UVA_LOG("topology 0x%x load rc=%d dsp=%u\n", topology, error, reply.result);
+ return error;
+}
 static int uva_create(uint8_t service, uint32_t opcode, const void *p, uint32_t n, uint16_t *handle)
 {
  struct uva_reply reply;
@@ -128,43 +140,46 @@ static int uva_set_volume(unsigned percent)
  * given back to iOS's sound: the caller latches the voice path off for the rest of the boot. */
 static int uva_session_stop(void)
 {
- int error;
+ int first = 0, error;
  if (uva_session.unknown) {
   UVA_LOG("unresolved-create rc=%d (the route is given back anyway; no more calls this boot)\n", EBUSY);
   if (uva_session.route && !umi_voice_route_release()) uva_session.route = false;
   return EBUSY;
  }
+ /* Every teardown step is tried even if an earlier one fails: a failed start has already created the CVP, and a
+  * failed destroy must not leave the media route claimed (then Darwin's music stays silent after the call). The
+  * first error is still returned so the caller latches the voice path off. */
  if (uva_session.started) {
   error = uva_cmd(9, uva_session.mvm, 0x11192, NULL, 0);
-  if (error) return error;
+  if (error && !first) first = error;
   uva_session.started = false;
  }
  if (uva_session.attached) {
   error = uva_cmd(9, uva_session.mvm, 0x1123f, &uva_session.cvp, 2);
-  if (error) return error;
+  if (error && !first) first = error;
   uva_session.attached = false;
  }
  if (uva_session.cvp) {
   error = uva_cmd(11, uva_session.cvp, 0x1003c, NULL, 0);
-  if (error) return error;
+  if (error && !first) first = error;
   uva_session.cvp = 0;
  }
  if (uva_session.cvs) {
   error = uva_cmd(10, uva_session.cvs, 0x1003c, NULL, 0);
-  if (error) return error;
+  if (error && !first) first = error;
   uva_session.cvs = 0;
  }
  if (uva_session.mvm) {
   error = uva_cmd(9, uva_session.mvm, 0x1003c, NULL, 0);
-  if (error) return error;
+  if (error && !first) first = error;
   uva_session.mvm = 0;
  }
  if (uva_session.route) {
   error = umi_voice_route_release();
-  if (error) return error;
+  if (error && !first) first = error;
   uva_session.route = false;
  }
- return 0;
+ return first;
 }
 /* 0 and *passive_only: stage 2 done (sessions up, nothing started). */
 static int uva_session_start(struct uva_config config, enum umi_voice_route route, unsigned muted, unsigned volume)
@@ -214,6 +229,8 @@ static int uva_session_start(struct uva_config config, enum umi_voice_route rout
  if (error) return error;
  error = umi_voice_route_set(route, volume);
  if (error) return error;
+ (void)uva_load_topo(config.tx_topology);
+ (void)uva_load_topo(config.rx_topology);
  error = uva_create(11, uva_session.cvd >= 22 ? 0x13169 : 0x112bf, &cvp, sizeof(cvp), &uva_session.cvp);
  if (error) return error;
  UVA_LOG("cvp rc=0 handle=%u rx=0x%x tx=0x%x\n", uva_session.cvp, uva_session.rx_port, UVA_TX_PORT);
